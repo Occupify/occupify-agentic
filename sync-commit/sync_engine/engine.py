@@ -338,86 +338,17 @@ class SyncEngine:
                     exc,
                 )
 
-        # Check active open target PR directly via GitHub query and reset any conflicts
-        active_rec, active_pr = self.get_active_open_target_pr()
-        if active_pr and active_pr.get("state") == "open":
-            conflict_records = db.list_contributions(status="CONFLICT")
-            for c_rec in conflict_records:
-                dest_pr_id = active_pr.get("number")
-                logger.info(
-                    "Reconciliation: Active target PR #%s is open on GitHub. Resetting %s from CONFLICT to PENDING for rolling sync.",
-                    dest_pr_id,
-                    c_rec.sync_key,
-                    extra={
-                        "event": "conflict_reset_for_rolling_sync",
-                        "dest_pr": dest_pr_id,
-                    },
-                )
-                db.update_contribution_status(
-                    sync_key=c_rec.sync_key,
-                    status="PENDING",
-                    error_message=None,
-                )
-
     def get_active_open_target_pr(
         self,
     ) -> tuple[ContributionRecord | None, dict[str, Any] | None]:
-        """Find an active open sync PR on Target Repo A directly from GitHub and DB.
+        """Find an active EXPORTED contribution whose target PR is currently open on GitHub.
 
         Returns:
             Tuple of (ContributionRecord, pr_details_dict) if open target PR exists, else (None, None).
         """
         target_owner, target_repo_name = parse_repo_owner_name(self.config.TARGET_REPO)
-
-        # 1. Primary: Direct query on GitHub for active open sync PRs
-        try:
-            open_prs = self.target_github_client.get_open_prs(
-                owner=target_owner,
-                repo=target_repo_name,
-                base_branch=self.config.TARGET_BRANCH,
-            )
-            for pr in open_prs:
-                head_ref = (pr.get("head") or {}).get("ref", "")
-                if head_ref.startswith("sync/b/"):
-                    dest_pr_num = pr["number"]
-                    dest_pr_url = pr.get("html_url")
-
-                    # Look up or create corresponding record
-                    exported_records = db.list_contributions(status="EXPORTED")
-                    matched_rec = next(
-                        (
-                            r
-                            for r in exported_records
-                            if r.destination_pr_number == dest_pr_num or r.sync_branch == head_ref
-                        ),
-                        None,
-                    )
-                    if matched_rec is None:
-                        match = re.search(r"pr-(\d+)", head_ref)
-                        src_num = int(match.group(1)) if match else 0
-                        matched_rec = ContributionRecord(
-                            sync_key=f"PR_{src_num}",
-                            source_pr_number=src_num,
-                            source_branch=head_ref,
-                            target_branch=self.config.TARGET_BRANCH,
-                            sync_branch=head_ref,
-                            destination_pr_number=dest_pr_num,
-                            destination_pr_url=dest_pr_url,
-                            status="EXPORTED",
-                            merged_at=datetime.now(UTC),
-                        )
-                    else:
-                        matched_rec.destination_pr_number = dest_pr_num
-                        matched_rec.destination_pr_url = dest_pr_url
-                        matched_rec.sync_branch = head_ref
-                        db.record_contribution(matched_rec)
-
-                    return matched_rec, pr
-        except Exception as exc:
-            logger.debug("Direct GitHub query for open PRs failed: %s", exc)
-
-        # 2. Secondary fallback: DB inspection
         exported_records = db.list_contributions(status="EXPORTED")
+
         for rec in exported_records:
             if not rec.destination_pr_number:
                 continue
@@ -870,9 +801,6 @@ class SyncEngine:
             author_date=author_date,
             commit_message=commit_message,
             co_authors=co_authors,
-            source_dir=self.source_dir,
-            source_commit_sha=record.merge_commit_sha,
-            changed_files=record.changed_files,
         )
 
         if not success:
