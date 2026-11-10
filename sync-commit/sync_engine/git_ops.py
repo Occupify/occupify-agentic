@@ -252,6 +252,37 @@ class GitOps:
         return proc.stdout
 
     @staticmethod
+    def fetch_branch(
+        repo_dir: str,
+        branch_name: str,
+        remote: str = "origin",
+        token: str | None = None,
+    ) -> bool:
+        """Fetch a specific branch from remote repository into local ref.
+
+        Args:
+            repo_dir: Path to repository working directory.
+            branch_name: Branch name to fetch.
+            remote: Remote name or URL (default 'origin').
+            token: Optional GitHub token.
+
+        Returns:
+            True if fetch succeeded or already up to date, False otherwise.
+        """
+        if not os.path.isdir(repo_dir):
+            return False
+        auth_remote = (
+            _format_authenticated_url(remote, token) if remote.startswith("http") else remote
+        )
+        proc = _run_git(
+            ["git", "fetch", auth_remote, f"{branch_name}:{branch_name}"],
+            cwd=repo_dir,
+            token=token,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    @staticmethod
     def create_branch(repo_dir: str, new_branch: str, start_point: str = "HEAD") -> None:
         """Create and switch to a new branch from start_point.
 
@@ -392,6 +423,7 @@ class GitOps:
         branch_name: str,
         remote_url: str,
         token: str | None = None,
+        force: bool = False,
     ) -> None:
         """Push branch to remote repository securely.
 
@@ -400,11 +432,21 @@ class GitOps:
             branch_name: Branch name to push.
             remote_url: Remote repository URL.
             token: Optional GitHub token.
+            force: Whether to force push (default False).
         """
         auth_url = _format_authenticated_url(remote_url, token)
-        logger.info("Pushing branch %s to remote %s...", branch_name, _sanitize(remote_url, token))
+        logger.info(
+            "Pushing branch %s to remote %s (force=%s)...",
+            branch_name,
+            _sanitize(remote_url, token),
+            force,
+        )
+        cmd = ["git", "push"]
+        if force:
+            cmd.append("--force")
+        cmd.extend(["-u", auth_url, branch_name])
         _run_git(
-            ["git", "push", "-u", auth_url, branch_name],
+            cmd,
             cwd=repo_dir,
             token=token,
             check=True,
@@ -617,6 +659,7 @@ get_head_sha = GitOps.get_head_sha
 is_ancestor = GitOps.is_ancestor
 calculate_patch = GitOps.calculate_patch
 create_branch = GitOps.create_branch
+fetch_branch = GitOps.fetch_branch
 apply_patch_or_commit = GitOps.apply_patch_or_commit
 push_branch = GitOps.push_branch
 ensure_clean_working_tree = GitOps.ensure_clean_working_tree

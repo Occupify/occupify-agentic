@@ -232,3 +232,31 @@ def test_clone_or_fetch_detached_head_remote(tmp_path: Path) -> None:
     # Second fetch into existing repo
     clone_or_fetch(repo_url=str(remote_dir), target_dir=str(target_dir), branch="main")
     assert target_dir.exists()
+
+
+def test_push_branch_with_force(tmp_path: Path, monkeypatch) -> None:
+    """Test push_branch passes --force flag when force=True."""
+    from sync_engine.git_ops import push_branch
+
+    captured_cmds = []
+
+    def mock_run_git(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        import subprocess
+
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("sync_engine.git_ops._run_git", mock_run_git)
+
+    push_branch(
+        repo_dir=str(tmp_path),
+        branch_name="sync/b/pr-1",
+        remote_url="https://github.com/example/repo.git",
+        token="secret",
+        force=True,
+    )
+
+    assert len(captured_cmds) == 1
+    assert "--force" in captured_cmds[0]
+    assert "-u" in captured_cmds[0]
+    assert "sync/b/pr-1" in captured_cmds[0]
