@@ -27,20 +27,21 @@ pipeline {
 
     environment {
         SOURCE_REPO = 'https://github.com/se373agenticengineering/nhom-01.git'
+        SOURCE_CLONE_URL = "${WORKSPACE}"
         TARGET_REPO = 'https://github.com/Occupify/occupify-agentic.git'
+        SOURCE_BRANCH = "${params.SOURCE_BRANCH ?: 'main'}"
         PYTHONPATH = "${WORKSPACE}/sync-commit"
         SYNC_RUNNER_ID = "jenkins-${BUILD_TAG}"
         GITHUB_TOKEN = credentials('github-sync-token')
+        DRY_RUN_FLAG = "${params.DRY_RUN ? '--dry-run' : ''}"
     }
 
     stages {
         stage('Initialize DB & Environment') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli init-db ${CLI_ARGS}
-                    uv run python -m sync_engine.cli status ${CLI_ARGS}
+                    uv run python -m sync_engine.cli init-db ${DRY_RUN_FLAG}
+                    uv run python -m sync_engine.cli status ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -48,9 +49,7 @@ pipeline {
         stage('Checkout Source') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli checkout-source ${CLI_ARGS}
+                    uv run python -m sync_engine.cli checkout-source ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -58,9 +57,7 @@ pipeline {
         stage('Load Checkpoint') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli load-checkpoint ${CLI_ARGS}
+                    uv run python -m sync_engine.cli load-checkpoint ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -68,9 +65,7 @@ pipeline {
         stage('Find New Merged PRs') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli find-prs ${CLI_ARGS}
+                    uv run python -m sync_engine.cli find-prs ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -78,9 +73,7 @@ pipeline {
         stage('Extract Contributions') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli extract-contributions ${CLI_ARGS}
+                    uv run python -m sync_engine.cli extract-contributions ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -88,9 +81,7 @@ pipeline {
         stage('Calculate Diff') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli calculate-diff ${CLI_ARGS}
+                    uv run python -m sync_engine.cli calculate-diff ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -98,9 +89,7 @@ pipeline {
         stage('Synchronize to Occupify Agentic') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli sync-target ${CLI_ARGS}
+                    uv run python -m sync_engine.cli sync-target ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -108,9 +97,7 @@ pipeline {
         stage('Create Pull Request') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli create-pr ${CLI_ARGS}
+                    uv run python -m sync_engine.cli create-pr ${DRY_RUN_FLAG}
                 '''
             }
         }
@@ -118,9 +105,7 @@ pipeline {
         stage('Update Sync State') {
             steps {
                 sh '''
-                    CLI_ARGS=""
-                    if [ "${params.DRY_RUN}" = "true" ]; then CLI_ARGS="--dry-run"; fi
-                    uv run python -m sync_engine.cli update-state ${CLI_ARGS}
+                    uv run python -m sync_engine.cli update-state ${DRY_RUN_FLAG}
                 '''
             }
         }

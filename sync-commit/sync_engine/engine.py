@@ -155,14 +155,15 @@ class SyncEngine:
         Returns:
             Latest commit SHA of source repository branch.
         """
+        repo_url = self.config.SOURCE_CLONE_URL or self.config.SOURCE_REPO
         logger.info(
             "Stage 1 [Checkout Source]: Fetching source repo %s (branch: %s)...",
-            self.config.SOURCE_REPO,
+            repo_url,
             self.config.SOURCE_BRANCH,
             extra={"stage": 1, "event": "checkout_source_start"},
         )
         self.git_ops.clone_or_fetch(
-            repo_url=self.config.SOURCE_REPO,
+            repo_url=repo_url,
             target_dir=self.source_dir,
             branch=self.config.SOURCE_BRANCH,
             token=self.config.SOURCE_GITHUB_TOKEN or self.config.GITHUB_TOKEN,
