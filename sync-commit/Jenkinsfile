@@ -109,7 +109,7 @@ pipeline {
             steps {
                 sh '''
                     uv run python -m sync_engine.cli update-state ${DRY_RUN_FLAG}
-                '''
+                ''' 
             }
         }
     }
