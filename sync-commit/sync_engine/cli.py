@@ -240,6 +240,15 @@ def cmd_update_state(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_unlock(args: argparse.Namespace) -> int:
+    """Release distributed synchronization lock."""
+    engine = _get_engine(args)
+    force = getattr(args, "force", False)
+    engine.release_distributed_lock(force=force)
+    print("Distributed sync lock released.")
+    return 0
+
+
 def cmd_run_all(args: argparse.Namespace) -> int:
     """Execute full pipeline end-to-end (Stages 1-8)."""
     engine = _get_engine(args)
@@ -368,6 +377,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_update.add_argument("--pr", type=int, help="Optional specific source PR number")
 
+    # unlock
+    p_unlock = subparsers.add_parser(
+        "unlock",
+        parents=[parent_parser],
+        help="Release distributed synchronization lock",
+    )
+    p_unlock.add_argument(
+        "--force",
+        action="store_true",
+        help="Force release lock regardless of owner",
+    )
+
     # run-all
     subparsers.add_parser(
         "run-all",
@@ -400,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         "sync-target": cmd_sync_target,
         "create-pr": cmd_create_pr,
         "update-state": cmd_update_state,
+        "unlock": cmd_unlock,
         "run-all": cmd_run_all,
     }
 

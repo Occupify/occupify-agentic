@@ -282,19 +282,19 @@ def acquire_lock(lock_name: str, locked_by: str, timeout_seconds: int = 1800) ->
         return False
 
 
-def release_lock(lock_name: str, locked_by: str) -> bool:
-    """Release an acquired distributed lock if owned by the caller.
+def release_lock(lock_name: str, locked_by: str | None = None) -> bool:
+    """Release an acquired distributed lock if owned by the caller or forced.
 
     Args:
         lock_name: Unique identifier for the lock.
-        locked_by: Identifier of the holder attempting release.
+        locked_by: Optional identifier of the holder attempting release. If None, releases unconditionally.
 
     Returns:
         True if the lock was found and released; False otherwise.
     """
     with get_session() as session:
         lock = session.query(SyncLockModel).filter_by(lock_name=lock_name).first()
-        if lock is not None and lock.locked_by == locked_by:
+        if lock is not None and (locked_by is None or lock.locked_by == locked_by):
             session.delete(lock)
             session.commit()
             return True

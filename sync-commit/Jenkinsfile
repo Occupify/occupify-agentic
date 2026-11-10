@@ -42,6 +42,7 @@ pipeline {
             steps {
                 sh '''
                     uv run python -m sync_engine.cli init-db ${DRY_RUN_FLAG}
+                    uv run python -m sync_engine.cli unlock --force || true
                     uv run python -m sync_engine.cli status ${DRY_RUN_FLAG}
                 '''
             }
@@ -115,6 +116,9 @@ pipeline {
 
     post {
         always {
+            sh '''
+                uv run python -m sync_engine.cli unlock || true
+            '''
             echo "Sync pipeline execution completed for build ${BUILD_TAG}."
         }
 

@@ -169,3 +169,15 @@ def test_cli_run_all_conflict_exits_nonzero(mock_engine_cls, setup_isolated_db, 
     assert code == 1
     captured = capsys.readouterr()
     assert "Halting on conflict for PR #99" in captured.err
+
+
+def test_cli_unlock(setup_isolated_db, capsys):
+    """Verify unlock subcommand releases distributed lock."""
+    db_url = setup_isolated_db
+    db.acquire_lock("occupify_sync", "test-runner-1")
+    code = main(["unlock", "--force", "--db-url", db_url])
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "Distributed sync lock released" in captured.out
+    # Lock is now available
+    assert db.acquire_lock("occupify_sync", "test-runner-2") is True

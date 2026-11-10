@@ -924,17 +924,17 @@ class SyncEngine:
         if release_lock:
             self.release_distributed_lock()
 
-    def release_distributed_lock(self) -> None:
-        """Release distributed lock if currently held by this runner."""
-        if self._lock_held:
-            logger.info(
-                "Releasing distributed sync lock '%s' for %s...",
-                self.lock_name,
-                self.runner_id,
-                extra={"event": "lock_release"},
-            )
-            db.release_lock(lock_name=self.lock_name, locked_by=self.runner_id)
-            self._lock_held = False
+    def release_distributed_lock(self, force: bool = False) -> None:
+        """Release distributed lock if currently held by this runner or forced."""
+        logger.info(
+            "Releasing distributed sync lock '%s' for %s (force=%s)...",
+            self.lock_name,
+            self.runner_id,
+            force,
+            extra={"event": "lock_release"},
+        )
+        db.release_lock(lock_name=self.lock_name, locked_by=None if force else self.runner_id)
+        self._lock_held = False
 
     # -------------------------------------------------------------------------
     # End-to-End Coordination
