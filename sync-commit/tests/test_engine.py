@@ -554,3 +554,70 @@ def test_run_all_conflict_halts_safely(mock_git_ops, mock_github_client, tmp_pat
     rec = db.get_contribution("PR_200")
     assert rec is not None
     assert rec.status == "CONFLICT"
+
+
+def test_rolling_pr_stage6_and_stage7(mock_git_ops, mock_github_client, tmp_path):
+    """Test rolling PR: when active target PR exists, Stage 6 reuses branch and Stage 7 force-pushes and updates PR body."""
+    cfg = config.SyncConfig(DRY_RUN=False)
+    engine = SyncEngine(
+        config=cfg,
+        git_ops=mock_git_ops,
+        github_client=mock_github_client,
+        work_dir=str(tmp_path),
+    )
+
+    now = datetime.now(UTC)
+
+    # 1. Pre-seed an existing EXPORTED contribution pointing to target PR #1 which is open
+    existing_rec = ContributionRecord(
+        sync_key="PR_44",
+        source_pr_number=44,
+        source_branch="sync-to-occupify",
+        target_branch="main",
+        sync_branch="sync/b/pr-44-sync-to-occupify",
+        merge_commit_sha="merge_44",
+        merged_at=now - timedelta(hours=1),
+        status="EXPORTED",
+        destination_pr_number=1,
+        destination_pr_url="https://github.com/Occupify/occupify-agentic/pull/1",
+    )
+    db.record_contribution(existing_rec)
+
+    # Mock Target GitHub PR #1 as open
+    mock_github_client.get_pr_details.return_value = {
+        "number": 1,
+        "state": "open",
+        "merged": False,
+        "body": "Original PR #44 body",
+        "html_url": "https://github.com/Occupify/occupify-agentic/pull/1",
+    }
+
+    # 2. Stage 6 for new PR_45
+    new_record = ContributionRecord(
+        sync_key="PR_45",
+        source_pr_number=45,
+        source_branch="sync-to-occupify",
+        target_branch="main",
+        merge_commit_sha="merge_45",
+        merged_at=now,
+        status="PENDING",
+    )
+    db.record_contribution(new_record)
+
+    mock_git_ops.apply_patch_or_commit.return_value = (True, None)
+
+    success, err = engine.stage6_sync_target(new_record, patch_text="diff for pr 45")
+    assert success is True
+    assert err is None
+    # Verify it reused the active branch
+    assert new_record.sync_branch == "sync/b/pr-44-sync-to-occupify"
+
+    # 3. Stage 7 for PR_45
+    dest_pr = engine.stage7_create_pr(new_record)
+    assert dest_pr["number"] == 1
+    # Verify push_branch was called with force=True
+    assert mock_git_ops.push_branch.called
+    _, kwargs = mock_git_ops.push_branch.call_args
+    assert kwargs.get("force") is True
+    # Verify update_pull_request was called on target client
+    assert mock_github_client.update_pull_request.called

@@ -455,3 +455,33 @@ class GitHubClient:
         }
         resp = self._request("POST", path, json=payload)
         return resp.json()
+
+    def update_pull_request(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        title: str | None = None,
+        body: str | None = None,
+    ) -> dict[str, Any]:
+        """Update an existing Pull Request's title or description.
+
+        Args:
+            owner: Target repository owner.
+            repo: Target repository name.
+            pr_number: Pull request number.
+            title: Optional updated title.
+            body: Optional updated body description.
+
+        Returns:
+            Dictionary containing updated pull request metadata.
+        """
+        path = f"/repos/{owner}/{repo}/pulls/{pr_number}"
+        payload: dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+
+        resp = self._request("PATCH", path, json=payload)
+        return resp.json()

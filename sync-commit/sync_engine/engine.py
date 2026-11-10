@@ -313,12 +313,61 @@ class SyncEngine:
                         dest_pr_number=record.destination_pr_number,
                         dest_pr_url=record.destination_pr_url,
                     )
+                elif pr_state == "open":
+                    # Active target PR is open. Reset any CONFLICT records so rolling sync can retry them cleanly.
+                    conflict_records = db.list_contributions(status="CONFLICT")
+                    for c_rec in conflict_records:
+                        logger.info(
+                            "Reconciliation: Active target PR #%d is open. Resetting %s from CONFLICT to PENDING for rolling sync.",
+                            record.destination_pr_number,
+                            c_rec.sync_key,
+                            extra={
+                                "event": "conflict_reset_for_rolling_sync",
+                                "dest_pr": record.destination_pr_number,
+                            },
+                        )
+                        db.update_contribution_status(
+                            sync_key=c_rec.sync_key,
+                            status="PENDING",
+                            error_message=None,
+                        )
             except Exception as exc:
                 logger.warning(
                     "Reconciliation check failed for destination PR #%d: %s",
                     record.destination_pr_number,
                     exc,
                 )
+
+    def get_active_open_target_pr(
+        self,
+    ) -> tuple[ContributionRecord | None, dict[str, Any] | None]:
+        """Find an active EXPORTED contribution whose target PR is currently open on GitHub.
+
+        Returns:
+            Tuple of (ContributionRecord, pr_details_dict) if open target PR exists, else (None, None).
+        """
+        target_owner, target_repo_name = parse_repo_owner_name(self.config.TARGET_REPO)
+        exported_records = db.list_contributions(status="EXPORTED")
+
+        for rec in exported_records:
+            if not rec.destination_pr_number:
+                continue
+            try:
+                pr_data = self.target_github_client.get_pr_details(
+                    owner=target_owner,
+                    repo=target_repo_name,
+                    pr_number=rec.destination_pr_number,
+                )
+                if pr_data.get("state") == "open":
+                    return rec, pr_data
+            except Exception as exc:
+                logger.debug(
+                    "Failed querying destination PR #%s: %s",
+                    rec.destination_pr_number,
+                    exc,
+                )
+
+        return None, None
 
     # -------------------------------------------------------------------------
     # Stage 3: Find New Merged PRs
@@ -679,18 +728,47 @@ class SyncEngine:
         )
         self.git_ops.ensure_clean_working_tree(self.target_dir)
 
-        # Generate clean branch slug
-        raw_slug = record.source_branch or "patch"
-        clean_slug = re.sub(r"[^a-zA-Z0-9_-]", "-", raw_slug).strip("-")[:30] or "sync"
-        branch_name = f"sync/b/pr-{record.source_pr_number}-{clean_slug}"
-        record.sync_branch = branch_name
+        # Check if an active open target PR already exists on Target Repo A
+        active_rec, active_pr = self.get_active_open_target_pr()
+        if active_rec and active_rec.sync_branch:
+            branch_name = active_rec.sync_branch
+            record.sync_branch = branch_name
+            dest_pr_num = active_pr.get("number") if active_pr else active_rec.destination_pr_number
+            logger.info(
+                "Stage 6 [Synchronize to Target]: Active open target PR #%s detected on branch %s. Rolling changes into active branch...",
+                dest_pr_num,
+                branch_name,
+                extra={
+                    "stage": 6,
+                    "event": "rolling_branch_reuse",
+                    "branch": branch_name,
+                    "dest_pr": dest_pr_num,
+                },
+            )
+            # Ensure branch is fetched and checkout branch
+            self.git_ops.fetch_branch(
+                self.target_dir,
+                branch_name,
+                token=self.config.TARGET_GITHUB_TOKEN or self.config.GITHUB_TOKEN,
+            )
+            self.git_ops.create_branch(
+                self.target_dir,
+                branch_name,
+                start_point=branch_name,
+            )
+        else:
+            # Generate clean branch slug
+            raw_slug = record.source_branch or "patch"
+            clean_slug = re.sub(r"[^a-zA-Z0-9_-]", "-", raw_slug).strip("-")[:30] or "sync"
+            branch_name = f"sync/b/pr-{record.source_pr_number}-{clean_slug}"
+            record.sync_branch = branch_name
 
-        # Create branch from target branch HEAD
-        self.git_ops.create_branch(
-            self.target_dir,
-            branch_name,
-            start_point=f"origin/{self.config.TARGET_BRANCH}",
-        )
+            # Create branch from target branch HEAD
+            self.git_ops.create_branch(
+                self.target_dir,
+                branch_name,
+                start_point=f"origin/{self.config.TARGET_BRANCH}",
+            )
 
         # Resolve primary author attribution and co-authors
         author_name = "Occupify Contributor"
@@ -803,6 +881,70 @@ class SyncEngine:
 - Managed by Occupify Contribution Sync Engine
 - Synchronization branch: {branch_name}
 """
+
+        # Check if an active open target PR already exists on Target Repo A
+        active_rec, active_pr = self.get_active_open_target_pr()
+        if active_rec and active_pr:
+            dest_pr_number = int(active_pr["number"])
+            dest_pr_url = active_pr.get("html_url") or (
+                f"https://github.com/{target_owner}/{target_repo_name}/pull/{dest_pr_number}"
+            )
+            branch_name = active_rec.sync_branch or branch_name
+
+            logger.info(
+                "Stage 7 [Create PR]: Force-pushing rolling branch %s to Target Repo %s for active PR #%d...",
+                branch_name,
+                self.config.TARGET_REPO,
+                dest_pr_number,
+                extra={
+                    "stage": 7,
+                    "event": "rolling_pr_force_push",
+                    "branch": branch_name,
+                    "dest_pr": dest_pr_number,
+                },
+            )
+
+            if not self.config.DRY_RUN:
+                self.git_ops.push_branch(
+                    repo_dir=self.target_dir,
+                    branch_name=branch_name,
+                    remote_url=self.config.TARGET_REPO,
+                    token=self.config.TARGET_GITHUB_TOKEN or self.config.GITHUB_TOKEN,
+                    force=True,
+                )
+
+                existing_body = active_pr.get("body") or ""
+                new_entry = (
+                    f"\n\n### Integrated PR #{record.source_pr_number}: {record.source_branch}\n"
+                    f"- Merge commit: `{record.merge_commit_sha}`\n"
+                    f"- Tracking ID: `{record.sync_key}`\n\n"
+                    f"#### Contributors\n{contributors_md}\n\n"
+                    f"#### Changed Files\n{files_md}"
+                )
+                updated_body = existing_body + new_entry
+
+                try:
+                    self.target_github_client.update_pull_request(
+                        owner=target_owner,
+                        repo=target_repo_name,
+                        pr_number=dest_pr_number,
+                        body=updated_body,
+                    )
+                    logger.info(
+                        "Stage 7 [Create PR]: Successfully updated description for active destination PR #%d.",
+                        dest_pr_number,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Stage 7 [Create PR]: Could not update description for destination PR #%d: %s",
+                        dest_pr_number,
+                        exc,
+                    )
+
+            record.destination_pr_number = dest_pr_number
+            record.destination_pr_url = dest_pr_url
+            db.record_contribution(record)
+            return active_pr
 
         if self.config.DRY_RUN:
             simulated_pr_num = 9999 + record.source_pr_number
