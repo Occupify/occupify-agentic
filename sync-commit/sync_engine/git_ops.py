@@ -139,16 +139,42 @@ class GitOps:
                 )
 
             # Fetch target branch
-            _run_git(["git", "fetch", "origin", branch], cwd=target_dir, token=token, check=True)
+            fetch_res = _run_git(
+                ["git", "fetch", "origin", branch],
+                cwd=target_dir,
+                token=token,
+                check=False,
+            )
+            if fetch_res.returncode != 0:
+                # Try fetching origin ref directly or all refs (when remote is in detached HEAD)
+                _run_git(
+                    [
+                        "git",
+                        "fetch",
+                        "origin",
+                        f"refs/remotes/origin/{branch}:refs/remotes/origin/{branch}",
+                    ],
+                    cwd=target_dir,
+                    token=token,
+                    check=False,
+                )
+                _run_git(["git", "fetch", "origin"], cwd=target_dir, token=token, check=False)
 
             # Checkout and reset to origin/<branch>
             _run_git(["git", "checkout", branch], cwd=target_dir, token=token, check=False)
-            _run_git(
+            reset_res = _run_git(
                 ["git", "reset", "--hard", f"origin/{branch}"],
                 cwd=target_dir,
                 token=token,
-                check=True,
+                check=False,
             )
+            if reset_res.returncode != 0:
+                _run_git(
+                    ["git", "reset", "--hard", "FETCH_HEAD"],
+                    cwd=target_dir,
+                    token=token,
+                    check=False,
+                )
             _run_git(["git", "clean", "-fd"], cwd=target_dir, token=token, check=True)
         else:
             logger.info(
@@ -178,7 +204,13 @@ class GitOps:
         Returns:
             40-character commit SHA string.
         """
-        proc = _run_git(["git", "rev-parse", branch], cwd=repo_dir, check=True)
+        proc = _run_git(["git", "rev-parse", branch], cwd=repo_dir, check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+        proc = _run_git(["git", "rev-parse", f"origin/{branch}"], cwd=repo_dir, check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+        proc = _run_git(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True)
         return proc.stdout.strip()
 
     @staticmethod

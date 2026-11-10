@@ -28,6 +28,7 @@ pipeline {
     environment {
         SOURCE_REPO = 'https://github.com/se373agenticengineering/nhom-01.git'
         SOURCE_CLONE_URL = "${WORKSPACE}"
+        SOURCE_DIR = "${WORKSPACE}"
         TARGET_REPO = 'https://github.com/Occupify/occupify-agentic.git'
         SOURCE_BRANCH = "${params.SOURCE_BRANCH ?: 'main'}"
         PYTHONPATH = "${WORKSPACE}/sync-commit"
@@ -49,6 +50,7 @@ pipeline {
         stage('Checkout Source') {
             steps {
                 sh '''
+                    git checkout -B ${SOURCE_BRANCH} origin/${SOURCE_BRANCH} || true
                     uv run python -m sync_engine.cli checkout-source ${DRY_RUN_FLAG}
                 '''
             }

@@ -126,7 +126,9 @@ class SyncEngine:
 
         # Workspace directories
         self.work_dir = work_dir or os.getenv("SYNC_WORK_DIR", ".sync_repos")
-        self.source_dir = source_dir or os.path.join(self.work_dir, "source")
+        self.source_dir = (
+            source_dir or self.config.SOURCE_DIR or os.path.join(self.work_dir, "source")
+        )
         self.target_dir = target_dir or os.path.join(self.work_dir, "target")
 
         # Distributed lock tracking
@@ -155,6 +157,20 @@ class SyncEngine:
         Returns:
             Latest commit SHA of source repository branch.
         """
+        if self.config.SOURCE_DIR and os.path.isdir(os.path.join(self.source_dir, ".git")):
+            logger.info(
+                "Stage 1 [Checkout Source]: Using existing source repository at %s",
+                self.source_dir,
+                extra={"stage": 1, "event": "checkout_source_start"},
+            )
+            head_sha = self.git_ops.get_head_sha(self.source_dir, branch=self.config.SOURCE_BRANCH)
+            logger.info(
+                "Stage 1 [Checkout Source]: Successfully verified source at SHA %s",
+                head_sha,
+                extra={"stage": 1, "event": "checkout_source_success", "head_sha": head_sha},
+            )
+            return head_sha
+
         repo_url = self.config.SOURCE_CLONE_URL or self.config.SOURCE_REPO
         logger.info(
             "Stage 1 [Checkout Source]: Fetching source repo %s (branch: %s)...",

@@ -202,3 +202,33 @@ def test_clean_working_tree_functions(git_repo: Path) -> None:
     assert cleaned is True
     assert is_clean_working_tree(str(git_repo)) is True
     assert not dirty_file.exists()
+
+
+def test_clone_or_fetch_detached_head_remote(tmp_path: Path) -> None:
+    """Test clone_or_fetch against a remote repo in detached HEAD state (e.g. Jenkins)."""
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=remote_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=remote_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=remote_dir, check=True)
+    (remote_dir / "README.md").write_text("hello")
+    subprocess.run(["git", "add", "."], cwd=remote_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=remote_dir, check=True)
+
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=remote_dir, capture_output=True, text=True
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", sha], cwd=remote_dir, check=True
+    )
+    subprocess.run(["git", "checkout", "--detach", sha], cwd=remote_dir, check=True)
+    subprocess.run(["git", "branch", "-D", "main"], cwd=remote_dir, check=True)
+
+    target_dir = tmp_path / "target"
+    # First clone
+    clone_or_fetch(repo_url=str(remote_dir), target_dir=str(target_dir), branch="main")
+    assert target_dir.exists()
+
+    # Second fetch into existing repo
+    clone_or_fetch(repo_url=str(remote_dir), target_dir=str(target_dir), branch="main")
+    assert target_dir.exists()

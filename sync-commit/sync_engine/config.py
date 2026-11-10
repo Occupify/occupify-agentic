@@ -66,6 +66,10 @@ class SyncConfig(BaseSettings):
         default=None,
         description="Optional local clone URL or directory override for source repository",
     )
+    SOURCE_DIR: str | None = Field(
+        default=None,
+        description="Path to existing local source repository directory",
+    )
     TARGET_REPO: str = Field(
         default="https://github.com/Occupify/occupify-agentic.git",
         description="Target Git repository clone URL",
