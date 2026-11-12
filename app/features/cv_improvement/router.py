@@ -1,14 +1,18 @@
 from fastapi import APIRouter, Depends
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import AppError
 from app.core.responses import success_response
 from app.core.security import CurrentUser, get_current_user
+from app.core.storage import LocalStorageClient, get_storage_client
 from app.db.session import get_db_session
 from app.features.cv_improvement.schemas import (
     BatchCvDecisionRequest,
     CreateCvSessionRequest,
     CvDecisionRequest,
 )
+from app.features.cv_improvement.tools import execute_cv_finalization
 from app.features.cv_improvement.workflow import CvImprovementWorkflow
 
 router = APIRouter(prefix="/ai/cv-improvement", tags=["cv-improvement"])
@@ -120,4 +124,50 @@ async def recover_workflow(
     return success_response(
         session_to_dict(session), message="Workflow state rolled back"
     )
+
+
+@router.post("/{session_id}/generate")
+async def generate_cv_endpoint(
+    session_id: str,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+):
+    ok, message, data = await execute_cv_finalization(
+        db=db,
+        session_id=session_id,
+        user_id=user.user_id,
+    )
+    if not ok:
+        raise AppError(
+            status_code=400,
+            message=message,
+            error_code=data.get("error_code", "GENERATION_FAILED"),
+        )
+    workflow = CvImprovementWorkflow(db)
+    session = await workflow.get_session(session_id, user_id=user.user_id)
+    return success_response(session_to_dict(session), message=message)
+
+
+@router.get("/download/{filename}")
+async def download_cv_artifact(filename: str):
+    storage = get_storage_client()
+    if hasattr(storage, "get_file_path"):
+        path = storage.get_file_path(filename)
+    else:
+        path = LocalStorageClient().get_file_path(filename)
+    if not path or not path.is_file():
+        raise AppError(
+            status_code=404,
+            message=f"File '{filename}' not found or has expired.",
+            error_code="FILE_NOT_FOUND",
+        )
+    media_type = (
+        "application/pdf"
+        if filename.endswith(".pdf")
+        else "application/x-tex; charset=utf-8"
+        if filename.endswith(".tex")
+        else "application/octet-stream"
+    )
+    return FileResponse(path, media_type=media_type, filename=path.name)
+
 
