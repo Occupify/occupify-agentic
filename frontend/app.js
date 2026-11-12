@@ -170,6 +170,254 @@
     card.appendChild(details);
   }
 
+  function escapeHtml(str) {
+    if (!str) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
+
+  function renderCvSuggestions(card, bodyText, rawText) {
+    if (!rawText || !rawText.includes("<!-- CV_SUGGESTIONS_START")) return;
+    if (card.querySelector(".cv-suggestions-container")) return; // Prevent duplicate render
+
+    const match = rawText.match(/<!-- CV_SUGGESTIONS_START\s*([\s\S]*?)\s*CV_SUGGESTIONS_END -->/);
+    if (!match) return;
+
+    let payload = null;
+    try {
+      payload = JSON.parse(match[1]);
+    } catch (e) {
+      console.error("Failed to parse CV suggestions payload", e);
+      return;
+    }
+
+    const { sessionId, targetRole, suggestions } = payload;
+    if (!sessionId || !suggestions || suggestions.length === 0) return;
+
+    // Clean comment from displayed text
+    if (bodyText) {
+      bodyText.textContent = rawText.replace(/<!-- CV_SUGGESTIONS_START[\s\S]*?CV_SUGGESTIONS_END -->/, "").trim();
+    }
+
+    const container = document.createElement("div");
+    container.className = "cv-suggestions-container";
+    container.dataset.sessionId = sessionId;
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "cv-suggestions-title";
+    titleEl.innerHTML = `<span>🎯 Đề Xuất Cải Thiện CV</span> <span class="badge-role">${escapeHtml(targetRole || "Mục tiêu")}</span>`;
+    container.appendChild(titleEl);
+
+    const subhint = document.createElement("div");
+    subhint.className = "cv-suggestions-hint";
+    subhint.textContent = "Bạn hãy xem xét từng đề xuất bên dưới và đưa ra quyết định duyệt trước khi xuất CV:";
+    container.appendChild(subhint);
+
+    const listEl = document.createElement("div");
+    listEl.className = "cv-suggestions-list";
+
+    suggestions.forEach((sug, idx) => {
+      const sugId = sug.id || `sug-${idx + 1}`;
+      const cardEl = document.createElement("div");
+      cardEl.className = "suggestion-card";
+      cardEl.dataset.suggestionId = sugId;
+
+      const header = document.createElement("div");
+      header.className = "suggestion-header";
+      header.innerHTML = `<strong>#${escapeHtml(sugId)} [${escapeHtml(sug.section || "Mục CV")}]</strong> <span class="suggestion-status-badge pending">Chờ duyệt</span>`;
+      cardEl.appendChild(header);
+
+      const origEl = document.createElement("div");
+      origEl.className = "suggestion-orig";
+      origEl.innerHTML = `<span class="label">Văn bản gốc:</span> <em>"${escapeHtml(sug.target_original_text || "")}"</em>`;
+      cardEl.appendChild(origEl);
+
+      const revEl = document.createElement("div");
+      revEl.className = "suggestion-revised";
+      revEl.innerHTML = `<span class="label">Đề xuất cải thiện:</span> <strong>"${escapeHtml(sug.suggested_revised_text || "")}"</strong>`;
+      cardEl.appendChild(revEl);
+
+      if (sug.reason) {
+        const reasonEl = document.createElement("div");
+        reasonEl.className = "suggestion-reason";
+        reasonEl.innerHTML = `<span class="label">Lý do:</span> ${escapeHtml(sug.reason)}`;
+        cardEl.appendChild(reasonEl);
+      }
+
+      // Inline edit box
+      const editBox = document.createElement("div");
+      editBox.className = "suggestion-edit-box";
+      editBox.style.display = "none";
+      const editArea = document.createElement("textarea");
+      editArea.className = "suggestion-edit-textarea";
+      editArea.rows = 2;
+      editArea.value = sug.suggested_revised_text || "";
+      const saveEditBtn = document.createElement("button");
+      saveEditBtn.className = "btn btn-sm btn-primary";
+      saveEditBtn.textContent = "Lưu sửa đổi";
+      editBox.appendChild(editArea);
+      editBox.appendChild(saveEditBtn);
+      cardEl.appendChild(editBox);
+
+      // Actions row
+      const actions = document.createElement("div");
+      actions.className = "suggestion-actions";
+
+      const approveBtn = document.createElement("button");
+      approveBtn.type = "button";
+      approveBtn.className = "btn btn-sm btn-outline-success btn-approve";
+      approveBtn.textContent = "✓ Chấp thuận";
+
+      const rejectBtn = document.createElement("button");
+      rejectBtn.type = "button";
+      rejectBtn.className = "btn btn-sm btn-outline-danger btn-reject";
+      rejectBtn.textContent = "✕ Từ chối";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-sm btn-outline btn-edit";
+      editBtn.textContent = "✎ Chỉnh sửa";
+
+      actions.appendChild(approveBtn);
+      actions.appendChild(rejectBtn);
+      actions.appendChild(editBtn);
+      cardEl.appendChild(actions);
+
+      const statusBadge = header.querySelector(".suggestion-status-badge");
+
+      approveBtn.addEventListener("click", async () => {
+        approveBtn.disabled = true;
+        try {
+          const res = await fetch(`/ai/cv-improvement/${sessionId}/decide`, {
+            method: "POST",
+            headers: { ...getHeaders(), "Content-Type": "application/json" },
+            body: JSON.stringify({ suggestion_id: sugId, decision: "APPROVED" })
+          });
+          if (res.ok) {
+            statusBadge.textContent = "✓ Đã duyệt";
+            statusBadge.className = "suggestion-status-badge approved";
+            editBox.style.display = "none";
+          }
+        } catch (e) {
+          console.error("Failed to approve suggestion", e);
+        } finally {
+          approveBtn.disabled = false;
+        }
+      });
+
+      rejectBtn.addEventListener("click", async () => {
+        rejectBtn.disabled = true;
+        try {
+          const res = await fetch(`/ai/cv-improvement/${sessionId}/decide`, {
+            method: "POST",
+            headers: { ...getHeaders(), "Content-Type": "application/json" },
+            body: JSON.stringify({ suggestion_id: sugId, decision: "REJECTED" })
+          });
+          if (res.ok) {
+            statusBadge.textContent = "✕ Đã từ chối";
+            statusBadge.className = "suggestion-status-badge rejected";
+            editBox.style.display = "none";
+          }
+        } catch (e) {
+          console.error("Failed to reject suggestion", e);
+        } finally {
+          rejectBtn.disabled = false;
+        }
+      });
+
+      editBtn.addEventListener("click", () => {
+        editBox.style.display = editBox.style.display === "none" ? "block" : "none";
+        if (editBox.style.display === "block") {
+          editArea.focus();
+        }
+      });
+
+      saveEditBtn.addEventListener("click", async () => {
+        const newText = editArea.value.trim();
+        if (!newText) return;
+        saveEditBtn.disabled = true;
+        try {
+          const res = await fetch(`/ai/cv-improvement/${sessionId}/decide`, {
+            method: "POST",
+            headers: { ...getHeaders(), "Content-Type": "application/json" },
+            body: JSON.stringify({ suggestion_id: sugId, decision: "EDITED", user_text: newText })
+          });
+          if (res.ok) {
+            statusBadge.textContent = "✎ Đã sửa";
+            statusBadge.className = "suggestion-status-badge edited";
+            revEl.querySelector("strong").textContent = `"${newText}"`;
+            editBox.style.display = "none";
+          }
+        } catch (e) {
+          console.error("Failed to save edited suggestion", e);
+        } finally {
+          saveEditBtn.disabled = false;
+        }
+      });
+
+      listEl.appendChild(cardEl);
+    });
+
+    container.appendChild(listEl);
+
+    // Bottom action bar
+    const footerBar = document.createElement("div");
+    footerBar.className = "cv-suggestions-footer";
+
+    const finalizeBtn = document.createElement("button");
+    finalizeBtn.type = "button";
+    finalizeBtn.className = "btn btn-primary btn-finalize-cv";
+    finalizeBtn.innerHTML = "🚀 Áp Dụng & Xuất File PDF CV";
+
+    const downloadContainer = document.createElement("div");
+    downloadContainer.className = "cv-download-result";
+    downloadContainer.style.display = "none";
+
+    finalizeBtn.addEventListener("click", async () => {
+      finalizeBtn.disabled = true;
+      finalizeBtn.textContent = "⏳ Đang tạo file PDF & tải lên...";
+      try {
+        const res = await fetch(`/ai/cv-improvement/${sessionId}/generate`, {
+          method: "POST",
+          headers: getHeaders(),
+        });
+        const json = await res.json();
+        if (res.ok && json.data && json.data.pdf_url) {
+          const pdfUrl = json.data.pdf_url;
+          downloadContainer.style.display = "block";
+          downloadContainer.innerHTML = `
+            <div style="background-color: #064e3b; border: 1px solid #059669; border-radius: 4px; padding: 0.6rem; color: #a7f3d0; margin-top: 0.4rem;">
+              <strong>🎉 Xuất CV thành công!</strong><br/>
+              <a href="${pdfUrl}" target="_blank" class="btn btn-sm btn-outline-success" style="margin-top:0.4rem; display:inline-block; text-decoration:none; font-weight:600;">📥 Tải File PDF CV</a>
+            </div>
+          `;
+          finalizeBtn.style.display = "none";
+        } else {
+          const errMsg = (json && json.message) || "Không thể tạo file PDF.";
+          alert(`Lỗi xuất CV: ${errMsg}`);
+          finalizeBtn.textContent = "🚀 Thử Xuất PDF Lại";
+          finalizeBtn.disabled = false;
+        }
+      } catch (e) {
+        console.error("Failed to generate CV", e);
+        alert("Đã xảy ra lỗi khi kết nối tới máy chủ.");
+        finalizeBtn.textContent = "🚀 Thử Xuất PDF Lại";
+        finalizeBtn.disabled = false;
+      }
+    });
+
+    footerBar.appendChild(finalizeBtn);
+    footerBar.appendChild(downloadContainer);
+    container.appendChild(footerBar);
+
+    card.appendChild(container);
+  }
+
+
   // User ID setup
   function getUserId() {
     return userIdInput.value.trim() || "dev-user-1";
@@ -437,6 +685,10 @@
       renderAttachments(card, attachments);
     }
 
+    if (role === "assistant" && text) {
+      renderCvSuggestions(card, bodyText, text);
+    }
+
     chatMessagesEl.appendChild(card);
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
     return { card, bodyText };
@@ -608,6 +860,7 @@
       if (lastDoneState || (lastDoneMemory && lastDoneMemory.length > 0)) {
         renderStateProofDetails(asstElements.card, lastDoneState, lastDoneMemory);
       }
+      renderCvSuggestions(asstElements.card, asstElements.bodyText, fullReply);
       if (currentSessionId) {
         refreshStateAndMemory(currentSessionId);
       }

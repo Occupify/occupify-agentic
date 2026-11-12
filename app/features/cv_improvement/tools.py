@@ -5,12 +5,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 from pydantic_ai import RunContext
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.deps import AgentDeps
 from app.core.config import get_settings
 from app.core.logging import log_step
 from app.core.storage import LocalArtifactStorage
+from app.db.models import CvImprovementSession
 from app.db.repositories.cv_improvement import (
     CvDecisionType,
     CvImprovementRepository,
@@ -196,6 +198,33 @@ def _get_cv_generator_service(deps: AgentDeps | None = None) -> CvGeneratorServi
     return service
 
 
+async def _resolve_latest_session_id(
+    ctx: RunContext[AgentDeps],
+) -> str | None:
+    """Finds the most recent active CvImprovementSession for this chat turn."""
+    if not ctx.deps.db or not ctx.deps.user:
+        return None
+
+    stmt = (
+        select(CvImprovementSession.id)
+        .where(CvImprovementSession.user_id == ctx.deps.user.user_id)
+        .order_by(desc(CvImprovementSession.updated_at))
+        .limit(1)
+    )
+    if ctx.deps.session_id:
+        chat_stmt = stmt.where(
+            CvImprovementSession.chat_session_id == ctx.deps.session_id
+        )
+        res = await ctx.deps.db.execute(chat_stmt)
+        found_id = res.scalar_one_or_none()
+        if found_id:
+            return str(found_id)
+
+    res = await ctx.deps.db.execute(stmt)
+    found_id = res.scalar_one_or_none()
+    return str(found_id) if found_id else None
+
+
 async def execute_cv_finalization(
     db: AsyncSession,
     session_id: str,
@@ -212,11 +241,25 @@ async def execute_cv_finalization(
     # Step 1: Apply approved revisions if not already applied
     if not session.revised_resume_data:
         if not session.user_decisions:
-            return (
-                False,
-                "Không thể xuất CV: Chưa có gợi ý nào được người dùng chấp thuận.",
-                {},
-            )
+            # If user asks to finalize without manual itemized choices, auto-approve proposals
+            suggestions = (session.proposals or {}).get("suggestions", [])
+            if suggestions:
+                auto_decisions = [
+                    {"suggestion_id": s.get("id"), "decision": CvDecisionType.APPROVED}
+                    for s in suggestions
+                    if s.get("id")
+                ]
+                session = await workflow.batch_decide(
+                    session_id=session.id,
+                    decisions=auto_decisions,
+                    user_id=user_id,
+                )
+            else:
+                return (
+                    False,
+                    "Không thể xuất CV: Chưa có gợi ý nào được người dùng chấp thuận.",
+                    {},
+                )
         session = await workflow.resume(session_id, user_id=user_id, deps=deps)
 
     if not session.revised_resume_data:
@@ -302,15 +345,14 @@ async def execute_cv_finalization(
 
 async def finalize_and_generate_cv(
     ctx: RunContext[AgentDeps],
-    session_id: str,
+    session_id: str | None = None,
     template_id: Literal["classic"] = "classic",
     language: Literal["vi", "en"] = "vi",
 ) -> str:
     """Finalize approved CV improvements, compile LaTeX/PDF, and return download link.
 
-    Call after the user has reviewed and approved CV suggestions. This tool applies
-    the approved revisions, renders the standardized CV, compiles the PDF, uploads
-    it to storage, updates the session status to PDF_GENERATED, and returns a download link.
+    Call after the user has reviewed and approved CV suggestions, or when user explicitly asks
+    to finalize, apply changes, and export/download the updated CV.
     """
     if not ctx.deps.user or not ctx.deps.user.user_id:
         return "Lỗi: Người dùng chưa được xác thực."
@@ -318,13 +360,18 @@ async def finalize_and_generate_cv(
     if not ctx.deps.db:
         return "Lỗi: Kết nối cơ sở dữ liệu không khả dụng."
 
+    target_session_id = session_id or await _resolve_latest_session_id(ctx)
+    if not target_session_id:
+        return "Lỗi: Không tìm thấy phiên làm việc CV nào đang mở để xuất file."
+
     async with ctx.deps.db_lock:
         ok, message, _ = await execute_cv_finalization(
             db=ctx.deps.db,
-            session_id=session_id,
+            session_id=target_session_id,
             user_id=ctx.deps.user.user_id,
             deps=ctx.deps,
             template_id=template_id,
             language=language,
         )
         return message
+
