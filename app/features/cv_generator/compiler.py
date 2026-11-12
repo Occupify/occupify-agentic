@@ -125,8 +125,11 @@ class LocalCvCompiler:
                         if process is None:
                             process = await _finish(spawn)
                         try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
+                            if sys.platform == "win32":
+                                process.kill()
+                            else:
+                                os.killpg(process.pid, signal.SIGKILL)
+                        except (ProcessLookupError, AttributeError):
                             pass
                         await _finish(asyncio.create_task(process.wait()))
                         raise

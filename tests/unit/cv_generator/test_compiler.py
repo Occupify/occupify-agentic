@@ -1,4 +1,5 @@
 import asyncio
+import sys
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ def test_accepts_readable_a4_pdf(pages):
         (make_pdf(size="letter"), "PDF_INVALID"),
         (b"%PDF" + b"x" * 5_242_880, "PDF_INVALID"),
     ],
+    ids=["not_pdf", "3_pages", "letter_size", "too_large"],
 )
 def test_rejects_invalid_pdf_before_upload(body, code):
     with pytest.raises(CvGenerationError) as exc:
@@ -40,6 +42,10 @@ def fake_latexmk(tmp_path, monkeypatch, body):
     monkeypatch.setattr(compiler, "LATEXMK", str(script))
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Local fake_latexmk subprocess execution requires POSIX environment",
+)
 async def test_local_compiler_clears_credentials_enforces_limits_and_removes_workdir(
     tmp_path, monkeypatch
 ):
@@ -61,6 +67,10 @@ async def test_local_compiler_clears_credentials_enforces_limits_and_removes_wor
     assert not Path(marker.read_text()).exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Local fake_latexmk subprocess execution requires POSIX environment",
+)
 async def test_local_compiler_sanitizes_failures(tmp_path, monkeypatch):
     fake_latexmk(tmp_path, monkeypatch, "import sys\nprint('private CV and secret')\nsys.exit(1)\n")
     with pytest.raises(CvGenerationError) as exc:
@@ -76,6 +86,10 @@ async def test_local_compiler_reports_missing_executable(monkeypatch):
     assert exc.value.code == "COMPILER_UNAVAILABLE"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Local fake_latexmk subprocess execution requires POSIX environment",
+)
 async def test_timeout_kills_compile_and_cleans_tempdir(tmp_path, monkeypatch):
     marker = tmp_path / "workdir"
     fake_latexmk(
@@ -92,6 +106,10 @@ async def test_timeout_kills_compile_and_cleans_tempdir(tmp_path, monkeypatch):
     assert not Path(marker.read_text()).exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Local fake_latexmk subprocess execution requires POSIX environment",
+)
 async def test_cancellation_reaps_compile_before_removing_workdir(tmp_path, monkeypatch):
     marker = tmp_path / "workdir"
     fake_latexmk(
@@ -110,6 +128,10 @@ async def test_cancellation_reaps_compile_before_removing_workdir(tmp_path, monk
     assert not Path(marker.read_text()).exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Local fake_latexmk subprocess execution requires POSIX environment",
+)
 async def test_local_compiler_rejects_layout_warning(tmp_path, monkeypatch):
     fake_latexmk(
         tmp_path,
@@ -123,6 +145,10 @@ async def test_local_compiler_rejects_layout_warning(tmp_path, monkeypatch):
     assert exc.value.code == "LAYOUT_INVALID"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Local fake_latexmk subprocess execution requires POSIX environment",
+)
 async def test_local_compiler_returns_busy_without_starting_another_process(tmp_path, monkeypatch):
     fake_latexmk(tmp_path, monkeypatch, "raise AssertionError('must not start')\n")
     slots = threading.BoundedSemaphore(1)
