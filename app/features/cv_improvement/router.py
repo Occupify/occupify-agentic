@@ -11,6 +11,7 @@ from app.features.cv_improvement.schemas import (
     BatchCvDecisionRequest,
     CreateCvSessionRequest,
     CvDecisionRequest,
+    CvSessionResponse,
 )
 from app.features.cv_improvement.tools import execute_cv_finalization
 from app.features.cv_improvement.workflow import CvImprovementWorkflow
@@ -19,21 +20,7 @@ router = APIRouter(prefix="/ai/cv-improvement", tags=["cv-improvement"])
 
 
 def session_to_dict(session) -> dict:
-    return {
-        "id": session.id,
-        "user_id": session.user_id,
-        "chat_session_id": session.chat_session_id,
-        "status": session.status,
-        "step": session.step,
-        "original_cv_text": session.original_cv_text,
-        "target_jd_text": session.target_jd_text,
-        "proposals": session.proposals,
-        "user_decisions": session.user_decisions,
-        "revised_resume_data": session.revised_resume_data,
-        "pdf_url": session.pdf_url,
-        "created_at": session.created_at.isoformat() if session.created_at else None,
-        "updated_at": session.updated_at.isoformat() if session.updated_at else None,
-    }
+    return CvSessionResponse.model_validate(session).model_dump(mode="json")
 
 
 @router.post("/sessions")
@@ -161,13 +148,8 @@ async def download_cv_artifact(filename: str):
             message=f"File '{filename}' not found or has expired.",
             error_code="FILE_NOT_FOUND",
         )
-    media_type = (
-        "application/pdf"
-        if filename.endswith(".pdf")
-        else "application/x-tex; charset=utf-8"
-        if filename.endswith(".tex")
-        else "application/octet-stream"
-    )
+    MEDIA_TYPES = {".pdf": "application/pdf", ".tex": "application/x-tex; charset=utf-8"}
+    media_type = MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
     return FileResponse(path, media_type=media_type, filename=path.name)
 
 

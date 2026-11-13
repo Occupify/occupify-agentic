@@ -207,12 +207,54 @@ def test_resume_data_to_cv_content_standard():
 
 
 def test_resume_data_to_cv_content_edge_cases():
-    # Empty data should still create valid CvContent with sensible defaults
+    # Empty data should still create valid CvContent with sensible defaults (defaults to "Candidate")
     empty_data = {}
     cv_content = resume_data_to_cv_content(empty_data)
     assert isinstance(cv_content, CvContent)
-    assert cv_content.headline == "Ứng viên"
+    assert cv_content.headline == "Candidate"
     assert len(cv_content.skill_groups) == 1
+
+    # When language="vi" explicitly passed, returns Vietnamese fallback
+    cv_vi = resume_data_to_cv_content(empty_data, language="vi")
+    assert cv_vi.headline == "Ứng viên"
+
+
+def test_resume_data_to_cv_content_english_language():
+    data = {
+        "title": "Software Engineer",
+        "skills": ["Python", "FastAPI"],
+    }
+    cv_content = resume_data_to_cv_content(data, language="en")
+    assert isinstance(cv_content, CvContent)
+    assert cv_content.headline == "Software Engineer"
+    assert len(cv_content.skill_groups) == 1
+    assert cv_content.skill_groups[0].label == "Technical Skills"
+
+
+def test_resume_data_to_cv_content_with_additional_sections_and_certifications():
+    data = {
+        "title": "Backend Engineer",
+        "certifications": [
+            {"name": "AWS Certified Developer", "issuer": "Amazon", "issue_date": "2025"}
+        ],
+        "engineering_practices": [
+            "Architecture: 3-layer architecture with Repository pattern",
+            "Observability: Prometheus and Grafana",
+        ],
+        "additional_sections": [
+            {
+                "title": "AWARDS",
+                "items": [{"label": "First Prize", "text": "Hackathon 2024"}],
+            }
+        ],
+    }
+    cv_content = resume_data_to_cv_content(data, language="en")
+    assert len(cv_content.certifications) == 1
+    assert cv_content.certifications[0].name == "AWS Certified Developer"
+    assert len(cv_content.additional_sections) == 2
+    titles = [s.title for s in cv_content.additional_sections]
+    assert "AWARDS" in titles
+    assert "ENGINEERING PRACTICES" in titles
 
 
 # ---------------------------------------------------------------------------

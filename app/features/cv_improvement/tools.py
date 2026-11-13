@@ -18,9 +18,11 @@ from app.db.repositories.cv_improvement import (
     CvImprovementRepository,
     CvImprovementStep,
 )
-from app.features.cv_generator.compiler import LocalCvCompiler
-from app.features.cv_generator.remote_compiler import RemoteCvCompiler
+from app.features.cv_generator.remote_compiler import ResilientCvCompiler
 from app.features.cv_generator.schemas import (
+    AdditionalItem,
+    AdditionalSection,
+    Certification,
     CvContent,
     Education,
     Experience,
@@ -32,34 +34,47 @@ from app.features.cv_generator.schemas import (
 from app.features.cv_generator.service import CvGeneratorService
 from app.features.cv_generator.storage import create_s3_storage
 from app.features.cv_improvement.workflow import CvImprovementWorkflow
+from app.state.schemas import TaskStateUpdate
+from app.state.task_progress import TaskProgressManager
+
+
+def _normalize_additional_items(raw_items: list[Any]) -> list[AdditionalItem]:
+    """Helper to convert heterogeneous item formats into AdditionalItem models."""
+    items: list[AdditionalItem] = []
+    for it in raw_items:
+        if isinstance(it, BaseModel):
+            it = it.model_dump()
+        if isinstance(it, dict):
+            text = it.get("text") or it.get("description") or str(it)
+            items.append(AdditionalItem(label=it.get("label") or it.get("title"), text=str(text)))
+        elif isinstance(it, str) and it.strip():
+            lbl, has_colon, txt = it.partition(":")
+            items.append(
+                AdditionalItem(
+                    label=lbl.strip() if has_colon else None,
+                    text=txt.strip() if has_colon else it.strip(),
+                )
+            )
+    return items[:30]
 
 
 def _parse_dates(period: str | None) -> tuple[str | None, str | None, bool]:
     """Parse start_date, end_date, is_current from a loose period string."""
-    if not period or not period.strip():
+    if not period or not (matches := re.findall(r"\b\d{4}(?:-\d{2})?\b", period)):
         return "2024", None, True
 
-    matches = re.findall(r"\b\d{4}(?:-\d{2})?\b", period)
-    is_current = any(
-        kw in period.lower() for kw in ("present", "hiện", "nay", "current", "now")
-    )
-
-    if not matches:
-        return "2024", None, True
-
-    if len(matches) == 1:
+    is_current = any(kw in period.lower() for kw in ("present", "hiện", "nay", "current", "now"))
+    if len(matches) == 1 or is_current:
         return matches[0], None, True
 
-    start, end = matches[0], matches[1]
-    if start > end:
-        start, end = end, start
-
-    if is_current:
-        return start, None, True
+    start, end = sorted(matches[:2])
     return start, end, False
 
 
-def resume_data_to_cv_content(raw_data: dict[str, Any] | BaseModel) -> CvContent:
+def resume_data_to_cv_content(
+    raw_data: dict[str, Any] | BaseModel,
+    language: Literal["vi", "en"] = "en",
+) -> CvContent:
     """Convert raw resume dictionary or ResumeData model into strict CvContent."""
     data = raw_data.model_dump() if isinstance(raw_data, BaseModel) else dict(raw_data)
 
@@ -67,35 +82,45 @@ def resume_data_to_cv_content(raw_data: dict[str, Any] | BaseModel) -> CvContent
     if "skill_groups" in data and "experience" in data:
         return CvContent.model_validate(data)
 
-    headline = data.get("title") or data.get("full_name") or "Ứng viên"
-    summary = data.get("summary") or "Chuyên viên giàu kinh nghiệm và trách nhiệm."
+    is_en = language == "en"
+    headline = data.get("title") or data.get("full_name") or ("Candidate" if is_en else "Ứng viên")
+    summary = data.get("summary") or (
+        "Experienced professional dedicated to delivering high-impact results."
+        if is_en
+        else "Chuyên viên giàu kinh nghiệm và trách nhiệm."
+    )
 
     # Skills mapping
     raw_skills = data.get("skills") or []
+    skill_label = "Technical Skills" if is_en else "Kỹ năng chuyên môn"
     if isinstance(raw_skills, list) and raw_skills:
         skill_groups = [
             SkillGroup(
-                label="Kỹ năng chuyên môn",
+                label=skill_label,
                 items=[str(s) for s in raw_skills if str(s).strip()][:30]
-                or ["Kỹ năng chuyên môn"],
+                or [skill_label],
             )
         ]
     else:
         skill_groups = [
-            SkillGroup(label="Kỹ năng chuyên môn", items=["Kỹ năng chuyên môn"])
+            SkillGroup(label=skill_label, items=[skill_label])
         ]
 
     # Experience mapping
     raw_exp = data.get("experiences") or []
     experiences = []
     for exp in raw_exp:
-        role = exp.get("role") or "Chuyên viên"
-        company = exp.get("company") or "Doanh nghiệp"
+        role = exp.get("role") or ("Role" if is_en else "Vai trò")
+        company = exp.get("company") or ("Company" if is_en else "Công ty")
         period = exp.get("period")
         start_date, end_date, is_current = _parse_dates(period)
         bullets = [b for b in (exp.get("bullet_points") or []) if b.strip()]
         if not bullets:
-            bullets = ["Đảm nhiệm các công việc chuyên môn và dự án theo yêu cầu."]
+            bullets = [
+                "Responsible for core development and project deliverables."
+                if is_en
+                else "Đảm nhiệm các công việc chuyên môn và dự án theo yêu cầu."
+            ]
 
         experiences.append(
             Experience(
@@ -115,18 +140,22 @@ def resume_data_to_cv_content(raw_data: dict[str, Any] | BaseModel) -> CvContent
     raw_proj = data.get("projects") or []
     projects = []
     for proj in raw_proj:
-        name = proj.get("name") or "Dự án"
-        role = proj.get("role") or "Thành viên"
-        tech = proj.get("tech_stack") or ["Công nghệ chung"]
+        name = proj.get("name") or ("Project" if is_en else "Dự án")
+        role = proj.get("role") or ("Role" if is_en else "Vai trò")
+        tech = proj.get("tech_stack") or (["Technologies"] if is_en else ["Công nghệ"])
         bullets = [b for b in (proj.get("bullet_points") or []) if b.strip()]
         if not bullets:
-            bullets = ["Tham gia thiết kế, phát triển và tối ưu hóa hệ thống."]
+            bullets = [
+                "Participated in system architecture, implementation, and optimization."
+                if is_en
+                else "Tham gia thiết kế, phát triển và tối ưu hóa hệ thống."
+            ]
 
         projects.append(
             Project(
                 name=name,
                 roles=[role],
-                technologies=[t for t in tech if t.strip()][:30] or ["Công nghệ"],
+                technologies=[t for t in tech if t.strip()][:30] or (["Technologies"] if is_en else ["Công nghệ"]),
                 start_date="2024",
                 end_date=None,
                 is_current=False,
@@ -139,8 +168,8 @@ def resume_data_to_cv_content(raw_data: dict[str, Any] | BaseModel) -> CvContent
     raw_edu = data.get("education") or []
     education = []
     for edu in raw_edu:
-        inst = edu.get("institution") or "Đại học"
-        degree = edu.get("degree") or "Cử nhân"
+        inst = edu.get("institution") or ("University" if is_en else "Đại học")
+        degree = edu.get("degree") or ("Bachelor" if is_en else "Cử nhân")
         period = edu.get("period")
         start_date, end_date, is_current = _parse_dates(period)
 
@@ -159,6 +188,56 @@ def resume_data_to_cv_content(raw_data: dict[str, Any] | BaseModel) -> CvContent
             )
         )
 
+    # Certifications mapping
+    raw_certs = data.get("certifications") or data.get("certificates") or []
+    certifications = []
+    for cert in raw_certs:
+        if isinstance(cert, BaseModel):
+            cert = cert.model_dump()
+        if isinstance(cert, dict):
+            name = cert.get("name") or cert.get("title")
+            if name:
+                certifications.append(
+                    Certification(
+                        name=str(name),
+                        issuer=cert.get("issuer"),
+                        issued_date=cert.get("issued_date") or cert.get("issue_date") or cert.get("date"),
+                        expiry_date=cert.get("expiry_date"),
+                        result=cert.get("result"),
+                    )
+                )
+        elif isinstance(cert, str) and cert.strip():
+            certifications.append(
+                Certification(
+                    name=cert.strip(),
+                    issuer=None,
+                    issued_date=None,
+                    expiry_date=None,
+                    result=None,
+                )
+            )
+
+    # Additional sections mapping
+    additional_sections: list[AdditionalSection] = []
+    for sec in data.get("additional_sections") or []:
+        s = sec.model_dump() if isinstance(sec, BaseModel) else sec
+        if isinstance(s, dict) and (title := s.get("title")):
+            if items := _normalize_additional_items(s.get("items") or []):
+                additional_sections.append(AdditionalSection(title=str(title), items=items))
+
+    # Auto-extract well-known extra sections if present in raw_data
+    extra_field_titles = [
+        ("engineering_practices", "ENGINEERING PRACTICES" if is_en else "THỰC HÀNH KỸ THUẬT"),
+        ("awards", "AWARDS & HONORS" if is_en else "GIẢI THƯỞNG"),
+        ("activities", "ACTIVITIES" if is_en else "HOẠT ĐỘNG"),
+        ("languages", "LANGUAGES" if is_en else "NGOẠI NGỮ"),
+        ("publications", "PUBLICATIONS" if is_en else "CÔNG TRÌNH NGHIÊN CỨU"),
+    ]
+    for field_key, default_title in extra_field_titles:
+        if (extra_val := data.get(field_key)) and isinstance(extra_val, list):
+            if sec_items := _normalize_additional_items(extra_val):
+                additional_sections.append(AdditionalSection(title=default_title, items=sec_items))
+
     return CvContent(
         headline=headline,
         summary=summary,
@@ -166,8 +245,8 @@ def resume_data_to_cv_content(raw_data: dict[str, Any] | BaseModel) -> CvContent
         experience=experiences,
         projects=projects,
         education=education,
-        certifications=[],
-        additional_sections=[],
+        certifications=certifications,
+        additional_sections=additional_sections,
     )
 
 
@@ -184,11 +263,7 @@ def _get_cv_generator_service(deps: AgentDeps | None = None) -> CvGeneratorServi
     except Exception:
         storage = LocalArtifactStorage(ttl_seconds=settings.CV_GENERATOR_LINK_TTL_S)
 
-    # Compiler: Prefer Remote compiler service if URL provided, fallback to LocalCvCompiler
-    if settings.CV_COMPILER_URL:
-        compiler = RemoteCvCompiler(settings.CV_COMPILER_URL)
-    else:
-        compiler = LocalCvCompiler()
+    compiler = ResilientCvCompiler(settings.CV_COMPILER_URL)
 
     service = CvGeneratorService(
         compiler, storage, timeout_s=settings.CV_GENERATOR_TIMEOUT_S
@@ -231,7 +306,7 @@ async def execute_cv_finalization(
     user_id: str,
     deps: AgentDeps | None = None,
     template_id: Literal["classic"] = "classic",
-    language: Literal["vi", "en"] = "vi",
+    language: Literal["vi", "en"] = "en",
     service: CvGeneratorService | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Core logic to finalize CV improvement session and generate PDF artifacts."""
@@ -270,7 +345,7 @@ async def execute_cv_finalization(
         )
 
     # Step 2: Convert to CvContent schema
-    cv_content = resume_data_to_cv_content(session.revised_resume_data)
+    cv_content = resume_data_to_cv_content(session.revised_resume_data, language=language)
 
     # Step 3: Run CV generator service
     generator_service = service or _get_cv_generator_service(deps)
@@ -300,6 +375,25 @@ async def execute_cv_finalization(
         pdf_url=pdf_url,
     )
     await repo.transition_step(session.id, CvImprovementStep.PDF_GENERATED)
+
+    # Checkpoint completed task progress in TaskProgressManager (K4/K5)
+    try:
+        active_session_id = session.chat_session_id or session.id
+        state_mgr = TaskProgressManager(db)
+        await state_mgr.update_and_checkpoint(
+            session_id=active_session_id,
+            user_id=user_id,
+            task_type="career_consulting",
+            update=TaskStateUpdate(
+                stage="COMPLETED",
+                goal="Tối ưu hóa và xuất bản CV",
+                completed_steps_add=["Phê duyệt đề xuất cải thiện", "Biên dịch LaTeX và xuất PDF"],
+                pending_steps=[],
+                next_action="Tải file PDF CV hoàn chỉnh để ứng tuyển",
+            ),
+        )
+    except Exception as exc:
+        log_step("cv_improvement.checkpoint_error", error=str(exc))
 
     # Step 6: Construct markdown report
     approved_count = sum(
@@ -347,7 +441,7 @@ async def finalize_and_generate_cv(
     ctx: RunContext[AgentDeps],
     session_id: str | None = None,
     template_id: Literal["classic"] = "classic",
-    language: Literal["vi", "en"] = "vi",
+    language: Literal["vi", "en"] = "en",
 ) -> str:
     """Finalize approved CV improvements, compile LaTeX/PDF, and return download link.
 

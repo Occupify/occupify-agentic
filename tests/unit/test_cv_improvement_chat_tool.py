@@ -196,6 +196,170 @@ async def test_review_and_improve_cv_success(
     assert sessions[0].status == CvImprovementStep.WAITING_USER_REVIEW
 
 
+@pytest.mark.asyncio
+async def test_review_and_improve_cv_general_review(
+    test_db: AsyncSession, current_user, monkeypatch
+):
+    deps = AgentDeps(user=current_user, session_id="chat-sess-general", db=test_db)
+    ctx = MagicMock(spec=RunContext)
+    ctx.deps = deps
+
+    monkeypatch.setattr(
+        "app.features.cv_improvement.chat_tool._find_candidate_cv",
+        AsyncMock(return_value=CvText(text="Tran Van B - Senior Java Dev")),
+    )
+
+    async def mock_analyze(self, session_id, user_id=None, deps=None):
+        repo = CvImprovementRepository(self.db)
+        return await repo.save_suggestions(
+            session_id,
+            {
+                "target_role": "Tiêu chuẩn HR chuyên nghiệp",
+                "summary": "CV có cấu trúc tốt, cần làm nổi bật kỹ năng dẫn dắt.",
+                "strengths": ["Java Core", "Spring Boot"],
+                "missing_skills": [],
+                "suggestions": [
+                    {
+                        "id": "sug-gen-1",
+                        "section": "Kinh nghiệm",
+                        "target_original_text": "Phát triển các module theo Jira",
+                        "suggested_revised_text": "Thiết kế và phát triển 5+ microservices cốt lõi",
+                        "reason": "Nhấn mạnh vai trò thiết kế kiến trúc",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.features.cv_improvement.workflow.CvImprovementWorkflow.analyze",
+        mock_analyze,
+    )
+
+    # General review with no JD
+    res = await review_and_improve_cv(ctx, general_review=True)
+    assert "Kết Quả Phân Tích & Đề Xuất Cải Thiện CV" in res
+    assert "Tiêu chuẩn HR chuyên nghiệp" in res
+    assert "sug-gen-1" in res
+
+
+@pytest.mark.asyncio
+async def test_review_and_improve_cv_with_raw_text(
+    test_db: AsyncSession, current_user, monkeypatch
+):
+    deps = AgentDeps(user=current_user, session_id="chat-sess-raw", db=test_db)
+    ctx = MagicMock(spec=RunContext)
+    ctx.deps = deps
+
+    # No uploaded PDF
+    monkeypatch.setattr(
+        "app.features.cv_improvement.chat_tool._find_candidate_cv",
+        AsyncMock(return_value=None),
+    )
+
+    async def mock_analyze(self, session_id, user_id=None, deps=None):
+        repo = CvImprovementRepository(self.db)
+        return await repo.save_suggestions(
+            session_id,
+            {
+                "target_role": "Frontend Developer",
+                "summary": "Kinh nghiệm phong phú với React.",
+                "strengths": ["React", "TypeScript"],
+                "missing_skills": [],
+                "suggestions": [
+                    {
+                        "id": "sug-raw-1",
+                        "section": "Kỹ năng",
+                        "target_original_text": "Làm web giao diện cơ bản",
+                        "suggested_revised_text": "Xây dựng Single Page App với Next.js và TailwindCSS",
+                        "reason": "Cụ thể hóa công nghệ",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.features.cv_improvement.workflow.CvImprovementWorkflow.analyze",
+        mock_analyze,
+    )
+
+    res = await review_and_improve_cv(
+        ctx,
+        raw_cv_text="Ứng viên: Lê Văn C, Frontend Developer 2 năm kinh nghiệm.",
+        general_review=True,
+    )
+    assert "Kết Quả Phân Tích & Đề Xuất Cải Thiện CV" in res
+    assert "sug-raw-1" in res
+
+
+@pytest.mark.asyncio
+async def test_review_and_improve_cv_from_memory(
+    test_db: AsyncSession, current_user, monkeypatch
+):
+    from app.memory.schemas import MemoryItemCreate
+    from app.memory.service import MemoryService
+
+    # Store memory facts
+    mem_service = MemoryService(test_db)
+    await mem_service.record_fact(
+        current_user.user_id,
+        MemoryItemCreate(
+            category="cv_role",
+            key="target_role",
+            value="Frontend Developer",
+            is_confirmed=True,
+        ),
+    )
+    await mem_service.record_fact(
+        current_user.user_id,
+        MemoryItemCreate(
+            category="cv_experience",
+            key="company_1",
+            value="Công ty Tech A - 2 năm làm React/TypeScript",
+            is_confirmed=True,
+        ),
+    )
+
+    deps = AgentDeps(user=current_user, session_id="chat-sess-mem", db=test_db)
+    ctx = MagicMock(spec=RunContext)
+    ctx.deps = deps
+
+    # No uploaded PDF
+    monkeypatch.setattr(
+        "app.features.cv_improvement.chat_tool._find_candidate_cv",
+        AsyncMock(return_value=None),
+    )
+
+    async def mock_analyze(self, session_id, user_id=None, deps=None):
+        repo = CvImprovementRepository(self.db)
+        return await repo.save_suggestions(
+            session_id,
+            {
+                "target_role": "Frontend Developer",
+                "summary": "Dữ liệu được tổng hợp từ phiên trao đổi.",
+                "strengths": ["React", "TypeScript"],
+                "missing_skills": [],
+                "suggestions": [
+                    {
+                        "id": "sug-mem-1",
+                        "section": "Kinh nghiệm",
+                        "target_original_text": "Công ty Tech A",
+                        "suggested_revised_text": "Lead Frontend tại Công ty Tech A",
+                        "reason": "Làm rõ vị thế",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.features.cv_improvement.workflow.CvImprovementWorkflow.analyze",
+        mock_analyze,
+    )
+
+    res = await review_and_improve_cv(ctx, general_review=True)
+    assert "Kết Quả Phân Tích & Đề Xuất Cải Thiện CV" in res
+    assert "sug-mem-1" in res
+
+
 # ---------------------------------------------------------------------------
 # record_cv_decisions Tool tests
 # ---------------------------------------------------------------------------
