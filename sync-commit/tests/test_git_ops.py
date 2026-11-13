@@ -202,3 +202,113 @@ def test_clean_working_tree_functions(git_repo: Path) -> None:
     assert cleaned is True
     assert is_clean_working_tree(str(git_repo)) is True
     assert not dirty_file.exists()
+
+
+def test_clone_or_fetch_detached_head_remote(tmp_path: Path) -> None:
+    """Test clone_or_fetch against a remote repo in detached HEAD state (e.g. Jenkins)."""
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=remote_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=remote_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=remote_dir, check=True)
+    (remote_dir / "README.md").write_text("hello")
+    subprocess.run(["git", "add", "."], cwd=remote_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=remote_dir, check=True)
+
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=remote_dir, capture_output=True, text=True
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", sha], cwd=remote_dir, check=True
+    )
+    subprocess.run(["git", "checkout", "--detach", sha], cwd=remote_dir, check=True)
+    subprocess.run(["git", "branch", "-D", "main"], cwd=remote_dir, check=True)
+
+    target_dir = tmp_path / "target"
+    # First clone
+    clone_or_fetch(repo_url=str(remote_dir), target_dir=str(target_dir), branch="main")
+    assert target_dir.exists()
+
+    # Second fetch into existing repo
+    clone_or_fetch(repo_url=str(remote_dir), target_dir=str(target_dir), branch="main")
+    assert target_dir.exists()
+
+
+def test_push_branch_with_force(tmp_path: Path, monkeypatch) -> None:
+    """Test push_branch passes --force flag when force=True."""
+    from sync_engine.git_ops import push_branch
+
+    captured_cmds = []
+
+    def mock_run_git(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        import subprocess
+
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("sync_engine.git_ops._run_git", mock_run_git)
+
+    push_branch(
+        repo_dir=str(tmp_path),
+        branch_name="sync/b/pr-1",
+        remote_url="https://github.com/example/repo.git",
+        token="secret",
+        force=True,
+    )
+
+    assert len(captured_cmds) == 1
+    assert "--force" in captured_cmds[0]
+    assert "-u" in captured_cmds[0]
+    assert "sync/b/pr-1" in captured_cmds[0]
+
+
+def test_apply_patch_or_commit_tree_fallback(tmp_path: Path) -> None:
+    """Test apply_patch_or_commit falls back to source tree extraction when patch check fails."""
+    source_dir = tmp_path / "src_repo"
+    target_dir = tmp_path / "tgt_repo"
+    source_dir.mkdir()
+    target_dir.mkdir()
+
+    # Init source repo
+    subprocess.run(["git", "init", "-b", "main"], cwd=source_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=source_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=source_dir, check=True)
+    (source_dir / "app.py").write_text("print('version 2')\n")
+    subprocess.run(["git", "add", "."], cwd=source_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "v2 commit"], cwd=source_dir, check=True)
+    sha_v2 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=source_dir, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Init target repo with different base (so patch fails)
+    subprocess.run(["git", "init", "-b", "main"], cwd=target_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=target_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=target_dir, check=True)
+    (target_dir / "app.py").write_text("print('completely different')\n")
+    subprocess.run(["git", "add", "."], cwd=target_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "initial target"], cwd=target_dir, check=True)
+
+    # Deliberately invalid patch to trigger check failure
+    bad_patch = """diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -10,3 +10,4 @@
+ non_existent_context_lines
+"""
+
+    success, err = apply_patch_or_commit(
+        repo_dir=str(target_dir),
+        patch_text=bad_patch,
+        author_name="Dev",
+        author_email="dev@example.com",
+        author_date="2026-11-13T10:00:00Z",
+        commit_message="Sync app.py via fallback",
+        source_dir=str(source_dir),
+        source_commit_sha=sha_v2,
+        changed_files=["app.py"],
+    )
+
+    assert success is True
+    assert err is None
+    # File in target must now match source v2
+    assert (target_dir / "app.py").read_text() == "print('version 2')\n"
