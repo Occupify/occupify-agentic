@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import subprocess
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -294,6 +295,52 @@ class GitOps:
         _run_git(["git", "checkout", "-B", new_branch, start_point], cwd=repo_dir, check=True)
 
     @staticmethod
+    def apply_files_from_source(
+        source_dir: str,
+        target_dir: str,
+        commit_sha: str,
+        changed_files: list[str],
+    ) -> tuple[bool, str | None]:
+        """Extract changed files directly from source repo at commit_sha and copy into target_dir.
+
+        Args:
+            source_dir: Path to source repository directory.
+            target_dir: Path to target repository directory.
+            commit_sha: Commit SHA on source repository to extract from.
+            changed_files: List of file paths changed in the pull request.
+
+        Returns:
+            Tuple of (success: bool, error_message: str | None).
+        """
+        try:
+            for file_path in changed_files:
+                dest = Path(target_dir) / file_path
+                proc = _run_git(
+                    ["git", "show", f"{commit_sha}:{file_path}"],
+                    cwd=source_dir,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    content = (
+                        proc.stdout
+                        if isinstance(proc.stdout, bytes)
+                        else proc.stdout.encode("utf-8")
+                    )
+                    dest.write_bytes(content)
+                    logger.debug("Extracted %s from source commit %s", file_path, commit_sha)
+                else:
+                    if dest.exists():
+                        dest.unlink()
+                        logger.debug(
+                            "Deleted %s (file removed in source commit %s)", file_path, commit_sha
+                        )
+            return True, None
+        except Exception as exc:
+            logger.error("Source tree extraction failed: %s", exc)
+            return False, str(exc)
+
+    @staticmethod
     def apply_patch_or_commit(
         repo_dir: str,
         patch_text: str,
@@ -302,6 +349,9 @@ class GitOps:
         author_date: str,
         commit_message: str,
         co_authors: list[tuple[str, str]] | None = None,
+        source_dir: str | None = None,
+        source_commit_sha: str | None = None,
+        changed_files: list[str] | None = None,
     ) -> tuple[bool, str | None]:
         """Apply patch to current working directory and commit with strict author attribution.
 
@@ -317,6 +367,9 @@ class GitOps:
             author_date: Original commit author date (ISO 8601 or git date format).
             commit_message: Commit message title and body.
             co_authors: Optional list of (Name, Email) tuples.
+            source_dir: Optional path to source repository for tree fallback.
+            source_commit_sha: Optional source commit SHA for tree fallback.
+            changed_files: Optional list of changed files for tree fallback.
 
         Returns:
             Tuple of (success: bool, error_message: str | None).
@@ -339,28 +392,52 @@ class GitOps:
             )
             conflict_msg = stderr_msg.strip() or "Patch conflict detected during git apply --check"
             logger.warning("Git apply --check failed: %s", conflict_msg)
-            # Clean working directory
-            _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
-            _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
-            return False, conflict_msg
 
-        # 2. Apply patch
-        apply_proc = _run_git(
-            ["git", "apply", "--whitespace=nowarn", "-"],
-            cwd=repo_dir,
-            input_data=patch_bytes,
-        )
-        if apply_proc.returncode != 0:
-            stderr_msg = (
-                apply_proc.stderr
-                if isinstance(apply_proc.stderr, str)
-                else apply_proc.stderr.decode("utf-8", errors="replace")
+            # Source tree extraction fallback when git apply fails on context mismatch
+            if source_dir and source_commit_sha and changed_files:
+                logger.info(
+                    "Attempting Source Tree Extraction Fallback for %d changed files at commit %s...",
+                    len(changed_files),
+                    source_commit_sha,
+                )
+                _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+                _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+                fallback_ok, fallback_err = GitOps.apply_files_from_source(
+                    source_dir=source_dir,
+                    target_dir=repo_dir,
+                    commit_sha=source_commit_sha,
+                    changed_files=changed_files,
+                )
+                if not fallback_ok:
+                    _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+                    _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+                    return (
+                        False,
+                        f"Patch failed ({conflict_msg}) and tree fallback failed: {fallback_err}",
+                    )
+            else:
+                # Clean working directory
+                _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+                _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+                return False, conflict_msg
+        else:
+            # 2. Apply patch cleanly
+            apply_proc = _run_git(
+                ["git", "apply", "--whitespace=nowarn", "-"],
+                cwd=repo_dir,
+                input_data=patch_bytes,
             )
-            err_msg = f"Failed applying patch: {stderr_msg.strip()}"
-            logger.error(err_msg)
-            _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
-            _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
-            return False, err_msg
+            if apply_proc.returncode != 0:
+                stderr_msg = (
+                    apply_proc.stderr
+                    if isinstance(apply_proc.stderr, str)
+                    else apply_proc.stderr.decode("utf-8", errors="replace")
+                )
+                err_msg = f"Failed applying patch: {stderr_msg.strip()}"
+                logger.error(err_msg)
+                _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+                _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+                return False, err_msg
 
         # 3. Stage all modified and new files
         _run_git(["git", "add", "-A"], cwd=repo_dir, check=True)
