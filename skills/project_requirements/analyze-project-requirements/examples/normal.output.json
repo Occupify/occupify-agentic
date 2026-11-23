@@ -1,0 +1,42 @@
+{
+  "suggested_requirements": [
+    {
+      "field_id": "teacher_availability",
+      "value": "Teachers can set available lesson times",
+      "provenance": "AI_SUGGESTED",
+      "status": "PROPOSED"
+    }
+  ],
+  "missing_fields": [
+    {
+      "field_id": "timeline",
+      "reason": "No target delivery date was given."
+    }
+  ],
+  "ambiguities": [],
+  "conflicts": [],
+  "reasons_for_suggestions": {
+    "teacher_availability": "Availability helps prevent double bookings."
+  },
+  "skipped_fields": [],
+  "extracted_requirements": [
+    {
+      "field_id": "platform",
+      "value": "Web application",
+      "provenance": "USER_PROVIDED",
+      "status": "CONFIRMED"
+    },
+    {
+      "field_id": "booking",
+      "value": "Students can book lessons with music teachers",
+      "provenance": "USER_PROVIDED",
+      "status": "CONFIRMED"
+    },
+    {
+      "field_id": "payments",
+      "value": "Students can pay online",
+      "provenance": "USER_PROVIDED",
+      "status": "CONFIRMED"
+    }
+  ]
+}

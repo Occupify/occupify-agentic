@@ -23,8 +23,12 @@ skills/
 ├── matching/
 │   ├── match-skills/                   # Job skills vs profile -> SkillMatchResult
 │   └── assess-job-fit/                 # Requirement checking -> ProjectAssessment
-└── search/
-    └── plan-job-search/                # Multi-round job search -> SearchDecision
+├── search/
+│   └── plan-job-search/                # Multi-round job search -> SearchDecision
+└── project_requirements/
+    ├── analyze-project-requirements/   # Employer idea -> requirement analysis
+    ├── design-clarification-questions/ # Missing details -> clarification questions
+    └── build-project-specification/    # Collected facts -> specification proposal
 ```
 
 ## Naming Conventions
@@ -54,6 +58,7 @@ used_by:
 ## Add-a-Skill Checklist
 1. Create `skills/<domain>/<name>/SKILL.md` with required frontmatter.
 2. Define the Pydantic output model in `app/skill_schemas/`.
-3. Add at least two synthetic examples in `examples/` (`.input.md` and `.output.json`).
-4. Validate library: `make skills-check`
-5. Regenerate catalog: `make skills-catalog`
+3. Add synthetic input/output examples in `examples/`; use `.input.json` when the skill declares a Pydantic input schema. Legacy skills may continue using `.input.md`.
+4. Versioned contracts declare `version` (semantic contract version) and `input` (fully qualified Pydantic input model); `skill_version` remains a prompt content hash.
+5. Validate library: `make skills-check`
+6. Regenerate catalog: `make skills-catalog`

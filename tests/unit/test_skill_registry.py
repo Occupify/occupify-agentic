@@ -1,3 +1,5 @@
+import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -62,6 +64,113 @@ def test_output_type_comes_from_frontmatter():
     meta = registry.get("extract-candidate-profile")
     assert meta is not None
     assert meta.output_type is CandidateProfile
+
+
+def test_project_requirement_skills_load_typed_contract_metadata():
+    registry = SkillRegistry()
+    registry.scan(Path("skills"))
+
+    expected = {
+        "analyze-project-requirements": (
+            "app.skill_schemas.project_requirements.RequirementAnalysisInput",
+            "app.skill_schemas.project_requirements.RequirementAnalysisResult",
+        ),
+        "design-clarification-questions": (
+            "app.skill_schemas.project_requirements.ClarificationInput",
+            "app.skill_schemas.project_requirements.ClarificationResult",
+        ),
+        "build-project-specification": (
+            "app.skill_schemas.project_requirements.SpecificationBuilderInput",
+            "app.skill_schemas.project_requirements.SpecificationBuilderResult",
+        ),
+    }
+    for name, (input_path, output_path) in expected.items():
+        meta = registry.get(name)
+        assert meta is not None
+        assert meta.input_str == input_path
+        assert meta.input_type is not None
+        assert meta.output_str == output_path
+        assert meta.output_type is not None
+        assert meta.version == "1.0.0"
+        assert len(meta.skill_version) == 12
+
+
+def test_versioned_skill_requires_all_contract_components(tmp_path):
+    skill_dir = tmp_path / "incomplete-contract"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: analyze-project-requirements\n"
+        "description: Test\n"
+        "version: 1.0.0\n"
+        "input: app.skill_schemas.project_requirements.RequirementAnalysisInput\n"
+        "output: app.skill_schemas.project_requirements.RequirementAnalysisResult\n"
+        "shared_references: []\n"
+        "tools: []\n"
+        "used_by: []\n"
+        "---\n"
+        "# Metadata\nIncomplete contract.\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SkillValidationError) as exc:
+        validate_skills_directory(tmp_path)
+    message = str(exc.value)
+    assert "Instructions" in message
+    assert "Input Schema" in message
+    assert "Output Schema" in message
+    assert "Constraints" in message
+    assert "Examples" in message
+    assert "Final Check" in message
+
+
+def test_uc5_skill_validation_rejects_schema_valid_cross_input_mismatch(tmp_path):
+    source_dir = Path("skills/project_requirements/analyze-project-requirements")
+    skills_dir = tmp_path / "skills"
+    skill_dir = skills_dir / "project_requirements" / source_dir.name
+    skill_dir.parent.mkdir(parents=True)
+    shutil.copytree(source_dir, skill_dir)
+
+    input_path = skill_dir / "examples" / "normal.input.json"
+    input_data = json.loads(input_path.read_text(encoding="utf-8"))
+    input_data["existing_requirements"][0]["value"] = "Native mobile application"
+    input_path.write_text(json.dumps(input_data), encoding="utf-8")
+
+    with pytest.raises(SkillValidationError, match="Example pair normal"):
+        validate_skills_directory(skills_dir)
+
+
+def test_legacy_skill_without_input_and_version_remains_valid():
+    registry = SkillRegistry()
+    registry.scan(Path("skills"))
+    legacy_meta = registry.get("extract-candidate-profile")
+    assert legacy_meta is not None
+    assert legacy_meta.input_str == ""
+    assert legacy_meta.input_type is None
+    assert legacy_meta.version == ""
+
+    validate_skills_directory(Path("skills"))
+
+
+def test_input_model_must_resolve_to_pydantic_base_model(tmp_path):
+    skill_dir = tmp_path / "invalid-input-model"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: invalid-input-model\n"
+        "description: Test\n"
+        "input: app.agents.skill_registry.SkillRegistry\n"
+        "output: app.skill_schemas.candidate.CandidateProfile\n"
+        "shared_references: []\n"
+        "tools: []\n"
+        "used_by: []\n"
+        "---\n"
+        "Legacy contract.\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SkillValidationError, match="Pydantic BaseModel"):
+        validate_skills_directory(tmp_path)
 
 
 def test_skill_version_stable_and_changes_with_content(tmp_path):

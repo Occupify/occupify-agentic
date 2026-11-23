@@ -1,0 +1,23 @@
+{
+  "requirements": [
+    {
+      "field_id": "order_submission",
+      "value": "Customers can submit a cake order",
+      "provenance": "USER_PROVIDED",
+      "status": "CONFIRMED"
+    }
+  ],
+  "missing_fields": [
+    {
+      "field_id": "payments",
+      "reason": "The payment method is not decided."
+    },
+    {
+      "field_id": "fulfillment",
+      "reason": "Pickup or delivery has not been decided."
+    }
+  ],
+  "skipped_fields": [
+    "timeline"
+  ]
+}

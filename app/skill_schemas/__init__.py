@@ -6,6 +6,23 @@ from app.skill_schemas.matching import (
     SkillMatchResult,
     SkillVerdict,
 )
+from app.skill_schemas.project_requirements import (
+    ClarificationInput,
+    ClarificationQuestion,
+    ClarificationResult,
+    JobPositionSuggestion,
+    MissingRequirement,
+    ProjectSpecification,
+    RequirementAmbiguity,
+    RequirementAnalysisInput,
+    RequirementAnalysisResult,
+    RequirementConflict,
+    RequirementFact,
+    RequirementProvenance,
+    RequirementStatus,
+    SpecificationBuilderInput,
+    SpecificationBuilderResult,
+)
 from app.skill_schemas.search import SearchDecision, SearchMoreArgs
 
 __all__ = [
@@ -19,4 +36,19 @@ __all__ = [
     "SkillMatchResult",
     "SearchMoreArgs",
     "SearchDecision",
+    "RequirementProvenance",
+    "RequirementStatus",
+    "RequirementFact",
+    "MissingRequirement",
+    "RequirementAmbiguity",
+    "RequirementConflict",
+    "RequirementAnalysisInput",
+    "RequirementAnalysisResult",
+    "ClarificationInput",
+    "ClarificationQuestion",
+    "ClarificationResult",
+    "JobPositionSuggestion",
+    "SpecificationBuilderInput",
+    "ProjectSpecification",
+    "SpecificationBuilderResult",
 ]

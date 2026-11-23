@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import importlib
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,11 @@ import yaml
 from pydantic import BaseModel
 
 ALLOWED_TOOLS = {"search_more", "search_filter_projects", "get_project_detail"}
+VERSIONED_CONTRACT_SKILLS = {
+    "analyze-project-requirements",
+    "design-clarification-questions",
+    "build-project-specification",
+}
 
 
 class SkillValidationError(Exception):
@@ -25,6 +31,9 @@ class SkillMeta:
     description: str
     output_str: str
     output_type: type[BaseModel]
+    input_str: str = ""
+    input_type: type[BaseModel] | None = None
+    version: str = ""
     shared_references: list[str] = field(default_factory=list)
     tools: list[str] = field(default_factory=list)
     used_by: list[str] = field(default_factory=list)
@@ -54,6 +63,26 @@ def _resolve_model(model_str: str) -> type[BaseModel]:
     if not isinstance(cls, type) or not issubclass(cls, BaseModel):
         raise TypeError(f"{model_str} is not a Pydantic BaseModel")
     return cls
+
+
+def _validate_uc5_example_pair(
+    name: str,
+    input_data: BaseModel,
+    result: BaseModel,
+) -> None:
+    """Run the UC5 cross-input rules after each side passes its own schema."""
+    from app.skill_schemas.project_requirements import (
+        validate_clarification_result,
+        validate_requirement_analysis_result,
+        validate_specification_builder_result,
+    )
+
+    validators = {
+        "analyze-project-requirements": validate_requirement_analysis_result,
+        "design-clarification-questions": validate_clarification_result,
+        "build-project-specification": validate_specification_builder_result,
+    }
+    validators[name](input_data, result)
 
 
 def assemble_skill_prompt(
@@ -111,6 +140,12 @@ class SkillRegistry:
             except Exception:
                 out_type = None
 
+            input_str = fm.get("input", "")
+            try:
+                in_type = _resolve_model(input_str) if input_str else None
+            except Exception:
+                in_type = None
+
             shared_refs = fm.get("shared_references", [])
             tools = fm.get("tools", [])
             used_by = fm.get("used_by", [])
@@ -124,6 +159,9 @@ class SkillRegistry:
                 description=fm.get("description", ""),
                 output_str=output_str,
                 output_type=out_type,
+                input_str=input_str,
+                input_type=in_type,
+                version=fm.get("version", ""),
                 shared_references=shared_refs,
                 tools=tools,
                 used_by=used_by,
@@ -156,7 +194,7 @@ def validate_skills_directory(skills_dir: Path) -> list[str]:
 
     for sf in skill_files:
         content = sf.read_text(encoding="utf-8")
-        fm, _ = _parse_frontmatter(content)
+        fm, body = _parse_frontmatter(content)
         name = fm.get("name")
         if not name:
             errors.append(f"Missing skill name in {sf}")
@@ -168,6 +206,7 @@ def validate_skills_directory(skills_dir: Path) -> list[str]:
 
         # Check output model
         output_str = fm.get("output")
+        out_cls = None
         if not output_str:
             errors.append(f"Missing output model in {sf}")
         else:
@@ -176,6 +215,47 @@ def validate_skills_directory(skills_dir: Path) -> list[str]:
             except Exception as e:
                 errors.append(f"Output model '{output_str}' in {sf} cannot be imported: {e}")
                 out_cls = None
+
+        version = fm.get("version")
+        input_str = fm.get("input")
+        input_cls = None
+        versioned_contract = bool(version)
+        if input_str:
+            try:
+                input_cls = _resolve_model(input_str)
+            except Exception as e:
+                errors.append(f"Input model '{input_str}' in {sf} cannot be imported: {e}")
+        if versioned_contract:
+            if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+                errors.append(f"Invalid semantic contract version in {sf}: {version!r}")
+            if not input_str:
+                errors.append(f"Missing input model in versioned skill {sf}")
+
+            required_metadata = (
+                "name",
+                "description",
+                "output",
+                "shared_references",
+                "tools",
+                "used_by",
+            )
+            for key in required_metadata:
+                if key not in fm:
+                    errors.append(f"Missing metadata field '{key}' in versioned skill {sf}")
+
+            required_sections = (
+                "Metadata",
+                "Instructions",
+                "Input Schema",
+                "Output Schema",
+                "Constraints",
+                "Examples",
+                "Final Check",
+            )
+            headings = set(re.findall(r"^#\s+(.+?)\s*$", body, flags=re.MULTILINE))
+            for section in required_sections:
+                if section not in headings:
+                    errors.append(f"Missing contract component '{section}' in {sf}")
 
         # Check shared references
         shared_refs = fm.get("shared_references", [])
@@ -191,15 +271,67 @@ def validate_skills_directory(skills_dir: Path) -> list[str]:
                 errors.append(f"Tool '{t}' in {sf} is not allowed")
 
         # Check examples
-        if out_cls:
-            examples_dir = sf.parent / "examples"
-            if examples_dir.exists() and examples_dir.is_dir():
-                for out_file in examples_dir.glob("*.output.json"):
-                    try:
-                        ex_data = json.loads(out_file.read_text(encoding="utf-8"))
-                        out_cls.model_validate(ex_data)
-                    except Exception as e:
-                        errors.append(f"Example output {out_file} failed validation: {e}")
+        examples_dir = sf.parent / "examples"
+        has_input_examples = examples_dir.exists() and (
+            list(examples_dir.glob("*.input.md")) or list(examples_dir.glob("*.input.json"))
+        )
+        has_output_examples = examples_dir.exists() and list(examples_dir.glob("*.output.json"))
+        if versioned_contract and not (has_input_examples and has_output_examples):
+            errors.append(f"Versioned skill {sf} must include input and output examples")
+
+        if versioned_contract and name in VERSIONED_CONTRACT_SKILLS:
+            expected_scenarios = {"normal", "incomplete", "ambiguous"}
+            input_files = (
+                {
+                    path.name.removesuffix(".input.json"): path
+                    for path in examples_dir.glob("*.input.json")
+                }
+                if examples_dir.exists()
+                else {}
+            )
+            output_files = (
+                {
+                    path.name.removesuffix(".output.json"): path
+                    for path in examples_dir.glob("*.output.json")
+                }
+                if examples_dir.exists()
+                else {}
+            )
+            for unexpected in sorted(set(input_files) - expected_scenarios):
+                errors.append(f"Unexpected structured input example '{unexpected}' in {sf}")
+            for unexpected in sorted(set(output_files) - expected_scenarios):
+                errors.append(f"Unexpected output example '{unexpected}' in {sf}")
+            if examples_dir.exists() and list(examples_dir.glob("*.input.md")):
+                errors.append(f"UC5 examples in {sf} must use structured .input.json files")
+            for scenario in sorted(expected_scenarios):
+                input_file = input_files.get(scenario)
+                output_file = output_files.get(scenario)
+                if input_file is None:
+                    errors.append(f"Missing structured {scenario} input example in {sf}")
+                if output_file is None:
+                    errors.append(f"Missing {scenario} output example in {sf}")
+                if (
+                    input_file is None
+                    or output_file is None
+                    or input_cls is None
+                    or out_cls is None
+                ):
+                    continue
+                try:
+                    input_json = json.loads(input_file.read_text(encoding="utf-8"))
+                    output_json = json.loads(output_file.read_text(encoding="utf-8"))
+                    input_data = input_cls.model_validate(input_json)
+                    result = out_cls.model_validate(output_json)
+                    _validate_uc5_example_pair(name, input_data, result)
+                except Exception as e:
+                    errors.append(f"Example pair {scenario} in {sf} failed validation: {e}")
+        elif out_cls and examples_dir.exists() and examples_dir.is_dir():
+            for out_file in examples_dir.glob("*.output.json"):
+                try:
+                    ex_data = json.loads(out_file.read_text(encoding="utf-8"))
+                    out_cls.model_validate(ex_data)
+                except Exception as e:
+                    errors.append(f"Example output {out_file} failed validation: {e}")
 
     if errors:
         raise SkillValidationError("; ".join(errors))

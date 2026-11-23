@@ -1,0 +1,37 @@
+{
+  "specification": {
+    "title": {
+      "field_id": "title",
+      "value": "Cake ordering website",
+      "provenance": "AI_SUGGESTED",
+      "status": "PROPOSED"
+    },
+    "description": {
+      "field_id": "description",
+      "value": "A website where customers can submit cake orders.",
+      "provenance": "AI_SUGGESTED",
+      "status": "PROPOSED"
+    },
+    "functional_requirements": [
+      {
+        "field_id": "order_submission",
+        "value": "Customers can submit a cake order",
+        "provenance": "USER_PROVIDED",
+        "status": "CONFIRMED"
+      }
+    ],
+    "unresolved_information": [
+      {
+        "field_id": "payments",
+        "reason": "The payment method is not decided."
+      },
+      {
+        "field_id": "fulfillment",
+        "reason": "Pickup or delivery has not been decided."
+      }
+    ],
+    "skipped_fields": [
+      "timeline"
+    ]
+  }
+}
