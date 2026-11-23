@@ -167,6 +167,7 @@ class ClarificationInput(BaseModel):
     requirements: list[RequirementFact] = Field(default_factory=list)
     missing_fields: list[MissingRequirement] = Field(default_factory=list)
     ambiguities: list[RequirementAmbiguity] = Field(default_factory=list)
+    conflicts: list[RequirementConflict] = Field(default_factory=list)
 
 
 class ClarificationQuestion(BaseModel):

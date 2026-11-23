@@ -192,6 +192,45 @@ def test_clarification_rejects_duplicate_field_questions():
         validate_clarification_result(ClarificationInput(), result)
 
 
+def test_clarification_input_supports_conflicts_and_legacy_inputs():
+    legacy_input = ClarificationInput.model_validate(
+        {
+            "requirements": [],
+            "missing_fields": [],
+            "ambiguities": [],
+        }
+    )
+    assert legacy_input.conflicts == []
+
+    conflict_input = ClarificationInput.model_validate(
+        {
+            "requirements": [],
+            "missing_fields": [],
+            "ambiguities": [],
+            "conflicts": [
+                {
+                    "field_id": "platform",
+                    "description": "The platform requirements conflict.",
+                    "statements": ["Web only", "Native phone apps required"],
+                }
+            ],
+        }
+    )
+    result = ClarificationResult(
+        questions=[
+            {
+                "field_id": "platform",
+                "question": "Should the project support a website, native phone apps, or both?",
+                "priority": 1,
+                "suggested_answers": ["Website only", "Phone apps only", "Both"],
+                "can_skip": False,
+            }
+        ]
+    )
+    validate_clarification_result(conflict_input, result)
+    assert result.questions[0].field_id == conflict_input.conflicts[0].field_id
+
+
 def test_ambiguities_and_conflicts_require_multiple_explicit_options():
     ambiguous = RequirementAnalysisResult(
         extracted_requirements=[],

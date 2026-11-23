@@ -1,6 +1,6 @@
 ---
 name: design-clarification-questions
-description: Designs concise, prioritized employer questions for missing or ambiguous project requirements, with optional answers and explicit skip support.
+description: Designs concise, prioritized employer questions for missing, ambiguous, or conflicting project requirements, with optional answers and explicit skip support.
 version: 1.0.0
 input: app.skill_schemas.project_requirements.ClarificationInput
 output: app.skill_schemas.project_requirements.ClarificationResult
@@ -13,11 +13,12 @@ used_by:
 Purpose: propose the next small set of useful clarification questions. The semantic contract version is `1.0.0`; the registry's `skill_version` remains a hash of the assembled prompt.
 
 # Instructions
-1. Review missing fields and ambiguities alongside all known requirement facts.
-2. Exclude every field already confirmed or explicitly skipped.
-3. Rank questions by how much the answer affects scope, feasibility, budget, or delivery.
-4. Write concise, nontechnical questions and add optional answer choices only when they help.
-5. Mark whether the employer may skip each question. Return no more than three distinct field questions.
+1. Review missing fields, ambiguities, conflicts, and all known requirement facts.
+2. Prioritize questions that resolve contradictory requirements. State the competing requirements neutrally and ask the employer to choose; never decide which conflicting statement is correct.
+3. Exclude every field already confirmed or explicitly skipped, and never override a confirmed requirement or previous user decision.
+4. Rank remaining questions by how much the answer affects scope, feasibility, budget, or delivery.
+5. Write concise, nontechnical questions and add optional answer choices only when they help.
+6. Mark whether the employer may skip each question. Return no more than three distinct field questions.
 
 # Input Schema
 Input is `app.skill_schemas.project_requirements.ClarificationInput`.
@@ -27,6 +28,7 @@ Return `app.skill_schemas.project_requirements.ClarificationResult`. Each questi
 
 # Constraints
 - Never fabricate an answer or treat a suggested answer as selected.
+- Do not arbitrarily choose one side of a conflict as correct; ask the employer to resolve it.
 - Do not ask about confirmed or skipped fields, or repeat a question for the same field.
 - Return at most three questions; an empty list is valid when no useful clarification remains.
 - Do not publish projects, write to databases, or invoke external write operations.
