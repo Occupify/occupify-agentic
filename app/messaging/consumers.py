@@ -15,6 +15,19 @@ logger = logging.getLogger(__name__)
 broker = get_broker()
 
 
+def _unwrap_project_reply(reply: dict[str, Any] | None) -> dict[str, Any]:
+    """Unwraps core.project.get reply['data']['data'] (or reply['data']) per core_project_rpc.schema.json."""
+    if not reply or not reply.get("ok"):
+        return {}
+    outer = reply.get("data") or {}
+    if not isinstance(outer, dict):
+        return {}
+    inner = outer.get("data")
+    if isinstance(inner, dict):
+        return inner
+    return outer
+
+
 @broker.subscriber(queue=job_sync_queue, exchange=events_exchange)
 async def handle_project_event(message: dict[str, Any], raw_message: RabbitMessage) -> None:
     """
@@ -26,6 +39,7 @@ async def handle_project_event(message: dict[str, Any], raw_message: RabbitMessa
     logger.info("Received project event [%s]", routing_key)
 
     project_id = str(message.get("id") or message.get("projectId") or "")
+    log_step("job_sync.consumer_received", routing_key=routing_key, project_id=project_id)
 
     # Deletion or closure
     status = str(message.get("status") or "").upper()
@@ -38,7 +52,7 @@ async def handle_project_event(message: dict[str, Any], raw_message: RabbitMessa
             session_maker = get_sessionmaker()
             async with session_maker() as session:
                 deleted = await delete_jobs_by_project(session, project_id)
-                log_step("job_sync.event_project_deleted", project_id=project_id, deleted=deleted)
+                log_step("job_sync.consumer_deleted", project_id=project_id, deleted=deleted)
         return
 
     # Project created or updated: resolve full data
@@ -47,13 +61,21 @@ async def handle_project_event(message: dict[str, Any], raw_message: RabbitMessa
         core_rpc = get_core_rpc()
         try:
             reply = await core_rpc.call("core.project.get", {"projectId": project_id})
-            if reply and reply.get("ok"):
-                project_data = reply.get("data") or {}
+            unwrapped = _unwrap_project_reply(reply)
+            if unwrapped:
+                project_data = unwrapped
         except Exception as exc:
             logger.warning("Failed to fetch project %s from core_rpc: %s", project_id, exc)
+            log_step(
+                "job_sync.consumer_error",
+                routing_key=routing_key,
+                project_id=project_id,
+                error_type=type(exc).__name__,
+            )
 
     if project_data and isinstance(project_data, dict):
-        await sync_single_project(project_data)
+        upserted = await sync_single_project(project_data)
+        log_step("job_sync.consumer_upserted", project_id=project_id, jobs_n=upserted)
 
 
 @broker.subscriber(queue=job_item_queue, exchange=events_exchange)
@@ -68,13 +90,19 @@ async def handle_job_event(message: dict[str, Any], raw_message: RabbitMessage) 
     job_id = str(message.get("id") or message.get("jobId") or "")
     project_id = str(message.get("projectId") or message.get("project_id") or "")
     status = str(message.get("newStatus") or message.get("status") or "").upper()
+    log_step(
+        "job_sync.consumer_received",
+        routing_key=routing_key,
+        job_id=job_id,
+        project_id=project_id,
+    )
 
     if routing_key in ("job.deleted", "job.closed") or status in ("CLOSED", "FILLED"):
         if job_id:
             session_maker = get_sessionmaker()
             async with session_maker() as session:
                 await delete_job_by_id(session, job_id)
-                log_step("job_sync.event_job_deleted", job_id=job_id)
+                log_step("job_sync.consumer_deleted", job_id=job_id)
         return
 
     # Re-sync parent project if available
@@ -82,8 +110,15 @@ async def handle_job_event(message: dict[str, Any], raw_message: RabbitMessage) 
         core_rpc = get_core_rpc()
         try:
             reply = await core_rpc.call("core.project.get", {"projectId": project_id})
-            if reply and reply.get("ok"):
-                p_data = reply.get("data") or {}
-                await sync_single_project(p_data)
+            p_data = _unwrap_project_reply(reply)
+            if p_data:
+                upserted = await sync_single_project(p_data)
+                log_step("job_sync.consumer_upserted", project_id=project_id, jobs_n=upserted)
         except Exception as exc:
             logger.warning("Failed to refresh project %s after job event: %s", project_id, exc)
+            log_step(
+                "job_sync.consumer_error",
+                routing_key=routing_key,
+                project_id=project_id,
+                error_type=type(exc).__name__,
+            )

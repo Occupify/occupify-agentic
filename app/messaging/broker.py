@@ -1,7 +1,10 @@
+from typing import Any
+
 from faststream.rabbit import RabbitBroker
 
 from app.core.config import get_settings
 from app.core.logging import log_step
+from app.messaging.topology import events_exchange
 
 _broker: RabbitBroker | None = None
 _broker_connected: bool = False
@@ -47,3 +50,22 @@ async def close_broker() -> None:
             pass
         finally:
             _broker_connected = False
+
+
+async def publish_event(routing_key: str, payload: dict[str, Any]) -> bool:
+    """Publishes an event to the shared RabbitMQ events exchange when connected."""
+    if not is_broker_connected():
+        log_step("job_sync.producer_skipped", routing_key=routing_key, reason="broker_disconnected")
+        return False
+    try:
+        broker = get_broker()
+        await broker.publish(payload, exchange=events_exchange, routing_key=routing_key)
+        log_step("job_sync.producer_published", routing_key=routing_key)
+        return True
+    except Exception as exc:
+        log_step(
+            "job_sync.producer_error",
+            routing_key=routing_key,
+            error_type=type(exc).__name__,
+        )
+        return False
