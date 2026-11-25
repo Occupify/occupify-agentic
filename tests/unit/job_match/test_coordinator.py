@@ -1,0 +1,228 @@
+from unittest.mock import AsyncMock
+
+import pytest
+from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from app.agents.deps import AgentDeps
+from app.core.security import CurrentUser
+from app.features.job_match.multi_agent.coordinator import CoordinatorAgent
+from app.features.job_match.multi_agent.schemas import (
+    ClassifiedJobMatch,
+    CoordinatorTaskInput,
+    ExplainerAgentOutput,
+    JobExplanation,
+    MatchClassification,
+    MatchingAgentOutput,
+    RankingAgentOutput,
+    VerifiedRankedItem,
+)
+from app.skill_schemas.candidate import CandidateProfile
+
+
+def _scripted_orchestrator_model(call_order: list[str]) -> FunctionModel:
+    """Simulates an Orchestrator LLM selecting tools in sequence and then returning CoordinatorSynthesis."""
+    step = {"i": 0}
+
+    def model_fn(messages, info: AgentInfo) -> ModelResponse:
+        i = step["i"]
+        step["i"] += 1
+        if i == 0:
+            call_order.append("summon_matching_agent")
+            return ModelResponse(parts=[ToolCallPart("summon_matching_agent", {})])
+        if i == 1:
+            call_order.append("summon_parallel_review_agents")
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "summon_parallel_review_agents",
+                        {"brief": {"lang": "en", "tone": "professional"}},
+                    )
+                ]
+            )
+        call_order.append("final_result")
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "status": "OK",
+                        "summary": "Found 1 strong FastAPI match.",
+                        "top_project_ids": ["p1"],
+                        "key_missing_skills": ["Docker"],
+                    },
+                )
+            ]
+        )
+
+    return FunctionModel(model_fn)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_llm_orchestrates_match_then_parallel_rank_and_explain():
+    matcher = AsyncMock()
+    matcher.run.return_value = MatchingAgentOutput(
+        profile=CandidateProfile(skills=["Python", "FastAPI"]),
+        classified_matches=[
+            ClassifiedJobMatch(
+                project_id="p1",
+                job_id="j1",
+                title="FastAPI Engineer",
+                classification=MatchClassification.STRONG_MATCH,
+                skill_coverage=0.9,
+                matched_skills=[{"name": "Python"}],
+                missing_skills=["Docker"],
+                raw_job={"requirements": ["Python", "Docker"]},
+            )
+        ],
+    )
+    ranker = AsyncMock()
+    ranker.run.return_value = RankingAgentOutput(
+        ranked_items=[
+            VerifiedRankedItem(
+                project_id="p1",
+                job_id="j1",
+                title="FastAPI Engineer",
+                rank=1,
+                match_score=92,
+                fits=True,
+                classification=MatchClassification.STRONG_MATCH,
+                double_check_passed=True,
+                matched_requirements=["Python"],
+                missing_skills=["Docker"],
+            )
+        ]
+    )
+    explainer = AsyncMock()
+    explainer.run.return_value = ExplainerAgentOutput(
+        explanations_by_job={
+            "j1": JobExplanation(
+                job_id="j1",
+                project_id="p1",
+                double_check_passed=True,
+                matched_requirements=["Python"],
+                explanation="Strong Python/FastAPI fit; missing Docker.",
+            )
+        }
+    )
+
+    call_order: list[str] = []
+    coord = CoordinatorAgent(
+        matching_agent=matcher,
+        ranking_agent=ranker,
+        explainer_agent=explainer,
+        model=_scripted_orchestrator_model(call_order),
+    )
+    deps = AgentDeps(
+        user=CurrentUser(user_id="u1", email="u1@test.com", role="USER"),
+        trace_id="trace-123",
+    )
+    res = await coord.execute(
+        CoordinatorTaskInput(
+            cv_text="Experience\nSkills: Python, FastAPI\nEducation: BSc CS",
+            lang="en",
+        ),
+        user=deps.user,
+        deps=deps,
+        run_llm_assessment=False,
+    )
+
+    assert call_order == [
+        "summon_matching_agent",
+        "summon_parallel_review_agents",
+        "final_result",
+    ]
+    assert res.trace_id == "trace-123"
+    matcher.run.assert_awaited_once()
+    ranker.run.assert_awaited_once()
+    explainer.run.assert_awaited_once()
+    assert res.synthesis is not None
+    assert res.synthesis.top_project_ids == ["p1"]
+    assert res.run_result is not None
+    assert len(res.run_result.items) == 1
+    assert res.run_result.items[0]["match_score"] == 92
+    assert "Strong Python/FastAPI fit" in res.run_result.items[0]["explanation"]
+
+
+@pytest.mark.asyncio
+async def test_coordinator_enforces_matching_before_parallel_review():
+    """If the LLM attempts summon_parallel_review_agents before matching, it receives ModelRetry."""
+    saw_retry = {"flag": False}
+    step = {"i": 0}
+
+    def out_of_order_model(messages, info: AgentInfo) -> ModelResponse:
+        for msg in messages:
+            for part in getattr(msg, "parts", []):
+                if isinstance(part, (RetryPromptPart, ToolReturnPart)) and (
+                    "summon_matching_agent" in str(part.content)
+                    or getattr(part, "outcome", None) == "retried"
+                ):
+                    saw_retry["flag"] = True
+
+        i = step["i"]
+        step["i"] += 1
+        if i == 0:
+            # Attempt parallel review prematurely
+            return ModelResponse(parts=[ToolCallPart("summon_parallel_review_agents", {})])
+        if i == 1:
+            return ModelResponse(parts=[ToolCallPart("summon_matching_agent", {})])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "status": "NO_MATCH",
+                        "summary": "No jobs found.",
+                        "top_project_ids": [],
+                        "key_missing_skills": [],
+                    },
+                )
+            ]
+        )
+
+    matcher = AsyncMock()
+    matcher.run.return_value = MatchingAgentOutput(
+        profile=CandidateProfile(skills=["Python"]),
+        classified_matches=[],
+    )
+    coord = CoordinatorAgent(
+        matching_agent=matcher,
+        ranking_agent=AsyncMock(),
+        explainer_agent=AsyncMock(),
+        model=FunctionModel(out_of_order_model),
+    )
+
+    res = await coord.execute(
+        CoordinatorTaskInput(
+            cv_text="Experience\nSkills: Python\nEducation: BSc CS",
+            lang="en",
+        ),
+        run_llm_assessment=False,
+    )
+    assert saw_retry["flag"] is True
+    assert res.synthesis is not None
+    assert res.synthesis.status == "NO_MATCH"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_rejects_non_cv_input():
+    matcher = AsyncMock()
+    ranker = AsyncMock()
+    explainer = AsyncMock()
+    coord = CoordinatorAgent(
+        matching_agent=matcher,
+        ranking_agent=ranker,
+        explainer_agent=explainer,
+        model=_scripted_orchestrator_model([]),
+    )
+
+    res = await coord.execute(
+        CoordinatorTaskInput(cv_text="just a random grocery list", lang="en"),
+        run_llm_assessment=False,
+    )
+
+    matcher.run.assert_not_called()
+    ranker.run.assert_not_called()
+    explainer.run.assert_not_called()
+    assert res.run_result is not None
+    assert res.run_result.outcome.value == "NOT_A_CV"

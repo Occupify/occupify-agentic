@@ -8,9 +8,12 @@ from app.agents.role_policy import (
 )
 
 
-def test_coordinator_cannot_invoke_matcher_or_ranker_tools():
-    authorize_tool(AgentRole.COORDINATOR, "delegate_to_matching_agent")
-    authorize_tool(AgentRole.COORDINATOR, "delegate_to_ranking_agent")
+def test_coordinator_cannot_invoke_matcher_ranker_or_explainer_tools():
+    authorize_tool(AgentRole.COORDINATOR, "summon_matching_agent")
+    authorize_tool(AgentRole.COORDINATOR, "summon_ranking_agent")
+    authorize_tool(AgentRole.COORDINATOR, "summon_explainer_agent")
+    authorize_tool(AgentRole.COORDINATOR, "summon_parallel_review_agents")
+    authorize_tool(AgentRole.COORDINATOR, "aggregate_recommendations")
 
     with pytest.raises(RolePermissionError):
         authorize_tool(AgentRole.COORDINATOR, "retrieve_candidate_jobs")
@@ -32,16 +35,23 @@ def test_matcher_allowed_and_restricted_tools():
         authorize_skill(AgentRole.MATCHER, "assess-job-fit")
 
 
-def test_ranker_explainer_allowed_and_restricted_tools():
-    authorize_tool(AgentRole.RANKER_EXPLAINER, "rerank_candidates")
-    authorize_tool(AgentRole.RANKER_EXPLAINER, "verify_requirement_evidence")
-    authorize_tool(AgentRole.RANKER_EXPLAINER, "score_and_explain_fit")
-    authorize_skill(AgentRole.RANKER_EXPLAINER, "assess-job-fit")
+def test_ranker_and_explainer_non_overlapping_roles():
+    authorize_tool(AgentRole.RANKER, "rerank_candidates")
+    authorize_tool(AgentRole.RANKER, "verify_requirement_evidence")
+    authorize_tool(AgentRole.RANKER, "compute_final_ranking")
 
     with pytest.raises(RolePermissionError):
-        authorize_tool(AgentRole.RANKER_EXPLAINER, "search_more")
+        authorize_tool(AgentRole.RANKER, "generate_fit_explanation")
     with pytest.raises(RolePermissionError):
-        authorize_skill(AgentRole.RANKER_EXPLAINER, "extract-candidate-profile")
+        authorize_skill(AgentRole.RANKER, "assess-job-fit")
+
+    authorize_tool(AgentRole.EXPLAINER, "generate_fit_explanation")
+    authorize_skill(AgentRole.EXPLAINER, "assess-job-fit")
+
+    with pytest.raises(RolePermissionError):
+        authorize_tool(AgentRole.EXPLAINER, "rerank_candidates")
+    with pytest.raises(RolePermissionError):
+        authorize_tool(AgentRole.EXPLAINER, "search_more")
 
 
 def test_unknown_role_is_denied():

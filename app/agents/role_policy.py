@@ -8,7 +8,8 @@ class AgentRole(StrEnum):
     SUBAGENT = "subagent"
     COORDINATOR = "coordinator"
     MATCHER = "matcher"
-    RANKER_EXPLAINER = "ranker_explainer"
+    RANKER = "ranker"
+    EXPLAINER = "explainer"
 
 
 class RolePermissionError(PermissionError):
@@ -24,8 +25,11 @@ class RolePermissionError(PermissionError):
 ROLE_TOOL_ALLOWLIST: dict[AgentRole, frozenset[str]] = {
     AgentRole.COORDINATOR: frozenset(
         {
-            "delegate_to_matching_agent",
-            "delegate_to_ranking_agent",
+            "summon_matching_agent",
+            "summon_ranking_agent",
+            "summon_explainer_agent",
+            "summon_parallel_review_agents",
+            "aggregate_recommendations",
         }
     ),
     AgentRole.MATCHER: frozenset(
@@ -36,11 +40,16 @@ ROLE_TOOL_ALLOWLIST: dict[AgentRole, frozenset[str]] = {
             "classify_cv_jd_match",
         }
     ),
-    AgentRole.RANKER_EXPLAINER: frozenset(
+    AgentRole.RANKER: frozenset(
         {
             "rerank_candidates",
             "verify_requirement_evidence",
-            "score_and_explain_fit",
+            "compute_final_ranking",
+        }
+    ),
+    AgentRole.EXPLAINER: frozenset(
+        {
+            "generate_fit_explanation",
         }
     ),
 }
@@ -54,7 +63,8 @@ ROLE_SKILL_ALLOWLIST: dict[AgentRole, frozenset[str]] = {
             "plan-job-search",
         }
     ),
-    AgentRole.RANKER_EXPLAINER: frozenset({"assess-job-fit"}),
+    AgentRole.RANKER: frozenset(),
+    AgentRole.EXPLAINER: frozenset({"assess-job-fit"}),
 }
 
 
