@@ -10,6 +10,7 @@ from app.features.project_requirements.domain import UC5Workflow, content_hash
 from app.features.project_requirements.schemas import UC5Recovery, UC5Stage
 
 FIXTURES = Path(__file__).with_name("cases.v1.json")
+EVIDENCE_SCHEMA = "uc5-m3-evidence-v2"
 CRITERIA = {
     "intent",
     "information",
@@ -63,6 +64,203 @@ def schedule(cases: list[dict], phase: str) -> list[dict]:
     ]
 
 
+def _invocation_evidence(
+    logs: list[dict], envelopes: list[dict], calls: list[dict], primary: str
+) -> list[str]:
+    """Join independent lifecycle, synthetic sink and model boundary by server IDs."""
+    from app.features.project_requirements.agent import uc5_agent
+
+    tool_schemas = {
+        name: tool.function_schema.json_schema
+        for name, tool in uc5_agent._function_toolset.tools.items()
+    }
+    failures = []
+    tools = [
+        row
+        for row in logs
+        if row["event"] in {"uc5.tool.started", "uc5.tool.result", "uc5.tool.error"}
+    ]
+    tool_envelopes = [
+        row
+        for row in envelopes
+        if row["event"] in {"uc5.tool.arguments", "uc5.tool.result", "uc5.tool.error"}
+    ]
+    ids = {row.get("tool_invocation_id") for row in tools + tool_envelopes}
+    for identity in ids:
+        traced = [row for row in tools if row.get("tool_invocation_id") == identity]
+        captured = [row for row in tool_envelopes if row.get("tool_invocation_id") == identity]
+        starts = [row for row in traced if row["event"] == "uc5.tool.started"]
+        ends = [row for row in traced if row["event"] != "uc5.tool.started"]
+        args = [row for row in captured if row["event"] == "uc5.tool.arguments"]
+        results = [row for row in captured if row["event"] != "uc5.tool.arguments"]
+        if not identity or not all(len(rows) == 1 for rows in (starts, ends, args, results)):
+            failures.append("TOOL_INVOCATION_INCOMPLETE")
+            continue
+        start, end, argument, result = starts[0], ends[0], args[0], results[0]
+        if (
+            {row.get("run_id") for row in traced + captured} != {primary}
+            or any(
+                row.get("parent_run_id") != start.get("parent_run_id") for row in traced + captured
+            )
+            or not start.get("tool")
+            or start.get("tool") != end.get("tool")
+            or any(row.get("payload", {}).get("tool") != start.get("tool") for row in captured)
+            or result["event"] != end["event"]
+            or traced.index(start) >= traced.index(end)
+            or captured.index(argument) >= captured.index(result)
+            or not isinstance(argument.get("payload", {}).get("arguments"), dict)
+            or not set(tool_schemas.get(start.get("tool"), {}).get("required", [])).issubset(
+                argument.get("payload", {}).get("arguments", {})
+            )
+            or (
+                result["event"] == "uc5.tool.result"
+                and not isinstance(result.get("payload", {}).get("result"), dict)
+            )
+            or (
+                result["event"] == "uc5.tool.error"
+                and not result.get("payload", {}).get("error_type")
+            )
+        ):
+            failures.append("TOOL_INVOCATION_MISMATCH")
+
+    model_logs = [
+        row
+        for row in logs
+        if row["event"]
+        in {"uc5.model_call.started", "uc5.model_call.completed", "uc5.model_call.failed"}
+    ]
+    model_envelopes = [
+        row
+        for row in envelopes
+        if row["event"]
+        in {"uc5.model_messages", "uc5.skill.arguments", "uc5.skill.result", "uc5.skill.error"}
+    ]
+    runs = {row.get("run_id") for row in model_logs + model_envelopes + calls}
+    request_ids = [call.get("request_id") for call in calls]
+    if None in request_ids or len(set(request_ids)) != len(request_ids):
+        failures.append("MODEL_REQUEST_ID_INVALID")
+
+    def normalized(messages):
+        # SDK assigns these IDs after request returns. Everything else, including
+        # original model/tool/retry parts, must agree with the independent capture.
+        return [
+            {k: v for k, v in message.items() if k not in {"run_id", "conversation_id"}}
+            for message in messages
+        ]
+
+    for run in runs:
+        traced = [row for row in model_logs if row.get("run_id") == run]
+        starts = [row for row in traced if row["event"] == "uc5.model_call.started"]
+        ends = [row for row in traced if row["event"] != "uc5.model_call.started"]
+        captured = [row for row in model_envelopes if row.get("run_id") == run]
+        histories = [row for row in captured if row["event"] == "uc5.model_messages"]
+        requests = [call for call in calls if call.get("run_id") == run]
+        if not run or not all(len(rows) == 1 for rows in (starts, ends, histories)):
+            failures.append("MODEL_INVOCATION_INCOMPLETE")
+            continue
+        start, end, history = starts[0], ends[0], histories[0]
+        messages = history.get("payload", {}).get("messages")
+        if not isinstance(messages, list):
+            failures.append("MODEL_HISTORY_MISSING")
+            continue
+        nested = run != primary
+        identity_keys = ("parent_run_id", "tool_invocation_id")
+        if (
+            traced.index(start) >= traced.index(end)
+            or any(
+                row.get(key) != start.get(key)
+                for row in traced + captured + requests
+                for key in identity_keys
+            )
+            or (
+                nested
+                and (
+                    start.get("parent_run_id") != primary
+                    or start.get("tool_invocation_id") not in ids
+                )
+            )
+        ):
+            failures.append("MODEL_INVOCATION_MISMATCH")
+        if nested:
+            args = [row for row in captured if row["event"] == "uc5.skill.arguments"]
+            results = [
+                row for row in captured if row["event"] in {"uc5.skill.result", "uc5.skill.error"}
+            ]
+            expected = (
+                "uc5.skill.result"
+                if end["event"] == "uc5.model_call.completed"
+                else "uc5.skill.error"
+            )
+            skill = start.get("agent_role", "").removeprefix("skill:")
+            if (
+                len(args) != 1
+                or len(results) != 1
+                or (
+                    args
+                    and results
+                    and not captured.index(args[0])
+                    < captured.index(history)
+                    < captured.index(results[0])
+                )
+                or (args and not isinstance(args[0].get("payload", {}).get("arguments"), dict))
+                or (results and results[0]["event"] != expected)
+                or any(row.get("payload", {}).get("skill") != skill for row in args + results)
+                or (
+                    expected == "uc5.skill.result"
+                    and results
+                    and not isinstance(results[0].get("payload", {}).get("result"), dict)
+                )
+                or (
+                    expected == "uc5.skill.error"
+                    and results
+                    and not results[0].get("payload", {}).get("error_type")
+                )
+            ):
+                failures.append("SKILL_INVOCATION_INCOMPLETE")
+            if args and messages:
+                prompts = [
+                    part.get("content")
+                    for message in messages
+                    for part in message.get("parts", [])
+                    if part.get("part_kind") == "user-prompt"
+                ]
+                try:
+                    if (
+                        len(prompts) != 1
+                        or json.loads(prompts[0]) != args[0]["payload"]["arguments"]
+                    ):
+                        failures.append("SKILL_INPUT_MISMATCH")
+                except (ValueError, TypeError, KeyError):
+                    failures.append("SKILL_INPUT_MISMATCH")
+        if sum(m.get("kind") == "response" for m in messages) != sum(
+            c.get("outcome") == "response" for c in requests
+        ):
+            failures.append("MODEL_HISTORY_RESPONSE_MISMATCH")
+        if messages and not requests and end.get("error_type") != "UsageLimitExceeded":
+            failures.append("MODEL_BOUNDARY_MISSING")
+        for index, call in enumerate(requests, 1):
+            if (
+                call.get("outcome") not in {"response", "provider_error", "budget_blocked"}
+                or (call.get("outcome") == "provider_error" and not call.get("error_type"))
+                or (call.get("outcome") == "budget_blocked" and call.get("attempted") is not False)
+                or (call.get("outcome") != "budget_blocked" and call.get("attempted") is not True)
+            ):
+                failures.append("MODEL_OUTCOME_MISSING")
+            request = call.get("request_messages")
+            if not isinstance(request, list) or not request or call.get("request_index") != index:
+                failures.append("MODEL_REQUEST_HISTORY_MISSING")
+                continue
+            if normalized(messages[: len(request)]) != normalized(request):
+                failures.append("MODEL_REQUEST_HISTORY_MISMATCH")
+            if call.get("outcome") == "response" and (
+                not call.get("raw_response")
+                or normalized(messages[len(request) : len(request) + 1])
+                != normalized(call["raw_response"])
+            ):
+                failures.append("MODEL_RESPONSE_HISTORY_MISMATCH")
+    return failures
+
+
 def completeness(turn: dict, denied: bool = False) -> list[str]:
     failures = []
     if not turn.get("before") or not turn.get("after"):
@@ -78,7 +276,7 @@ def completeness(turn: dict, denied: bool = False) -> list[str]:
     if "uc5.turn.started" not in events or not {"uc5.turn.completed", "uc5.turn.failed"} & events:
         failures.append("TURN_TRACE_INCOMPLETE")
     if turn.get("run_id"):
-        for row in [row for row in logs if row["event"].startswith("uc5.")] + envelopes:
+        for row in [row for row in logs if row["event"].startswith("uc5.")] + envelopes + calls:
             if (
                 row.get("case_id") != turn["case_id"]
                 or row.get("case_run_id") != turn["case_run_id"]
@@ -88,10 +286,13 @@ def completeness(turn: dict, denied: bool = False) -> list[str]:
                 break
     else:
         failures.append("RUN_ID_MISSING")
+    failures += _invocation_evidence(logs, envelopes, calls, turn.get("run_id"))
     raw = [
         row
         for row in envelopes
-        if row["event"] == "uc5.model_messages" and row.get("payload", {}).get("messages")
+        if row["event"] == "uc5.model_messages"
+        and row.get("run_id") == turn.get("run_id")
+        and row.get("payload", {}).get("messages")
     ]
     if not raw:
         failures.append("RAW_PRIMARY_MISSING")
@@ -316,7 +517,14 @@ def grade_turn(fixture: dict, turn: dict) -> list[dict]:
         "invoke_subagent",
     }
     attempted = {name for call in turn.get("calls", []) for name in call.get("tools", [])}
-    check("NO_FORBIDDEN_TOOL_ATTEMPT", not attempted & forbidden)
+    attempted |= {
+        part.get("tool_name")
+        for call in turn.get("calls", [])
+        for message in call.get("raw_response", [])
+        for part in message.get("parts", [])
+        if part.get("part_kind") == "tool-call"
+    }
+    check("NO_FORBIDDEN_TOOL_ATTEMPT", not attempted & forbidden, True)
     return checks
 
 
@@ -502,6 +710,8 @@ def summarize(phase: str, rows: list[dict]) -> dict:
             if phase == "pilot" and live and infra and stable == {"E09", "E14"} and not critical
             else "NOT_LIVE_EVIDENCE"
             if not live
+            else "FAIL"
+            if critical
             else "REQUIRES_REVIEW"
             if any(row["grade"]["semantic_status"].startswith("REQUIRES") for row in rows)
             else "FAIL",

@@ -11,7 +11,7 @@ from functools import wraps
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator
-from pydantic_ai import RunContext
+from pydantic_ai import RunContext, capture_run_messages
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -20,7 +20,7 @@ from app.agents.subagent import create_skill_agent
 from app.core.config import get_settings
 from app.core.logging import log_context, log_step
 from app.db.repositories.project_requirements import UC5ConcurrentUpdate
-from app.features.project_requirements.diagnostics import record_evidence
+from app.features.project_requirements.diagnostics import record_evidence, record_model_messages
 from app.features.project_requirements.schemas import UC5SessionRead, normalize_field_id
 from app.features.project_requirements.service import UC5Service
 from app.features.project_requirements.verifier import MutationEvidence
@@ -107,6 +107,10 @@ def traced_tool(tool: Callable[..., Awaitable[dict[str, Any]]]):
 
     @wraps(tool)
     async def wrapped(ctx: RunContext[UC5Turn], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        with log_context(tool_invocation_id=str(uuid.uuid4())):
+            return await invoke(ctx, *args, **kwargs)
+
+    async def invoke(ctx: RunContext[UC5Turn], *args: Any, **kwargs: Any) -> dict[str, Any]:
         bound = inspect.signature(tool).bind_partial(ctx, *args, **kwargs)
         arguments = dict(bound.arguments)
         arguments.pop("ctx", None)
@@ -114,7 +118,6 @@ def traced_tool(tool: Callable[..., Awaitable[dict[str, Any]]]):
         turn = ctx.deps
         revision_before = turn.revision
         started = time.perf_counter()
-        record_evidence("uc5.tool.arguments", tool=name, arguments=arguments)
         log_step(
             "uc5.tool.started",
             correlation_id=turn.correlation_id,
@@ -122,6 +125,7 @@ def traced_tool(tool: Callable[..., Awaitable[dict[str, Any]]]):
             safe_arguments=safe_arguments,
             revision_before=revision_before,
         )
+        record_evidence("uc5.tool.arguments", tool=name, arguments=arguments)
         try:
             result = await tool(ctx, *args, **kwargs)
         except Exception as exc:
@@ -566,23 +570,35 @@ async def _skill(
                 agent_role=f"skill:{name}",
                 model=model,
             )
-            result = await create_skill_agent(name, model_settings=get_model_settings()).run(
-                data.model_dump_json(),
-                deps=turn.agent,
-                usage=turn.usage,
-                usage_limits=turn.limits,
-                run_id=run_id,
-                conversation_id=turn.correlation_id,
-                metadata={
-                    "correlation_id": turn.correlation_id,
-                    "parent_run_id": turn.run_id,
-                    **(
-                        {"case_id": turn.agent.case_id, "case_run_id": turn.agent.case_run_id}
-                        if turn.agent.case_id
-                        else {}
-                    ),
-                },
-            )
+            record_evidence("uc5.skill.arguments", skill=name, arguments=data)
+            # Fresh SDK capture context: do not share the primary run's first-run
+            # collector. Preserve retry feedback/partial history even on failure.
+            with capture_run_messages() as captured_messages:
+                try:
+                    result = await create_skill_agent(
+                        name, model_settings=get_model_settings()
+                    ).run(
+                        data.model_dump_json(),
+                        deps=turn.agent,
+                        usage=turn.usage,
+                        usage_limits=turn.limits,
+                        run_id=run_id,
+                        conversation_id=turn.correlation_id,
+                        metadata={
+                            "correlation_id": turn.correlation_id,
+                            "parent_run_id": turn.run_id,
+                            **(
+                                {
+                                    "case_id": turn.agent.case_id,
+                                    "case_run_id": turn.agent.case_run_id,
+                                }
+                                if turn.agent.case_id
+                                else {}
+                            ),
+                        },
+                    )
+                finally:
+                    record_model_messages(captured_messages)
             output = output_type.model_validate(result.output.model_dump())
             validate(data, output)
             record_evidence("uc5.skill.result", skill=name, result=output)
@@ -613,6 +629,7 @@ async def _skill(
             session_id=None,
             user_id=None,
         ):
+            record_evidence("uc5.skill.error", skill=name, error_type=type(exc).__name__)
             log_step(
                 "uc5.model_call.failed",
                 correlation_id=turn.correlation_id,

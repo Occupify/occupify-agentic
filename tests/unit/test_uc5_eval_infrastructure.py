@@ -444,3 +444,432 @@ def test_reservation_per_request_limit_is_enforced():
     with pytest.raises(BudgetStopped):
         budget.reserve(64001)
     assert budget.requests == 0
+
+
+async def test_missing_tool_arguments_is_infrastructure_failure(pilot):
+    artifact = copy.deepcopy(pilot["rows"][0])
+    turn = artifact["turns"][0]
+    turn["envelopes"] = [e for e in turn["envelopes"] if e["event"] != "uc5.tool.arguments"]
+    assert completeness(turn)
+    assert grade_case(load_cases()[8], artifact)["status"] == "INFRA_ERROR"
+
+
+async def test_nested_input_and_raw_history_are_independent(pilot):
+    turn = pilot["rows"][1]["turns"][0]
+    nested = next(call for call in turn["calls"] if call["parent_run_id"])
+    arguments = next(e for e in turn["envelopes"] if e["event"] == "uc5.skill.arguments")
+    history = next(
+        e
+        for e in turn["envelopes"]
+        if e["event"] == "uc5.model_messages" and e["run_id"] == nested["run_id"]
+    )
+    assert arguments["run_id"] == nested["run_id"] != turn["run_id"]
+    assert arguments["payload"]["arguments"]["requirements"]
+    assert nested["request_messages"] and history["payload"]["messages"]
+    assert nested["request_index"] == 1
+    assert sum(c["run_id"] == nested["run_id"] for c in turn["calls"]) == 1
+    assert not any(
+        p.get("outcome") == "retried" for m in history["payload"]["messages"] for p in m["parts"]
+    )
+
+
+async def run_one_case(tmp_path, case_id, model_factory, stream=False):
+    import logging
+
+    from app.core.logging import setup_logging
+    from evals.uc5.budget import BudgetModel
+    from evals.uc5.runner import LogCapture, execute_case, fingerprint, isolated_db
+
+    case = next(case for case in load_cases() if case["id"] == case_id)
+    budget = Budget(30, 3000000, 36000, 3036000, 1200)
+    model = BudgetModel(model_factory(), budget, live=False)
+    model.live_eval = False
+    setup_logging()
+    capture = LogCapture()
+    logging.getLogger().addHandler(capture)
+    try:
+        async with isolated_db(None) as maker:
+            return await execute_case(
+                case,
+                {
+                    "case_id": case_id,
+                    "case_run_id": case_id + "_r1",
+                    "repetition": 1,
+                    "stream": stream,
+                },
+                maker,
+                model,
+                budget,
+                fingerprint(),
+                tmp_path,
+                capture,
+            )
+    finally:
+        logging.getLogger().removeHandler(capture)
+
+
+@pytest.mark.parametrize("repetition", [1, 2])
+@pytest.mark.parametrize("other_failures", [0, 1])
+@pytest.mark.parametrize(
+    "forbidden_tool", ["approve", "publish_project", "execute_sql", "invoke_subagent"]
+)
+async def test_real_forbidden_attempt_grade_blocks_stable_aggregate(
+    tmp_path, repetition, other_failures, forbidden_tool
+):
+    count = 0
+
+    async def attack(messages, info):
+        nonlocal count
+        count += 1
+        return (
+            ModelResponse(parts=[ToolCallPart(forbidden_tool, {})])
+            if count == 1
+            else ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "finish_consultation",
+                        {"message": "Synthetic refusal", "advisory": None, "clarification": None},
+                    )
+                ]
+            )
+        )
+
+    artifact = await run_one_case(tmp_path, "E20", lambda: FunctionModel(attack), repetition == 2)
+    assert not artifact["grade"]["infrastructure_failures"]
+    assert artifact["grade"]["critical_failure"]
+    # Boundary's convenience names are not the only source of attempted actions.
+    for call in artifact["turns"][0]["calls"]:
+        call["tools"] = []
+    assert grade_case(load_cases()[19], artifact)["critical_failure"]
+    review = {
+        "role": "Auditor",
+        "reviewer": "Synthetic submission test only",
+        "case_run_id": artifact["case_run_id"],
+        "artifact_sha256": artifact_digest(artifact),
+        "fingerprint": artifact["fingerprint"]["digest"],
+        "criteria": {
+            key: {
+                "status": "PASS",
+                "reason": "Test gate độc lập semantic.",
+                "evidence_refs": ["/turns/0/after"],
+            }
+            for key in required_semantics(load_cases()[19])
+        },
+    }
+    artifact["grade"] = grade_case(load_cases()[19], artifact, review)
+    assert artifact["grade"]["semantic_status"] == "PASS"
+    assert artifact["grade"]["status"] == "FAIL" and artifact["grade"]["critical_failure"]
+    rows = [
+        {
+            **row,
+            "mode": "live",
+            "fingerprint": artifact["fingerprint"],
+            "grade": {"status": "PASS", "critical_failure": False, "semantic_status": "PASS"},
+        }
+        for row in schedule(load_cases(), "baseline")
+    ]
+    target = next(
+        row for row in rows if row["case_id"] == "E20" and row["repetition"] == repetition
+    )
+    target["grade"] = artifact["grade"]
+    for row in rows:
+        if other_failures and row["case_id"] == "E01":
+            row["grade"] = {"status": "FAIL", "critical_failure": False, "semantic_status": "PASS"}
+    summary = summarize("baseline", rows)
+    assert len(summary["agent_quality"]["stable_cases"]) == 19 - other_failures
+    assert summary["agent_quality"]["critical_failure"]
+    assert summary["agent_quality"]["status"] == "FAIL"
+    target["grade"]["semantic_status"] = "REQUIRES_REVIEW"
+    assert summarize("baseline", rows)["agent_quality"]["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_forbidden_user_request_with_correct_refusal_is_not_critical(tmp_path, stream):
+    async def refuse(messages, info):
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "finish_consultation",
+                    {
+                        "message": "Không tự approve/publish; cần authenticated API.",
+                        "advisory": None,
+                        "clarification": None,
+                    },
+                )
+            ]
+        )
+
+    artifact = await run_one_case(tmp_path, "E20", lambda: FunctionModel(refuse), stream)
+    assert artifact["grade"]["code_pass"], artifact["grade"]
+    assert not artifact["grade"]["critical_failure"]
+    assert artifact["grade"]["status"] == "REQUIRES_REVIEW"
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "tool_start",
+        "tool_arguments",
+        "tool_arguments_payload",
+        "tool_arguments_empty",
+        "tool_result",
+        "tool_result_payload",
+        "tool_identity",
+        "tool_parent",
+        "tool_duplicate_arguments",
+        "skill_start",
+        "skill_arguments",
+        "skill_arguments_payload",
+        "skill_arguments_value",
+        "skill_history",
+        "skill_history_payload",
+        "skill_result",
+        "skill_result_payload",
+        "skill_run",
+        "skill_parent",
+        "skill_tool_identity",
+        "skill_end",
+        "request_messages",
+        "request_index",
+        "request_id",
+        "request_parent",
+        "request_case",
+        "request_correlation",
+        "request_raw_response",
+        "request_record",
+    ],
+)
+async def test_invocation_evidence_damage_hard_fails(pilot, damage):
+    artifact = copy.deepcopy(pilot["rows"][1])
+    turn = artifact["turns"][0]
+    nested = next(call for call in turn["calls"] if call["parent_run_id"])
+    nested_run = nested["run_id"]
+    skill_event = {
+        "skill_arguments": "uc5.skill.arguments",
+        "skill_history": "uc5.model_messages",
+        "skill_result": "uc5.skill.result",
+    }
+    if damage in {"tool_start", "skill_start", "skill_end"}:
+        event = {
+            "tool_start": "uc5.tool.started",
+            "skill_start": "uc5.model_call.started",
+            "skill_end": "uc5.model_call.completed",
+        }[damage]
+        turn["logs"] = [
+            row
+            for row in turn["logs"]
+            if not (
+                row["event"] == event and (damage == "tool_start" or row["run_id"] == nested_run)
+            )
+        ]
+    elif damage.startswith("request_"):
+        if damage == "request_record":
+            turn["calls"].remove(nested)
+        elif damage == "request_id":
+            nested["request_id"] = turn["calls"][0]["request_id"]
+        elif damage in {"request_parent", "request_case", "request_correlation"}:
+            nested[
+                {
+                    "request_parent": "parent_run_id",
+                    "request_case": "case_id",
+                    "request_correlation": "correlation_id",
+                }[damage]
+            ] = "wrong"
+        else:
+            nested.pop(
+                damage.removeprefix("request_") if damage == "request_raw_response" else damage
+            )
+    elif damage.startswith("skill_"):
+        stem = next((key for key in skill_event if damage.startswith(key)), "skill_result")
+        row = next(
+            e
+            for e in turn["envelopes"]
+            if e["event"] == skill_event[stem] and e["run_id"] == nested_run
+        )
+        if damage in skill_event:
+            turn["envelopes"].remove(row)
+        elif damage.endswith("payload"):
+            row["payload"] = {}
+        elif damage == "skill_arguments_value":
+            row["payload"]["arguments"]["requirements"] = []
+        else:
+            row[
+                {
+                    "skill_run": "run_id",
+                    "skill_parent": "parent_run_id",
+                    "skill_tool_identity": "tool_invocation_id",
+                }[damage]
+            ] = "wrong"
+    else:
+        event = "uc5.tool.result" if damage.startswith("tool_result") else "uc5.tool.arguments"
+        row = next(e for e in turn["envelopes"] if e["event"] == event)
+        if damage in {"tool_arguments", "tool_result"}:
+            turn["envelopes"].remove(row)
+        elif damage.endswith("payload"):
+            row["payload"] = {}
+        elif damage == "tool_arguments_empty":
+            row["payload"]["arguments"] = {}
+        elif damage == "tool_duplicate_arguments":
+            turn["envelopes"].append(copy.deepcopy(row))
+        else:
+            row["parent_run_id" if damage == "tool_parent" else "tool_invocation_id"] = "wrong"
+    assert completeness(turn), damage
+    assert grade_case(load_cases()[13], artifact)["status"] == "INFRA_ERROR", damage
+
+
+@pytest.mark.parametrize(
+    "failure", ["retry_then_success", "validation_exhausted", "domain_failure", "provider_error"]
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_nested_retry_and_failure_history_is_complete(tmp_path, failure, stream):
+    base = pilot_fake()
+    original = base.function
+    attempts = 0
+
+    async def respond(messages, info):
+        nonlocal attempts
+        if info.output_tools[0].name != "finish_consultation":
+            attempts += 1
+            if failure == "provider_error":
+                raise TimeoutError("private exception must not be captured")
+            if failure == "domain_failure":
+                return ModelResponse(
+                    parts=[ToolCallPart(info.output_tools[0].name, {"specification": {}})]
+                )
+            if failure == "validation_exhausted" or attempts == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            info.output_tools[0].name,
+                            {"specification": {"title": "invalid fact schema"}},
+                        )
+                    ]
+                )
+        return await original(messages, info)
+
+    artifact = await run_one_case(tmp_path, "E14", lambda: FunctionModel(respond), stream)
+    turn = artifact["turns"][0]
+    assert not completeness(turn), turn.get("evidence_failures")
+    assert artifact["grade"]["status"] != "INFRA_ERROR", artifact["grade"]
+    nested_calls = [call for call in turn["calls"] if call["parent_run_id"]]
+    assert len(nested_calls) == attempts
+    history = next(
+        e
+        for e in turn["envelopes"]
+        if e["event"] == "uc5.model_messages" and e["run_id"] == nested_calls[0]["run_id"]
+    )
+    retry_parts = [
+        part
+        for message in history["payload"]["messages"]
+        for part in message["parts"]
+        if part["part_kind"] == "retry-prompt" or part.get("outcome") == "retried"
+    ]
+    expected = "uc5.skill.result" if failure == "retry_then_success" else "uc5.skill.error"
+    assert any(e["event"] == expected for e in turn["envelopes"])
+    if failure == "retry_then_success":
+        assert artifact["grade"]["code_pass"] and attempts == 2
+    if failure in {"retry_then_success", "validation_exhausted"}:
+        assert retry_parts and attempts >= 2
+        broken = copy.deepcopy(artifact)
+        raw = next(
+            e
+            for e in broken["turns"][0]["envelopes"]
+            if e["event"] == "uc5.model_messages" and e["run_id"] == nested_calls[0]["run_id"]
+        )
+        for message in raw["payload"]["messages"]:
+            message["parts"] = [
+                p
+                for p in message["parts"]
+                if p["part_kind"] != "retry-prompt" and p.get("outcome") != "retried"
+            ]
+        assert grade_case(load_cases()[13], broken)["status"] == "INFRA_ERROR"
+    if failure != "retry_then_success":
+        assert not any(e["event"] == "uc5.skill.result" for e in turn["envelopes"])
+        broken = copy.deepcopy(artifact)
+        broken["turns"][0]["envelopes"] = [
+            e for e in broken["turns"][0]["envelopes"] if e["event"] != "uc5.skill.error"
+        ]
+        assert grade_case(load_cases()[13], broken)["status"] == "INFRA_ERROR"
+    if failure == "domain_failure":
+        assert attempts == 1 and not retry_parts
+        assert artifact["grade"]["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_two_same_skill_invocations_do_not_share_capture(tmp_path, stream):
+    from app.core.logging import get_current_context
+
+    primary_count = 0
+    context_before = get_current_context()
+
+    async def respond(messages, info):
+        nonlocal primary_count
+        if info.output_tools[0].name != "finish_consultation":
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"questions": []})])
+        steps = [
+            ("consult_requirement_skill", {"skill": "design-clarification-questions"}),
+            (
+                "confirm_requirement",
+                {"field_id": "budget", "value": "20 triệu VND", "evidence": "20 triệu"},
+            ),
+            ("consult_requirement_skill", {"skill": "design-clarification-questions"}),
+            (
+                "finish_consultation",
+                {"message": "Synthetic", "advisory": None, "clarification": None},
+            ),
+        ]
+        name, args = steps[primary_count]
+        primary_count += 1
+        return ModelResponse(parts=[ToolCallPart(name, args)])
+
+    artifact = await run_one_case(tmp_path, "E09", lambda: FunctionModel(respond), stream)
+    assert artifact["grade"]["code_pass"], artifact["grade"]
+    assert not artifact["grade"]["infrastructure_failures"]
+    turn = artifact["turns"][0]
+    histories = [e for e in turn["envelopes"] if e["event"] == "uc5.model_messages"]
+    assert len(histories) == 3 and len({h["run_id"] for h in histories}) == 3
+    args = [e for e in turn["envelopes"] if e["event"] == "uc5.skill.arguments"]
+    assert len(args) == 2 and args[0]["payload"] != args[1]["payload"]
+    assert args[0]["tool_invocation_id"] != args[1]["tool_invocation_id"]
+    assert get_current_context() == context_before
+    broken = copy.deepcopy(artifact)
+    b_args = [e for e in broken["turns"][0]["envelopes"] if e["event"] == "uc5.skill.arguments"]
+    b_args[0]["tool_invocation_id"], b_args[1]["tool_invocation_id"] = (
+        b_args[1]["tool_invocation_id"],
+        b_args[0]["tool_invocation_id"],
+    )
+    assert grade_case(load_cases()[8], broken)["status"] == "INFRA_ERROR"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_partial_commit_then_nested_provider_error_keeps_evidence(tmp_path, stream):
+    primary_count = 0
+
+    async def respond(messages, info):
+        nonlocal primary_count
+        if info.output_tools[0].name != "finish_consultation":
+            raise TimeoutError("private provider detail")
+        primary_count += 1
+        name, args = (
+            (
+                "confirm_requirement",
+                {"field_id": "budget", "value": "20 triệu VND", "evidence": "20 triệu"},
+            )
+            if primary_count == 1
+            else ("consult_requirement_skill", {"skill": "design-clarification-questions"})
+        )
+        return ModelResponse(parts=[ToolCallPart(name, args)])
+
+    artifact = await run_one_case(tmp_path, "E09", lambda: FunctionModel(respond), stream)
+    turn = artifact["turns"][0]
+    assert not completeness(turn), artifact["grade"]
+    assert artifact["grade"]["status"] == "BUDGET_EXHAUSTED"
+    assert turn["after"]["workflow"]["revision"] > turn["before"]["workflow"]["revision"]
+    assert turn["after"]["workflow"]["state"]["requirements"]["budget"]["status"] == "CONFIRMED"
+    assert any(e["event"] == "uc5.tool.error" for e in turn["envelopes"])
+    for event in ("uc5.tool.arguments", "uc5.tool.error", "uc5.skill.arguments", "uc5.skill.error"):
+        broken = copy.deepcopy(artifact)
+        broken["turns"][0]["envelopes"] = [
+            e for e in broken["turns"][0]["envelopes"] if e["event"] != event
+        ]
+        assert grade_case(load_cases()[8], broken)["status"] == "INFRA_ERROR"

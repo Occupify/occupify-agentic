@@ -23,6 +23,7 @@ from app.core.config import Settings, get_settings
 from app.core.logging import JSONFormatter, log_context, setup_logging
 from evals.uc5.budget import Budget, BudgetModel
 from evals.uc5.contracts import (
+    EVIDENCE_SCHEMA,
     FIXTURES,
     artifact_digest,
     completeness,
@@ -94,6 +95,7 @@ def fingerprint() -> dict:
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     value = {
         "source": source,
+        "evidence_schema": EVIDENCE_SCHEMA,
         "head": head,
         "config": config,
         "runtime_model": model,
@@ -328,6 +330,7 @@ async def execute_case(case, row, maker, model, budget, frozen, output, capture)
     session_id = str(uuid.uuid4())
     artifact = {
         **row,
+        "evidence_schema": EVIDENCE_SCHEMA,
         "mode": "live" if model.live_eval else "offline_infrastructure",
         "fingerprint": frozen,
         "fixture_version": "uc5-m3-v1",
@@ -499,9 +502,12 @@ async def run_batch(
     cases = load_cases()
     scheduled = schedule(cases, phase)
     batch_id = str(uuid.uuid4())
-    scheduled = [{**row, "batch_id": batch_id} for row in scheduled]
+    scheduled = [
+        {**row, "batch_id": batch_id, "evidence_schema": EVIDENCE_SCHEMA} for row in scheduled
+    ]
     manifest = {
         "batch_id": batch_id,
+        "evidence_schema": EVIDENCE_SCHEMA,
         "phase": phase,
         "mode": "live" if live else "offline_infrastructure",
         "fingerprint": frozen,
@@ -643,7 +649,7 @@ def apply_review(batch: Path, submission: Path) -> dict:
             raise ValueError("Batch trộn fingerprint")
         if artifact["mode"] != manifest["mode"] or any(
             artifact.get(key) != scheduled[key]
-            for key in ("case_id", "case_run_id", "repetition", "batch_id")
+            for key in ("case_id", "case_run_id", "repetition", "batch_id", "evidence_schema")
         ):
             raise ValueError("Batch trộn identity/mode")
         case = next(case for case in cases if case["id"] == artifact["case_id"])

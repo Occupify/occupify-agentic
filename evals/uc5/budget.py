@@ -1,12 +1,14 @@
 """Budget chung tại model boundary; không gọi tokenizer/provider để ước lượng."""
 
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ToolCallPart
 from pydantic_ai.models.wrapper import WrapperModel
 
 from app.core.logging import get_current_context
+from app.features.project_requirements.diagnostics import model_message_evidence
 
 
 class BudgetStopped(RuntimeError):
@@ -122,10 +124,15 @@ class BudgetModel(WrapperModel):
                 "case_id",
                 "case_run_id",
                 "agent_role",
+                "tool_invocation_id",
             )
         }
         call.update(
             {
+                "request_id": str(uuid.uuid4()),
+                "request_index": 1
+                + sum(c.get("run_id") == call["run_id"] for c in self.budget.calls),
+                "request_messages": model_message_evidence(messages),
                 "input_reservation": estimated,
                 "model_class": type(self.wrapped).__name__,
                 "live_guard": self.live_guard,
@@ -143,7 +150,7 @@ class BudgetModel(WrapperModel):
             settings = dict(model_settings or {})
             settings["max_tokens"] = self.budget.output_per_request
             response = await self.wrapped.request(messages, settings, model_request_parameters)
-            call["raw_response"] = ModelMessagesTypeAdapter.dump_python([response], mode="json")
+            call["raw_response"] = model_message_evidence([response])
             call["tools"] = [
                 part.tool_name for part in response.parts if isinstance(part, ToolCallPart)
             ]

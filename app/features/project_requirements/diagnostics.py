@@ -82,6 +82,7 @@ def record_evidence(event: str, **payload: Any) -> None:
                 "correlation_id": context.get("correlation_id"),
                 "run_id": context.get("run_id"),
                 "parent_run_id": context.get("parent_run_id"),
+                "tool_invocation_id": context.get("tool_invocation_id"),
                 "payload": _sanitize(payload),
             }
         )
@@ -95,14 +96,19 @@ def record_model_messages(messages: list[Any]) -> None:
     """Preserve original responses/retry attempts in the synthetic sink only."""
     if current_evidence() is None:
         return
-    from pydantic_ai.messages import ModelMessagesTypeAdapter
-
     try:
         record_evidence(
             "uc5.model_messages",
-            messages=ModelMessagesTypeAdapter.dump_python(messages, mode="json"),
+            messages=model_message_evidence(messages),
         )
     except Exception:
         from app.core.logging import log_step
 
         log_step("uc5.synthetic_evidence.delivery_failed")
+
+
+def model_message_evidence(messages: list[Any]) -> list[dict[str, Any]]:
+    """Shared synthetic artifact serialization, with the same credential redaction."""
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+    return _sanitize(ModelMessagesTypeAdapter.dump_python(messages, mode="json"))

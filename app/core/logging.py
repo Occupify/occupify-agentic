@@ -117,6 +117,7 @@ class JSONFormatter(logging.Formatter):
             "case_run_id",
             "run_id",
             "parent_run_id",
+            "tool_invocation_id",
             "agent_role",
             "use_case",
             "session_id",
