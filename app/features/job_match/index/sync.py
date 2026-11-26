@@ -59,10 +59,10 @@ async def sync_single_project(
             return 0
 
         if embedder is None:
-            embedder = get_embedder()
+            embedder = await asyncio.to_thread(get_embedder)
 
         texts = [r.doc_text for r in recruiting_rows]
-        vectors = embedder.embed(texts)
+        vectors = await asyncio.to_thread(embedder.embed, texts)
 
         upserted = await upsert_jobs(session, recruiting_rows, vectors)
         log_step("job_sync.project_upserted", project_id=proj_id, jobs_n=upserted)
@@ -85,7 +85,7 @@ async def sync_all_jobs_in_background(
     if core_rpc is None:
         core_rpc = get_core_rpc()
     if embedder is None:
-        embedder = get_embedder()
+        embedder = await asyncio.to_thread(get_embedder)
 
     page = 0
     all_recruiting_rows: list[IndexRow] = []
@@ -130,7 +130,9 @@ async def sync_all_jobs_in_background(
     for i in range(0, len(all_recruiting_rows), batch_size):
         batch = all_recruiting_rows[i : i + batch_size]
         texts = [r.doc_text for r in batch]
-        vectors = embedder.embed(texts)
+        # create_task schedules a coroutine on the API loop; encoding must leave
+        # that loop free to consume streaming LLM responses and serve requests.
+        vectors = await asyncio.to_thread(embedder.embed, texts)
 
         async with session_maker() as session:
             await upsert_jobs(session, batch, vectors)
