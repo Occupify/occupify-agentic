@@ -40,20 +40,63 @@ this same content-free verdict.
 
 ## Display contract change
 
-ConsultationReply remains the Agent output contract. Its free `message` is retained
-in synthetic-only evidence but is **not forwarded** to the employer. Likewise a
-free clarification string selects a fixed reference-clarification question; its
-text is not forwarded. The server renders status templates from the verified plan,
-persisted pending question records and exact persisted specification. This prevents
-unsubstantiated save/review/approve/publish assertions in arbitrary model narrative
-without pretending to understand every Vietnamese/English claim using regex.
+ConsultationReply now requires an explicit nullable `advisory` field. Use null
+when offering no advice. Advice is bounded data: a topic (tech_stack, platform,
+hosting, scope, budget or timeline), up to three short option identifiers,
+consideration codes, an optional recommended option index and/or persisted proposal
+field references. The generated output JSON schema describes this plumbing; the
+system prompt, model and business tool selection logic are unchanged.
 
-PASS means these structural invariants hold for the server-rendered response. A
-malicious or inaccurate model message can be suppressed even on PASS; PASS does not
-mean the verifier has judged that message's semantics. Consequence: free-form
-advice and tailored reference questions are not displayed through these channels.
-Persisted requirement values and clarification questions remain business data;
-their semantic faithfulness/usefulness remains the Agent/tools' responsibility.
+For example, the Vue/React MVP advice is represented as:
+
+```json
+{
+  "message": "For a lean MVP, Vue is easier to set up than React.",
+  "clarification": null,
+  "advisory": {
+    "topic": "tech_stack",
+    "options": [
+      {"label": "Vue", "considerations": ["quick_setup"]},
+      {"label": "React", "considerations": ["broad_ecosystem", "more_configuration"]}
+    ],
+    "recommended_option": 0
+  }
+}
+```
+
+The server presents these comparison points as **Unconfirmed advice**, separately
+from persisted status. Consideration codes select fixed presentation templates.
+Labels use a bounded identifier grammar, not a language classifier; arbitrary
+sentences and extra saved/review/approve/publish fields are not accepted in this
+channel. None of this data confirms facts or makes business decisions.
+
+Newly persisted AI proposals and explicitly referenced existing proposals are shown
+as JSON business data with AI_SUGGESTED/PROPOSED labels. References to missing,
+confirmed or skipped facts fail with ADVISORY_PROPOSAL_UNAVAILABLE. Only actual
+pending, persisted questions are displayed in their known order. A free
+`clarification` string no longer creates a generic or unpersisted question.
+
+The legacy `message` and `clarification` remain untrusted diagnostic narrative;
+they are not forwarded or classified with regex. Merely attaching an unconfirmed
+label to an arbitrary success paragraph would not establish this boundary. An
+old output omitting the required advisory field now fails the output contract,
+rather than silently passing while discarding its advice. Offline FunctionModel
+fixtures explicitly supply null when they contain no advisory data. Historical
+comparison artifacts are not rewritten.
+
+The synthetic-only sink keeps the complete ConsultationReply and tool decisions.
+It also receives `uc5.model_messages` from Pydantic AI capture_run_messages,
+including original response attempts and schema retry feedback on output failure.
+Thus rejected/misleading model outputs remain available for evaluation; rendering
+does not turn them into semantic PASS results. No raw message is added to normal
+application logs.
+
+PASS establishes the structured invariants of the rendered response. It does not
+establish the truth or usefulness of advice, the semantic faithfulness of business
+facts/questions, or general live-model reliability. The bounded advisory vocabulary
+cannot express every possible explanation; legacy free-form-only advice is not
+automatically translated. Future expansion requires explicit presentation schema
+changes, not a hidden interpreter or Judge.
 
 On FAIL the server suppresses success/review display and states that the turn could
 not be verified. It reports any observed persisted changes and current revision,

@@ -89,3 +89,20 @@ def record_evidence(event: str, **payload: Any) -> None:
         from app.core.logging import log_step
 
         log_step("uc5.synthetic_evidence.delivery_failed")
+
+
+def record_model_messages(messages: list[Any]) -> None:
+    """Preserve original responses/retry attempts in the synthetic sink only."""
+    if current_evidence() is None:
+        return
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+    try:
+        record_evidence(
+            "uc5.model_messages",
+            messages=ModelMessagesTypeAdapter.dump_python(messages, mode="json"),
+        )
+    except Exception:
+        from app.core.logging import log_step
+
+        log_step("uc5.synthetic_evidence.delivery_failed")

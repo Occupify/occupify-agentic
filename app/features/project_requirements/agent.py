@@ -5,6 +5,7 @@ from pydantic_ai import Agent, RunContext, ToolOutput
 
 from app.core.logging import log_step
 from app.features.project_requirements import tools
+from app.features.project_requirements.presentation import Advisory
 from app.llm.glm import get_model
 
 
@@ -15,6 +16,9 @@ class ConsultationReply(BaseModel):
 
     message: str = Field(max_length=6000, pattern=r"^[^?？]*$")
     clarification: str | None = Field(default=None, max_length=500)
+    advisory: Advisory | None = Field(
+        description="Unconfirmed advice/comparison, or null when no advice is offered. Supply bounded options and consideration codes here; legacy message is diagnostic narrative, not displayed status. Proposal references must be persisted AI_SUGGESTED/PROPOSED fields. Clarification questions must be persisted by business tools.",
+    )
 
     @model_validator(mode="after")
     def one_reference_question(self):

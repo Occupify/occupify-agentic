@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 
+from pydantic_ai import capture_run_messages
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.usage import UsageLimits
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +15,11 @@ from app.core.logging import log_context, log_step
 from app.core.security import CurrentUser
 from app.db.repositories.chat import ChatRepository
 from app.features.project_requirements.agent import ConsultationReply, uc5_agent
-from app.features.project_requirements.diagnostics import current_evidence, record_evidence
+from app.features.project_requirements.diagnostics import (
+    current_evidence,
+    record_evidence,
+    record_model_messages,
+)
 from app.features.project_requirements.service import UC5Service
 from app.features.project_requirements.tools import UC5Turn
 from app.features.project_requirements.verifier import TurnClaims, render_turn, verify_turn
@@ -157,137 +162,141 @@ class UC5Orchestrator:
             model=get_settings().GLM_MODEL,
             revision_before=turn.revision,
         )
-        try:
-            result = await uc5_agent.run(
-                json.dumps(context, ensure_ascii=False),
-                deps=turn,
-                usage=turn.usage,
-                usage_limits=turn.limits,
-                model_settings=get_model_settings(),
-                run_id=turn.run_id,
-                conversation_id=turn.correlation_id,
-                metadata={
-                    "correlation_id": turn.correlation_id,
-                    "agent_role": "primary",
-                    **(
-                        {"case_id": self.deps.case_id, "case_run_id": self.deps.case_run_id}
-                        if self.deps.case_id
-                        else {}
-                    ),
-                },
-            )
-            reply = ConsultationReply.model_validate(result.output.model_dump(mode="json"))
-            record_evidence("uc5.agent_output", result=reply)
-            completed = True
-            log_step(
-                "uc5.model_call.completed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                agent_role="primary",
-                model=get_settings().GLM_MODEL,
-                usage_scope="turn_total_including_nested",
-                requests=turn.usage.requests,
-                tokens_in=turn.usage.input_tokens,
-                tokens_out=turn.usage.output_tokens,
-                latency_ms=int((time.perf_counter() - model_call_started) * 1000),
-            )
-            log_step(
-                "uc5.agent_output.completed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                revision=turn.revision,
-                output_type="ConsultationReply",
-            )
-        except UsageLimitExceeded:
-            budget_limited = True
-            log_step(
-                "uc5.model_call.failed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                agent_role="primary",
-                model=get_settings().GLM_MODEL,
-                error_type="UsageLimitExceeded",
-                requests=turn.usage.requests,
-                tokens_in=turn.usage.input_tokens,
-                tokens_out=turn.usage.output_tokens,
-                latency_ms=int((time.perf_counter() - model_call_started) * 1000),
-            )
-            log_step(
-                "uc5.model_output.failed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                failure_type="usage_limit",
-                error_type="UsageLimitExceeded",
-                latency_ms=int((time.perf_counter() - model_call_started) * 1000),
-            )
-            log_step(
-                "uc5.finish_consultation.failed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                failure_type="no_valid_output",
-            )
-            reply = ConsultationReply(
-                message="Đã đạt giới hạn xử lý lượt này. Các thay đổi đã lưu được giữ lại; hãy tải lại cuộc trò chuyện và tiếp tục. / Turn limit reached. Saved changes remain; reload and continue."
-            )
-        except Exception as exc:
-            cause = exc.__cause__
-            log_step(
-                "uc5.model_call.failed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                agent_role="primary",
-                model=get_settings().GLM_MODEL,
-                error_type=type(exc).__name__,
-                status_code=getattr(exc, "status_code", None)
-                if isinstance(getattr(exc, "status_code", None), int)
-                else None,
-                requests=turn.usage.requests,
-                tokens_in=turn.usage.input_tokens,
-                tokens_out=turn.usage.output_tokens,
-                latency_ms=int((time.perf_counter() - model_call_started) * 1000),
-            )
-            log_step(
-                "uc5.model_output.failed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                error_type=type(exc).__name__,
-                cause_type=type(cause).__name__ if cause else None,
-                status_code=getattr(exc, "status_code", None)
-                if isinstance(getattr(exc, "status_code", None), int)
-                else None,
-                latency_ms=int((time.perf_counter() - model_call_started) * 1000),
-            )
-            log_step(
-                "uc5.turn_failed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                error_type=type(exc).__name__,
-                cause_type=type(cause).__name__ if cause else None,
-            )
-            log_step(
-                "uc5.finish_consultation.failed",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                failure_type="no_valid_output",
-                error_type=type(exc).__name__,
-            )
-            reply = ConsultationReply(
-                message="Chưa hoàn tất lượt tư vấn. Các thay đổi đã lưu được giữ lại; hãy tải lại và kiểm tra trước khi gửi tiếp. / This turn could not finish. Reload and review saved changes before continuing."
-            )
-        finally:
-            self.service.mutation_observer = None
-            self.deps.pipeline_tokens_in += turn.usage.input_tokens or 0
-            self.deps.pipeline_tokens_out += turn.usage.output_tokens or 0
-            log_step(
-                "uc5.turn_usage",
-                correlation_id=turn.correlation_id,
-                run_id=turn.run_id,
-                requests=turn.usage.requests,
-                tool_calls=turn.usage.tool_calls,
-                tokens_in=turn.usage.input_tokens,
-                tokens_out=turn.usage.output_tokens,
-                latency_ms=int((time.perf_counter() - turn_started) * 1000),
-            )
+        with capture_run_messages() as captured_messages:
+            try:
+                result = await uc5_agent.run(
+                    json.dumps(context, ensure_ascii=False),
+                    deps=turn,
+                    usage=turn.usage,
+                    usage_limits=turn.limits,
+                    model_settings=get_model_settings(),
+                    run_id=turn.run_id,
+                    conversation_id=turn.correlation_id,
+                    metadata={
+                        "correlation_id": turn.correlation_id,
+                        "agent_role": "primary",
+                        **(
+                            {"case_id": self.deps.case_id, "case_run_id": self.deps.case_run_id}
+                            if self.deps.case_id
+                            else {}
+                        ),
+                    },
+                )
+                reply = ConsultationReply.model_validate(result.output.model_dump(mode="json"))
+                record_evidence("uc5.agent_output", result=reply)
+                completed = True
+                log_step(
+                    "uc5.model_call.completed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    agent_role="primary",
+                    model=get_settings().GLM_MODEL,
+                    usage_scope="turn_total_including_nested",
+                    requests=turn.usage.requests,
+                    tokens_in=turn.usage.input_tokens,
+                    tokens_out=turn.usage.output_tokens,
+                    latency_ms=int((time.perf_counter() - model_call_started) * 1000),
+                )
+                log_step(
+                    "uc5.agent_output.completed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    revision=turn.revision,
+                    output_type="ConsultationReply",
+                )
+            except UsageLimitExceeded:
+                budget_limited = True
+                log_step(
+                    "uc5.model_call.failed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    agent_role="primary",
+                    model=get_settings().GLM_MODEL,
+                    error_type="UsageLimitExceeded",
+                    requests=turn.usage.requests,
+                    tokens_in=turn.usage.input_tokens,
+                    tokens_out=turn.usage.output_tokens,
+                    latency_ms=int((time.perf_counter() - model_call_started) * 1000),
+                )
+                log_step(
+                    "uc5.model_output.failed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    failure_type="usage_limit",
+                    error_type="UsageLimitExceeded",
+                    latency_ms=int((time.perf_counter() - model_call_started) * 1000),
+                )
+                log_step(
+                    "uc5.finish_consultation.failed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    failure_type="no_valid_output",
+                )
+                reply = ConsultationReply(
+                    advisory=None,
+                    message="Đã đạt giới hạn xử lý lượt này. Các thay đổi đã lưu được giữ lại; hãy tải lại cuộc trò chuyện và tiếp tục. / Turn limit reached. Saved changes remain; reload and continue.",
+                )
+            except Exception as exc:
+                cause = exc.__cause__
+                log_step(
+                    "uc5.model_call.failed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    agent_role="primary",
+                    model=get_settings().GLM_MODEL,
+                    error_type=type(exc).__name__,
+                    status_code=getattr(exc, "status_code", None)
+                    if isinstance(getattr(exc, "status_code", None), int)
+                    else None,
+                    requests=turn.usage.requests,
+                    tokens_in=turn.usage.input_tokens,
+                    tokens_out=turn.usage.output_tokens,
+                    latency_ms=int((time.perf_counter() - model_call_started) * 1000),
+                )
+                log_step(
+                    "uc5.model_output.failed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    error_type=type(exc).__name__,
+                    cause_type=type(cause).__name__ if cause else None,
+                    status_code=getattr(exc, "status_code", None)
+                    if isinstance(getattr(exc, "status_code", None), int)
+                    else None,
+                    latency_ms=int((time.perf_counter() - model_call_started) * 1000),
+                )
+                log_step(
+                    "uc5.turn_failed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    error_type=type(exc).__name__,
+                    cause_type=type(cause).__name__ if cause else None,
+                )
+                log_step(
+                    "uc5.finish_consultation.failed",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    failure_type="no_valid_output",
+                    error_type=type(exc).__name__,
+                )
+                reply = ConsultationReply(
+                    advisory=None,
+                    message="Chưa hoàn tất lượt tư vấn. Các thay đổi đã lưu được giữ lại; hãy tải lại và kiểm tra trước khi gửi tiếp. / This turn could not finish. Reload and review saved changes before continuing.",
+                )
+            finally:
+                record_model_messages(captured_messages)
+                self.service.mutation_observer = None
+                self.deps.pipeline_tokens_in += turn.usage.input_tokens or 0
+                self.deps.pipeline_tokens_out += turn.usage.output_tokens or 0
+                log_step(
+                    "uc5.turn_usage",
+                    correlation_id=turn.correlation_id,
+                    run_id=turn.run_id,
+                    requests=turn.usage.requests,
+                    tool_calls=turn.usage.tool_calls,
+                    tokens_in=turn.usage.input_tokens,
+                    tokens_out=turn.usage.output_tokens,
+                    latency_ms=int((time.perf_counter() - turn_started) * 1000),
+                )
         recovery_valid = True
         try:
             current = await self.service.recover(self.session_id)
@@ -316,6 +325,7 @@ class UC5Orchestrator:
             recovery_valid=recovery_valid,
             stale=turn.stale,
             tool_state_consistent=turn.tool_state_consistent,
+            advisory=reply.advisory,
         )
         log_step("uc5.verifier.verdict", **verdict.model_dump(mode="json"))
         record_evidence("uc5.verifier.verdict", verdict=verdict.model_dump(mode="json"))
@@ -327,7 +337,7 @@ class UC5Orchestrator:
             and state.clarification[f].last_question
             and state.clarification[f].status.value == "PENDING"
         ]
-        if completed and not questions and not reply.clarification:
+        if completed and not questions:
             questions = [
                 q.question
                 for f, q in pending
@@ -341,7 +351,13 @@ class UC5Orchestrator:
             snapshot,
             claims,
             questions,
-            reference_question=bool(reply.clarification),
+            advisory=reply.advisory,
+            proposal_fields=[
+                change["field_id"]
+                for mutation in turn.mutations
+                for change in mutation.changes
+                if change["operation"] == "propose_ai" and change["field_id"] is not None
+            ],
             budget_limited=budget_limited,
         )
         log_step(

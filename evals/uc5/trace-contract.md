@@ -45,3 +45,10 @@ The sink owns storage/retention; it does not feed application logging. Sink fail
 emit uc5.synthetic_evidence.delivery_failed and do not change business behavior.
 An evaluation must check delivery and completeness before claiming success. M1
 provides this API and its tests; no evaluation runner or scoring verifier is added.
+
+The M2 presentation revision additionally records `uc5.model_messages` in this same
+synthetic-only sink. It contains Pydantic AI's original message history, including
+response attempts and retry feedback even when output validation fails. This is
+raw model-conversation evidence, not a content-free error envelope; the synthetic
+data attestation and retention obligations above apply to the whole history.
+Normal application logging still receives no model message content.

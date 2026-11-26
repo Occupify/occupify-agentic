@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.features.project_requirements.domain import UC5Workflow, content_hash
+from app.features.project_requirements.presentation import Advisory, render_advisory
 from app.features.project_requirements.schemas import (
     UC5ChangeRead,
     UC5SessionRead,
@@ -60,6 +61,7 @@ def verify_turn(
     recovery_valid: bool = True,
     stale: bool = False,
     tool_state_consistent: bool = True,
+    advisory: Advisory | None = None,
 ) -> TurnVerdict:
     """Compare domain-produced expectations with fresh owner-bound persisted reads.
 
@@ -149,6 +151,11 @@ def verify_turn(
         fail("APPROVAL_UNSUPPORTED", revision=after.revision)
     if claims.published:
         fail("PUBLISH_UNSUPPORTED", publishing_available=False)
+    if advisory:
+        for field_id in advisory.proposal_fields:
+            fact = after.state.requirements.get(field_id)
+            if not fact or fact.status != "PROPOSED" or fact.provenance != "AI_SUGGESTED":
+                fail("ADVISORY_PROPOSAL_UNAVAILABLE", revision=after.revision)
     return TurnVerdict(
         passed=not failures,
         failures=failures,
@@ -169,7 +176,8 @@ def render_turn(
     snapshot: UC5VersionRead | None,
     claims: TurnClaims,
     questions: list[str],
-    reference_question: bool,
+    advisory: Advisory | None = None,
+    proposal_fields: list[str] | None = None,
     *,
     budget_limited: bool = False,
 ) -> str:
@@ -215,12 +223,35 @@ def render_turn(
                 + ", ".join(missing_essentials)
                 + "."
             )
-    if reference_question and len(questions) < 3:
-        # This fixed channel cannot smuggle approval/publishing assertions in prose.
-        questions = [
-            *questions,
-            "Bạn muốn làm rõ yêu cầu hoặc đề xuất nào? / Which requirement or suggestion needs clarification?",
-        ]
+    if advisory:
+        parts.append(render_advisory(advisory))
+    fields = list(
+        dict.fromkeys([*(proposal_fields or []), *(advisory.proposal_fields if advisory else [])])
+    )[:3]
+    proposals = [
+        after.state.requirements[field_id]
+        for field_id in fields
+        if field_id in after.state.requirements
+        and after.state.requirements[field_id].status == "PROPOSED"
+        and after.state.requirements[field_id].provenance == "AI_SUGGESTED"
+    ]
+    if proposals:
+        parts.append(
+            "Đề xuất AI chưa xác nhận / Unconfirmed AI suggestions (data):\n"
+            + json.dumps(
+                [
+                    {
+                        "field_id": fact.field_id,
+                        "value": fact.value,
+                        "status": fact.status.value,
+                        "provenance": fact.provenance.value,
+                    }
+                    for fact in proposals
+                ],
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     if questions:
         parts.append(
             "\n".join(f"{number}. {question}" for number, question in enumerate(questions[:3], 1))

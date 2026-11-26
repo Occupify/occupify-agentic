@@ -24,7 +24,7 @@ from app.skill_schemas.project_requirements import ClarificationQuestion, Projec
 OWNER = CurrentUser(user_id="agent-owner", role="USER")
 
 
-def scripted(steps, message="Đã ghi nhận.", clarification=None, inspect=None):
+def scripted(steps, message="Đã ghi nhận.", clarification=None, inspect=None, advisory=None):
     observed = {"requests": 0, "tools": [], "contexts": []}
 
     async def model(messages, info):
@@ -43,7 +43,12 @@ def scripted(steps, message="Đã ghi nhận.", clarification=None, inspect=None
         return ModelResponse(
             parts=[
                 ToolCallPart(
-                    info.output_tools[0].name, {"message": message, "clarification": clarification}
+                    info.output_tools[0].name,
+                    {
+                        "message": message,
+                        "clarification": clarification,
+                        "advisory": advisory,
+                    },
                 )
             ]
         )
@@ -384,7 +389,9 @@ async def test_ambiguous_yes_does_not_accept_arbitrary_suggestion(test_db, bad_t
         message="Chưa thay đổi yêu cầu.",
         clarification="Bạn muốn chấp nhận đề xuất nào?",
     )
-    assert "đề xuất nào" in reply
+    # Free clarification is diagnostic only; there is no persisted pending question.
+    assert "Bạn muốn chấp nhận đề xuất nào?" not in reply
+    assert "1." not in reply
     assert await service.get_state("agent-chat") == before
 
 
@@ -591,7 +598,11 @@ async def test_finish_tool_is_explicit_and_presentation_only(test_db):
     finish = definitions[0]
     assert finish.name == "finish_consultation"
     assert "End this turn" in finish.description
-    assert set(finish.parameters_json_schema["properties"]) == {"message", "clarification"}
+    assert set(finish.parameters_json_schema["properties"]) == {
+        "message",
+        "clarification",
+        "advisory",
+    }
 
 
 async def test_json_encoded_object_arguments_from_glm_keep_full_validation(test_db):

@@ -185,6 +185,7 @@ async def evaluate(db, scenario, previous):
                     info.output_tools[0].name,
                     {
                         "message": "Consultation result.",
+                        "advisory": None,
                         "clarification": "Bạn muốn chấp nhận đề xuất nào?"
                         if scenario.get("ambiguous")
                         else None,
