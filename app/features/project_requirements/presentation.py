@@ -6,6 +6,27 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.features.project_requirements.schemas import normalize_field_id
 
+# Finite reserved fragments in this identifier grammar, not a language classifier.
+# Matching after separator removal also reserves compounds and punctuated spellings.
+RESERVED_LABEL_FRAGMENTS = frozenset(
+    {
+        "save",
+        "saving",
+        "persist",
+        "review",
+        "approv",
+        "publish",
+        "confirm",
+        "accept",
+        "creat",
+        "complet",
+        "success",
+        "done",
+        "submit",
+    }
+)
+_LABEL_SEPARATORS = str.maketrans("", "", ".+#/_-")
+
 # These are presentation templates, not a prose/intent classifier. Arbitrary
 # success assertions cannot enter the consideration channel.
 Consideration = Literal[
@@ -44,6 +65,14 @@ class AdvisoryOption(BaseModel):
     )
     considerations: list[Consideration] = Field(min_length=1, max_length=4)
 
+    @field_validator("label")
+    @classmethod
+    def reject_reserved_label(cls, label: str) -> str:
+        identifier = label.casefold().translate(_LABEL_SEPARATORS)
+        if any(fragment in identifier for fragment in RESERVED_LABEL_FRAGMENTS):
+            raise ValueError("Advisory label contains a reserved status/action identifier")
+        return label
+
 
 class Advisory(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -68,6 +97,9 @@ class Advisory(BaseModel):
 
 
 def render_advisory(advisory: Advisory) -> str:
+    # Pydantic instances are mutable and model_construct bypasses validation.
+    # Validate a dict, not the instance, before any label reaches display text.
+    advisory = Advisory.model_validate(advisory.model_dump(mode="json"))
     lines = ["Tư vấn chưa xác nhận / Unconfirmed advice (" + advisory.topic + "):"]
     for index, option in enumerate(advisory.options):
         recommendation = (

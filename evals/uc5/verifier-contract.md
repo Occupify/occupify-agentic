@@ -70,6 +70,21 @@ Labels use a bounded identifier grammar, not a language classifier; arbitrary
 sentences and extra saved/review/approve/publish fields are not accepted in this
 channel. None of this data confirms facts or makes business decisions.
 
+Advisory option identifiers reserve these finite ASCII fragments, case-insensitive:
+`save`, `saving`, `persist`, `review`, `approv`, `publish`, `confirm`, `accept`,
+`creat`, `complet`, `success`, `done`, `submit`. Validation removes the six allowed
+separator characters (`. + # / _ -`) for the reserved-fragment check only, and
+rejects a match anywhere in the normalized identifier. This also rejects compound
+or punctuated spellings such as `VueApproved`, `saved-successfully` and
+`Vue/s.a.v.e.d`. Accepted labels retain their exact spelling; no auto-sanitization
+or repair is performed. The renderer revalidates a dictionary snapshot to reject
+objects mutated or constructed without Pydantic validation.
+
+This conservative reserved vocabulary may reject brand names containing one of
+these fragments. It is an identifier grammar rule, not an exhaustive semantic or
+multilingual claim detector. The existing ASCII identifier grammar rejects Unicode
+and whitespace; six advisory topics and ten consideration codes remain unchanged.
+
 Newly persisted AI proposals and explicitly referenced existing proposals are shown
 as JSON business data with AI_SUGGESTED/PROPOSED labels. References to missing,
 confirmed or skipped facts fail with ADVISORY_PROPOSAL_UNAVAILABLE. Only actual
