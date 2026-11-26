@@ -146,14 +146,14 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
     @agent.tool
     async def summon_ranking_agent(
         ctx: RunContext[CoordinatorDeps],
-        brief: OrchestratorBrief | None = None,
+        focus_notes: str = "",
     ) -> dict[str, Any]:
         """Summon Level-3a RankingAgent alone (requires summon_matching_agent first)."""
         authorize_tool(AgentRole.COORDINATOR, "summon_ranking_agent")
         if ctx.deps.matching_output is None:
             raise ModelRetry("You must call summon_matching_agent before summon_ranking_agent.")
 
-        eff_brief = brief or OrchestratorBrief(lang=ctx.deps.lang)
+        eff_brief = OrchestratorBrief(lang=ctx.deps.lang, focus_notes=focus_notes)
         log_step(
             "multi_agent.coordinator.allocate",
             run_id=ctx.deps.run_id,
@@ -175,14 +175,14 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
     @agent.tool
     async def summon_explainer_agent(
         ctx: RunContext[CoordinatorDeps],
-        brief: OrchestratorBrief | None = None,
+        focus_notes: str = "",
     ) -> dict[str, Any]:
         """Summon Level-3b ExplainerAgent alone (requires summon_matching_agent first)."""
         authorize_tool(AgentRole.COORDINATOR, "summon_explainer_agent")
         if ctx.deps.matching_output is None:
             raise ModelRetry("You must call summon_matching_agent before summon_explainer_agent.")
 
-        eff_brief = brief or OrchestratorBrief(lang=ctx.deps.lang)
+        eff_brief = OrchestratorBrief(lang=ctx.deps.lang, focus_notes=focus_notes)
         log_step(
             "multi_agent.coordinator.allocate",
             run_id=ctx.deps.run_id,
@@ -206,7 +206,7 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
     @agent.tool
     async def summon_parallel_review_agents(
         ctx: RunContext[CoordinatorDeps],
-        brief: OrchestratorBrief | None = None,
+        focus_notes: str = "",
     ) -> dict[str, Any]:
         """
         Step 2 (Recommended): Summon RankingAgent and ExplainerAgent IN PARALLEL
@@ -218,7 +218,7 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
                 "You must call summon_matching_agent before summon_parallel_review_agents."
             )
 
-        eff_brief = brief or OrchestratorBrief(lang=ctx.deps.lang)
+        eff_brief = OrchestratorBrief(lang=ctx.deps.lang, focus_notes=focus_notes)
         log_step(
             "multi_agent.coordinator.parallel_fanout",
             run_id=ctx.deps.run_id,
@@ -314,9 +314,11 @@ class CoordinatorAgent:
         trace_id = (getattr(deps, "trace_id", None) if deps else None) or run_id
         user_id = user.user_id if user else "anonymous"
 
+        session_id = getattr(deps, "session_id", None) if deps else None
         bind_context(
             run_id=run_id,
             trace_id=trace_id,
+            session_id=session_id,
             use_case="job_match",
             user_id=user_id,
             agent_role=self.role.value,
@@ -440,6 +442,7 @@ class CoordinatorAgent:
                     {
                         **it.raw_job,
                         "job_id": it.job_id,
+                        "jobId": it.job_id,
                         "title": it.title,
                         "match_score": it.match_score,
                         "fits": it.fits,

@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -106,3 +106,48 @@ async def test_explainer_double_check_catches_fabricated_requirement():
 
     assert out.rejected_hallucinations >= 1
     assert out.explanations_by_job["j1"].double_check_passed is False
+
+
+def test_score_reranker_uses_score_batch_with_pairs():
+    profile = CandidateProfile(skills=["Java", "Spring Boot"])
+    candidates = [
+        ClassifiedJobMatch(
+            project_id="p1",
+            job_id="j1",
+            title="Java Backend",
+            classification=MatchClassification.STRONG_MATCH,
+            skill_coverage=0.9,
+            raw_job={"description": "Spring Boot API", "skills": ["Java", "Spring Boot"]},
+        ),
+        ClassifiedJobMatch(
+            project_id="p2",
+            job_id="j2",
+            title="Frontend React",
+            classification=MatchClassification.WEAK_MATCH,
+            skill_coverage=0.1,
+            raw_job={"description": "React UI", "skills": ["React"]},
+        ),
+    ]
+
+    fake_reranker = MagicMock()
+    fake_reranker.score_batch.return_value = [0.92, 0.15]
+    fake_settings = MagicMock(ML_ENABLED=True)
+
+    with (
+        patch(
+            "app.features.job_match.multi_agent.ranking_agent.get_settings",
+            return_value=fake_settings,
+        ),
+        patch(
+            "app.features.job_match.multi_agent.ranking_agent.get_reranker",
+            return_value=fake_reranker,
+        ),
+    ):
+        scores, available = RankingAgent._score_reranker(profile, candidates)
+
+    assert available is True
+    assert scores == {"j1": 0.92, "j2": 0.15}
+    fake_reranker.score_batch.assert_called_once()
+    pairs = fake_reranker.score_batch.call_args[0][0]
+    assert len(pairs) == 2
+    assert all(isinstance(p, tuple) and len(p) == 2 and all(isinstance(x, str) for x in p) for p in pairs)

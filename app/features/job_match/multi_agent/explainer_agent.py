@@ -51,13 +51,19 @@ class ExplainerAgent:
         rejected_hallucinations = 0
         assessments_by_job: dict[str, dict[str, Any]] = {}
 
-        # Group by project and assess projects in parallel under concurrency cap
+        # Group by project and assess top projects (by skill coverage) in parallel under concurrency cap
         by_project: dict[str, list[ClassifiedJobMatch]] = {}
         for m in matching_output.classified_matches:
             by_project.setdefault(m.project_id, []).append(m)
 
-        if run_llm_assessment and by_project:
-            sem = asyncio.Semaphore(get_settings().JOB_MATCH_LLM_CONCURRENCY)
+        top_projects = sorted(
+            by_project.items(),
+            key=lambda kv: max((j.skill_coverage for j in kv[1]), default=0.0),
+            reverse=True,
+        )[:10]
+
+        if run_llm_assessment and top_projects:
+            sem = asyncio.Semaphore(max(get_settings().JOB_MATCH_LLM_CONCURRENCY, 6))
 
             async def _assess_one(pid: str, proj_matches: list[ClassifiedJobMatch]):
                 async with sem:
@@ -85,7 +91,7 @@ class ExplainerAgent:
                     )
 
             results = await asyncio.gather(
-                *(_assess_one(pid, pms) for pid, pms in by_project.items()),
+                *(_assess_one(pid, pms) for pid, pms in top_projects),
                 return_exceptions=True,
             )
             for res in results:

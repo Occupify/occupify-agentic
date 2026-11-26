@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any
 
@@ -51,12 +52,21 @@ class RankingAgent:
             if matches(criteria, dict(item.raw_job)):
                 filtered.append(item)
 
-        # 2. Cross-encoder rerank score (r)
+        # 2. Cross-encoder rerank score (r) on top candidates (offloaded to worker thread with timeout)
         authorize_tool(self.role, "rerank_candidates")
-        rerank_scores, reranker_available = self._score_reranker(
-            profile=matching_output.profile,
-            candidates=filtered,
-        )
+        rerank_pool = sorted(filtered, key=lambda c: c.skill_coverage, reverse=True)[:20]
+        try:
+            rerank_scores, reranker_available = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._score_reranker,
+                    matching_output.profile,
+                    rerank_pool,
+                ),
+                timeout=30.0,
+            )
+        except TimeoutError:
+            logger.warning("Reranker timed out after 30s on CPU, using degraded scoring")
+            rerank_scores, reranker_available = {}, False
         log_step(
             "multi_agent.ranker.rerank",
             parent_run_id=parent_run_id,
@@ -105,6 +115,8 @@ class RankingAgent:
             )
 
         scored_items.sort(key=lambda x: x.match_score, reverse=True)
+        top_limit = max(1, getattr(criteria, "limit", 10) or 10)
+        scored_items = scored_items[:top_limit]
         for idx, ranked in enumerate(scored_items, start=1):
             ranked.rank = idx
 
@@ -132,12 +144,19 @@ class RankingAgent:
                 s if isinstance(s, str) else s.name
                 for s in (getattr(profile, "skills", None) or [])
             ]
-            query_text = " ".join(skill_names) or "freelancer"
-            docs = [
-                f"{c.title} {c.raw_job.get('description', '')} {' '.join(c.raw_job.get('skills', []))}"
+            query_text = (" ".join(skill_names) or "freelancer")[:250]
+            pairs = [
+                (
+                    query_text,
+                    (
+                        f"{c.title} | "
+                        f"{' '.join(str(s) for s in (c.raw_job.get('skills') or []))} | "
+                        f"{str(c.raw_job.get('description', ''))[:400]}"
+                    )[:600],
+                )
                 for c in candidates
             ]
-            scores = reranker.score(query_text, docs)
+            scores = reranker.score_batch(pairs)
             return {c.job_id: float(s) for c, s in zip(candidates, scores)}, True
         except Exception as exc:
             logger.warning("Reranker unavailable, using degraded scoring: %s", exc)

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any
 
@@ -7,6 +8,7 @@ from app.agents.role_policy import AgentRole, authorize_skill, authorize_tool
 from app.core.config import get_settings
 from app.core.logging import log_step
 from app.core.security import CurrentUser
+from app.features.job_match.index.sync import ensure_project_in_db
 from app.features.job_match.multi_agent.schemas import (
     ClassifiedJobMatch,
     MatchingAgentOutput,
@@ -31,13 +33,21 @@ class MatchingAgent:
 
     role = AgentRole.MATCHER
 
-    def __init__(self, store: Any = None) -> None:
+    def __init__(
+        self,
+        store: Any = None,
+        db_session: Any = None,
+        core_rpc: Any = None,
+    ) -> None:
         self.store = store
+        self.db_session = db_session
+        self.core_rpc = core_rpc
 
     async def run(
         self,
         cv_text: str,
         criteria: MatchCriteria,
+        project_id: str | None = None,
         user: CurrentUser | None = None,
         budget: RunBudget | None = None,
         options: PipelineOptions | None = None,
@@ -73,15 +83,26 @@ class MatchingAgent:
             skills_n=len(profile.skills),
         )
 
-        # 2. Retrieve Candidate Jobs from catalog (PgJobIndex hybrid_search or Core RPC fallback)
-        authorize_tool(self.role, "retrieve_candidate_jobs")
-        projects_jobs, ret_warnings = await self._retrieve_from_catalog(
-            profile=profile,
-            criteria=criteria,
-            options=options,
-            budget=budget,
-        )
-        warnings.extend(ret_warnings)
+        # 2. Retrieve Candidate Jobs (DB-first by project_id via ensure_project_in_db, or hybrid catalog)
+        projects_jobs: dict[str, list[dict[str, Any]]] = {}
+        if project_id and self.db_session is not None:
+            authorize_tool(self.role, "ensure_project_in_db")
+            rows = await ensure_project_in_db(
+                session=self.db_session,
+                project_id=project_id,
+                core_rpc=self.core_rpc,
+            )
+            for r in rows:
+                projects_jobs.setdefault(r.project_id, []).append(self._index_row_to_job(r))
+        else:
+            authorize_tool(self.role, "retrieve_candidate_jobs")
+            projects_jobs, ret_warnings = await self._retrieve_from_catalog(
+                profile=profile,
+                criteria=criteria,
+                options=options,
+                budget=budget,
+            )
+            warnings.extend(ret_warnings)
 
         log_step(
             "multi_agent.matcher.retrieve",
@@ -89,31 +110,42 @@ class MatchingAgent:
             projects_n=len(projects_jobs),
         )
 
-        # 3. Match skills and classify each job
+        # 3. Match skills and classify full retrieved pool concurrently (exact pipeline.py parity)
         authorize_skill(self.role, "match-skills")
         authorize_tool(self.role, "classify_cv_jd_match")
 
-        classified: list[ClassifiedJobMatch] = []
-        for pid, jobs in projects_jobs.items():
-            job_skills_map = {
-                j["job_id"]: list(j.get("skills") or [])
-                for j in jobs
-            }
-            try:
-                matched_map, m_warnings = await match_skills_for_project(
-                    project_id=pid,
-                    project_jobs=job_skills_map,
-                    profile=profile,
-                    budget=budget,
-                    options=options,
-                    parent_run_id=parent_run_id,
-                )
-                for mw in m_warnings:
-                    warnings.append({"code": mw, "message": mw})
-            except HarnessStop as exc:
-                stop_reason = exc.reason
-                break
+        concurrency = max(get_settings().JOB_MATCH_LLM_CONCURRENCY, 6)
+        sem = asyncio.Semaphore(concurrency)
 
+        async def _match_one(
+            pid: str, jobs: list[dict[str, Any]]
+        ) -> tuple[str, list[dict[str, Any]], dict[str, Any], list[str], StopReason | None]:
+            async with sem:
+                job_skills_map = {j["job_id"]: list(j.get("skills") or []) for j in jobs}
+                try:
+                    matched_map, m_warnings = await match_skills_for_project(
+                        project_id=pid,
+                        project_jobs=job_skills_map,
+                        profile=profile,
+                        budget=budget,
+                        options=options,
+                        parent_run_id=parent_run_id,
+                    )
+                    return pid, jobs, matched_map, m_warnings, None
+                except HarnessStop as exc:
+                    return pid, jobs, {}, [], exc.reason
+
+        batch_results = await asyncio.gather(
+            *(_match_one(pid, jobs) for pid, jobs in projects_jobs.items())
+        )
+
+        classified: list[ClassifiedJobMatch] = []
+        for pid, jobs, matched_map, m_warnings, err_stop in batch_results:
+            if err_stop is not None:
+                stop_reason = err_stop
+                continue
+            for mw in m_warnings:
+                warnings.append({"code": mw, "message": mw})
             for j in jobs:
                 jid = j["job_id"]
                 res = matched_map.get(jid, {})
@@ -187,7 +219,7 @@ class MatchingAgent:
         dense_queries: list[list[float]] = []
         if options.dense and settings.ML_ENABLED and queries:
             try:
-                dense_queries = get_embedder().embed(queries)
+                dense_queries = await asyncio.to_thread(get_embedder().embed, queries)
             except Exception:
                 dense_queries = []
 

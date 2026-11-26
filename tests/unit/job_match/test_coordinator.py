@@ -36,7 +36,7 @@ def _scripted_orchestrator_model(call_order: list[str]) -> FunctionModel:
                 parts=[
                     ToolCallPart(
                         "summon_parallel_review_agents",
-                        {"brief": {"lang": "en", "tone": "professional"}},
+                        {"focus_notes": "Prioritize Python/FastAPI matches"},
                     )
                 ]
             )
