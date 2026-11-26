@@ -52,7 +52,7 @@ run:
 	DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5535/occupify_agentic" RABBITMQ_URL="amqp://guest:guest@localhost:5672/" CV_COMPILER_URL="http://127.0.0.1:$(CV_COMPILER_PORT)" uv run uvicorn app.main:app --host 0.0.0.0 --port 8186 --reload
 
 migrate-jobs:
-	DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5535/occupify_agentic" uv run python -m app.features.job_match.index.migrate
+	DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5535/occupify_agentic" RABBITMQ_URL="amqp://guest:guest@localhost:5672/" uv run python -m app.features.job_match.index.migrate
 
 migrate-jobs-container:
 	$(COMPOSE) exec agentic uv run python -m app.features.job_match.index.migrate
