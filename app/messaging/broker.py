@@ -1,10 +1,11 @@
+import uuid
 from typing import Any
 
 from faststream.rabbit import RabbitBroker
 
 from app.core.config import get_settings
 from app.core.logging import log_step
-from app.messaging.topology import events_exchange
+from app.messaging.topology import AGENT_PROJECT_CREATE_ROUTING_KEY, events_exchange
 
 _broker: RabbitBroker | None = None
 _broker_connected: bool = False
@@ -69,3 +70,25 @@ async def publish_event(routing_key: str, payload: dict[str, Any]) -> bool:
             error_type=type(exc).__name__,
         )
         return False
+
+
+async def publish_create_project_and_jobs(
+    user_id: str,
+    user_email: str,
+    project: dict[str, Any],
+    jobs: list[dict[str, Any]] | None = None,
+    trace_id: str | None = None,
+) -> bool:
+    """
+    Publishes an `agentic.project.create` event to `occupify.core.exchange`
+    so `occupify-core` creates the suggested project and its associated jobs.
+    """
+    payload: dict[str, Any] = {
+        "eventId": str(uuid.uuid4()),
+        "userId": user_id,
+        "userEmail": user_email,
+        "traceId": trace_id or str(uuid.uuid4()),
+        "project": project,
+        "jobs": jobs or [],
+    }
+    return await publish_event(AGENT_PROJECT_CREATE_ROUTING_KEY, payload)
