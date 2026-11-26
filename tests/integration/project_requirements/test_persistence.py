@@ -32,8 +32,8 @@ from app.features.project_requirements.service import UC5Service
 from app.skill_schemas.project_requirements import ClarificationQuestion, ProjectSpecification
 
 pytestmark = pytest.mark.integration
-EMPLOYER = CurrentUser(user_id="employer-a", role="EMPLOYER")
-OTHER = CurrentUser(user_id="employer-b", role="ROLE_EMPLOYER")
+EMPLOYER = CurrentUser(user_id="employer-a", role="USER")
+OTHER = CurrentUser(user_id="employer-b", role="ROLE_USER")
 
 
 @pytest.fixture(params=["sqlite", "postgresql"])
@@ -126,8 +126,11 @@ async def test_initialization_ownership_isolation(uc5_maker):
                 await action("chat-other")
         with pytest.raises(UC5AccessDenied):
             await service.confirm_user("chat-other", 1, "budget", "100")
+        # Core and Gateway use USER for an authenticated account; Employer is a workspace persona.
+        user_service = UC5Service(db, CurrentUser(user_id=EMPLOYER.user_id, role="USER"))
+        assert (await user_service.recover("chat-a")).workflow.state.user_id == EMPLOYER.user_id
         with pytest.raises(UC5AccessDenied):
-            UC5Service(db, CurrentUser(user_id=EMPLOYER.user_id, role="USER"))
+            UC5Service(db, CurrentUser(user_id=EMPLOYER.user_id, role="ADMIN"))
         with pytest.raises(UC5AccessDenied):
             await UC5Service(db, OTHER).recover("chat-a")
         with pytest.raises(UC5AccessDenied):

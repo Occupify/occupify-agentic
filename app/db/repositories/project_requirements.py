@@ -1,4 +1,4 @@
-"""UC5 persistence. All access requires an authenticated Employer principal.
+"""UC5 persistence. Access requires an authenticated Occupify user principal.
 
 Writes own their transaction, matching existing repositories. Use a request-scoped
 AsyncSession without unrelated pending writes. Optimistic CAS serializes accepted
@@ -41,8 +41,8 @@ class UC5ConcurrentUpdate(RuntimeError):
 
 class UC5Repository:
     def __init__(self, db: AsyncSession, user: CurrentUser):
-        if not user.user_id or user.role not in {"EMPLOYER", "ROLE_EMPLOYER"}:
-            raise UC5AccessDenied("An authenticated Employer is required")
+        if not user.user_id or user.role not in {"USER", "ROLE_USER"}:
+            raise UC5AccessDenied("An authenticated Occupify user is required")
         self.db = db
         # Do not retain a mutable caller-owned identity object.
         self.user_id = user.user_id
