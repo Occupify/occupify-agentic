@@ -78,9 +78,7 @@ def authorize_tool(role: AgentRole | str, tool_name: str) -> None:
 
     allowed = ROLE_TOOL_ALLOWLIST.get(resolved)
     if allowed is None or tool_name not in allowed:
-        log_step(
-            "role_policy.denied", role=resolved.value, target_type="tool", target_name=tool_name
-        )
+        log_step("role_policy.denied", role=resolved.value, target_type="tool", target_name=tool_name)
         raise RolePermissionError(resolved.value, "tool", tool_name)
 
 

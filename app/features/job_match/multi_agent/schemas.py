@@ -56,7 +56,6 @@ class ClassifiedJobMatch(BaseModel):
 class MatchingAgentOutput(BaseModel):
     profile: CandidateProfile
     classified_matches: list[ClassifiedJobMatch] = Field(default_factory=list)
-    pool_job_ids: list[str] = Field(default_factory=list)
     warnings: list[dict[str, str]] = Field(default_factory=list)
     stop_reason: StopReason = StopReason.MODEL_DONE
     tokens_in: int = 0
@@ -73,9 +72,7 @@ class VerifiedRankedItem(BaseModel):
     fits: bool
     classification: MatchClassification
     double_check_passed: bool
-    matched_skills: list[str] = Field(default_factory=list)
     matched_requirements: list[str] = Field(default_factory=list)
-    requirements: list[dict[str, Any]] = Field(default_factory=list)
     missing_skills: list[str] = Field(default_factory=list)
     explanation: str = ""
     raw_job: dict[str, Any] = Field(default_factory=dict)
@@ -93,7 +90,6 @@ class JobExplanation(BaseModel):
     project_id: str
     double_check_passed: bool = True
     matched_requirements: list[str] = Field(default_factory=list)
-    requirements: list[dict[str, Any]] = Field(default_factory=list)
     explanation: str = ""
 
 

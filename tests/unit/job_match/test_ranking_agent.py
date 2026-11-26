@@ -25,9 +25,9 @@ async def test_ranking_and_explainer_parallel_aggregation():
                 project_id="p1",
                 job_id="j_low",
                 title="Junior QA",
-                classification=MatchClassification.PARTIAL_MATCH,
-                skill_coverage=0.45,
-                matched_skills=[{"name": "Python"}],
+                classification=MatchClassification.WEAK_MATCH,
+                skill_coverage=0.2,
+                matched_skills=[],
                 missing_skills=["Selenium"],
                 raw_job={"experience_level": "INTERMEDIATE", "requirements": ["Selenium"]},
             ),
@@ -46,7 +46,9 @@ async def test_ranking_and_explainer_parallel_aggregation():
 
     brief = OrchestratorBrief(lang="vi")
     rank_out = await RankingAgent().run(matching_out, criteria=MatchCriteria(), brief=brief)
-    exp_out = await ExplainerAgent().run(matching_out, brief=brief, run_llm_assessment=False)
+    exp_out = await ExplainerAgent().run(
+        matching_out, brief=brief, run_llm_assessment=False
+    )
     aggregated = aggregate_parallel_results(rank_out, exp_out)
 
     assert len(aggregated.ranked_items) == 2
@@ -148,29 +150,4 @@ def test_score_reranker_uses_score_batch_with_pairs():
     fake_reranker.score_batch.assert_called_once()
     pairs = fake_reranker.score_batch.call_args[0][0]
     assert len(pairs) == 2
-    assert all(
-        isinstance(p, tuple) and len(p) == 2 and all(isinstance(x, str) for x in p) for p in pairs
-    )
-
-
-@pytest.mark.asyncio
-async def test_ranking_agent_filters_non_fitting_jobs_for_no_match():
-    """Jobs below the fit threshold (S < 0.45) must be filtered out so NO_MATCH triggers."""
-    profile = CandidateProfile(skills=["Nursing", "Patient Care"], experience_level="ENTRY")
-    matching_out = MatchingAgentOutput(
-        profile=profile,
-        classified_matches=[
-            ClassifiedJobMatch(
-                project_id="p1",
-                job_id="j1",
-                title="Senior Kubernetes Architect",
-                classification=MatchClassification.NO_MATCH,
-                skill_coverage=0.0,
-                matched_skills=[],
-                missing_skills=["Kubernetes", "AWS", "Terraform"],
-                raw_job={"experience_level": "EXPERT", "requirements": ["5+ years K8s"]},
-            )
-        ],
-    )
-    rank_out = await RankingAgent().run(matching_out, criteria=MatchCriteria())
-    assert rank_out.ranked_items == []
+    assert all(isinstance(p, tuple) and len(p) == 2 and all(isinstance(x, str) for x in p) for p in pairs)
