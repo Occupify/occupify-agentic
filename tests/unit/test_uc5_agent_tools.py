@@ -7,11 +7,12 @@ import pytest
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
+from sqlalchemy import select
 
 from app.agents.subagent import override_skill_models
 from app.core.config import get_settings
 from app.core.security import CurrentUser
-from app.db.models import ChatSession
+from app.db.models import ChatMessage, ChatSession
 from app.db.repositories.chat import ChatRepository
 from app.db.repositories.project_requirements import UC5AccessDenied
 from app.features.chat.service import ChatService
@@ -448,7 +449,7 @@ async def test_failed_turn_does_not_automatically_repeat_previous_pending_questi
     ].status.value == "PENDING"
 
 
-async def test_failed_turn_logs_the_actual_validation_cause(test_db, monkeypatch):
+async def test_failed_turn_logs_error_types_without_exception_content(test_db, monkeypatch):
     from pydantic_ai.exceptions import UnexpectedModelBehavior
 
     await setup(test_db)
@@ -467,10 +468,116 @@ async def test_failed_turn_logs_the_actual_validation_cause(test_db, monkeypatch
     with uc5_agent.override(model=FunctionModel(failing_model)):
         await UC5Orchestrator(test_db, OWNER, "agent-chat").handle("hello")
 
-    failure = next(fields for event, fields in events if event == "uc5.turn_failed")
-    assert failure["error_message"] == "Exceeded maximum output retries (1)"
+    failure = next(fields for event, fields in events if event == "uc5.model_output.failed")
+    assert failure["error_type"] == "UnexpectedModelBehavior"
     assert failure["cause_type"] == "ValueError"
-    assert "missing message" in failure["cause_message"]
+    assert "error_message" not in failure and "cause_message" not in failure
+    finish_failure = next(
+        fields for event, fields in events if event == "uc5.finish_consultation.failed"
+    )
+    assert finish_failure["failure_type"] == "no_valid_output"
+
+
+async def test_uc5_success_trace_correlates_model_finish_and_chat_persistence(test_db, monkeypatch):
+    await setup(test_db)
+    events = []
+    for module in (
+        "app.features.project_requirements.orchestrator",
+        "app.features.project_requirements.tools",
+        "app.features.project_requirements.agent",
+        "app.features.chat.service",
+    ):
+        monkeypatch.setattr(
+            f"{module}.log_step", lambda event, **fields: events.append((event, fields))
+        )
+
+    model, _ = scripted([])
+    with uc5_agent.override(model=model):
+        response = await ChatService(test_db).send_message(OWNER, "hello", session_id="agent-chat")
+
+    messages = list(
+        (await test_db.execute(select(ChatMessage).where(ChatMessage.session_id == "agent-chat")))
+        .scalars()
+        .all()
+    )
+    names = [event for event, _ in events]
+    assert response.model == "uc5-agent"
+    assert "uc5.turn.started" in names
+    assert "uc5.model_call.started" in names
+    assert "uc5.model_call.completed" in names
+    assert "uc5.finish_consultation.succeeded" in names
+    assert "uc5.agent_output.completed" in names
+    assert "uc5.turn.completed" in names
+    persisted = next(fields for event, fields in events if event == "uc5.chat_message.persisted")
+    primary = next(
+        fields
+        for event, fields in events
+        if event == "uc5.model_call.started" and fields.get("agent_role") == "primary"
+    )
+    assert persisted["run_id"] == messages[-1].run_id
+    assert primary["run_id"] == persisted["run_id"]
+    assert primary["correlation_id"] == persisted["run_id"]
+    assert len({message.run_id for message in messages}) == 1
+    assert "message" not in persisted and "user_id" not in persisted
+
+
+async def test_uc5_tool_result_logs_only_allowlisted_arguments(test_db, monkeypatch):
+    await setup(test_db)
+    events = []
+    monkeypatch.setattr(
+        "app.features.project_requirements.tools.log_step",
+        lambda event, **fields: events.append((event, fields)),
+    )
+    await turn(
+        test_db,
+        "20 triệu",
+        [
+            [
+                (
+                    "confirm_requirement",
+                    {"field_id": "budget", "value": "20 triệu", "evidence": "wrong"},
+                )
+            ]
+        ],
+    )
+    result = next(
+        fields
+        for event, fields in events
+        if event == "uc5.tool.result" and fields.get("tool") == "confirm_requirement"
+    )
+    assert result["ok"] is False
+    assert result["result_code"] == "INVALID_USER_DECISION"
+    assert result["safe_arguments"] == {"field_id": "budget"}
+    assert "value" not in str(result) and "evidence" not in str(result)
+
+
+async def test_uc5_nested_skill_trace_links_to_primary_run(test_db, monkeypatch):
+    await setup(test_db)
+    events = []
+    monkeypatch.setattr(
+        "app.features.project_requirements.tools.log_step",
+        lambda event, **fields: events.append((event, fields)),
+    )
+
+    async def skill_model(messages, info):
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"questions": []})])
+
+    with override_skill_models({"design-clarification-questions": FunctionModel(skill_model)}):
+        await turn(
+            test_db,
+            "What else should I decide?",
+            [[("consult_requirement_skill", {"skill": "design-clarification-questions"})]],
+        )
+
+    nested = next(
+        fields
+        for event, fields in events
+        if event == "uc5.model_call.started"
+        and fields.get("agent_role") == "skill:design-clarification-questions"
+    )
+    assert nested["correlation_id"]
+    assert nested["run_id"] != nested["parent_run_id"]
+    assert nested["parent_run_id"] == nested["correlation_id"]
 
 
 async def test_finish_tool_is_explicit_and_presentation_only(test_db):
@@ -890,8 +997,15 @@ async def test_tool_budget_rejects_an_oversized_batch_before_mutation(test_db, m
     assert (await service.get_state("agent-chat")).revision == 1
 
 
-async def test_model_failure_after_a_write_preserves_partial_progress(test_db):
+async def test_model_failure_after_a_write_preserves_partial_progress_and_trace(
+    test_db, monkeypatch
+):
     service = await setup(test_db)
+    events = []
+    monkeypatch.setattr(
+        "app.features.project_requirements.tools.log_step",
+        lambda event, **fields: events.append((event, fields)),
+    )
 
     async def fail(index, info):
         if index == 1:
@@ -916,6 +1030,11 @@ async def test_model_failure_after_a_write_preserves_partial_progress(test_db):
     )
     assert "Reload and review saved changes" in reply
     assert (await service.get_state("agent-chat")).state.requirements["budget"].value == "20 triệu"
+    mutation = next(fields for event, fields in events if event == "uc5.mutation.committed")
+    assert mutation["mutation"] == "confirm"
+    assert mutation["field_id"] == "budget"
+    assert mutation["revision_before"] == 1
+    assert mutation["revision_after"] == 2
 
 
 async def test_invalid_analysis_output_is_rejected_without_any_state_change(test_db):

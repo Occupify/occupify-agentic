@@ -1,9 +1,13 @@
 """Small UC5 tool boundary. Identity and optimistic revision are server-owned."""
 
+import inspect
 import json
 import re
+import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator
@@ -13,6 +17,8 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 
 from app.agents.deps import AgentDeps
 from app.agents.subagent import create_skill_agent
+from app.core.config import get_settings
+from app.core.logging import log_context, log_step
 from app.db.repositories.project_requirements import UC5ConcurrentUpdate
 from app.features.project_requirements.schemas import UC5SessionRead, normalize_field_id
 from app.features.project_requirements.service import UC5Service
@@ -50,6 +56,8 @@ class UC5Turn:
     skill_cache: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     stale: bool = False
     review_requested: bool = False
+    run_id: str = ""
+    correlation_id: str = ""
 
     @property
     def session_id(self) -> str:
@@ -68,6 +76,77 @@ class UC5Turn:
 
 def _failure(code: str, message: str) -> dict[str, Any]:
     return {"ok": False, "code": code, "message": message}
+
+
+def _safe_tool_arguments(name: str, arguments: dict[str, Any]) -> dict[str, str]:
+    """Return only allowlisted, non-content tool identifiers for diagnostic logs."""
+    safe: dict[str, str] = {}
+    field_id = arguments.get("field_id")
+    if field_id is None and name == "record_clarification_question":
+        question = arguments.get("question")
+        field_id = getattr(question, "field_id", None)
+        if field_id is None and isinstance(question, dict):
+            field_id = question.get("field_id")
+    if isinstance(field_id, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", field_id):
+        safe["field_id"] = field_id
+    skill = arguments.get("skill")
+    if skill in {"analyze-project-requirements", "design-clarification-questions"}:
+        safe["skill"] = skill
+    return safe
+
+
+def traced_tool(tool: Callable[..., Awaitable[dict[str, Any]]]):
+    """Wrap a UC5 business tool with content-free start/result/error events."""
+    name = tool.__name__
+
+    @wraps(tool)
+    async def wrapped(ctx: RunContext[UC5Turn], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        bound = inspect.signature(tool).bind_partial(ctx, *args, **kwargs)
+        arguments = dict(bound.arguments)
+        arguments.pop("ctx", None)
+        safe_arguments = _safe_tool_arguments(name, arguments)
+        turn = ctx.deps
+        revision_before = turn.revision
+        started = time.perf_counter()
+        log_step(
+            "uc5.tool.started",
+            correlation_id=turn.correlation_id,
+            tool=name,
+            safe_arguments=safe_arguments,
+            revision_before=revision_before,
+        )
+        try:
+            result = await tool(ctx, *args, **kwargs)
+        except Exception as exc:
+            log_step(
+                "uc5.tool.error",
+                correlation_id=turn.correlation_id,
+                tool=name,
+                safe_arguments=safe_arguments,
+                revision_before=revision_before,
+                revision_after=turn.revision,
+                error_type=type(exc).__name__,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+            )
+            raise
+        ok = not isinstance(result, dict) or result.get("ok", True) is not False
+        code = result.get("code") if isinstance(result, dict) else None
+        log_step(
+            "uc5.tool.result",
+            correlation_id=turn.correlation_id,
+            tool=name,
+            safe_arguments=safe_arguments,
+            ok=ok,
+            result_code=code
+            if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", code)
+            else None,
+            revision_before=revision_before,
+            revision_after=turn.revision,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+        return result
+
+    return wrapped
 
 
 def _decode_object_argument(value: Any) -> Any:
@@ -118,15 +197,51 @@ async def _mutate(
             "ALREADY_ATTEMPTED", "This mutation was already attempted this turn. Do not repeat it."
         )
     turn.attempted.add(key)
+    revision_before = turn.revision
+    field_id = arguments.get("field", arguments.get("field_id"))
+    safe_field_id = (
+        field_id
+        if isinstance(field_id, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", field_id)
+        else None
+    )
     try:
         await turn.current()
         updated = await apply(turn.revision)
         turn.revision = updated.revision
+        log_step(
+            "uc5.mutation.committed",
+            correlation_id=turn.correlation_id,
+            mutation=operation,
+            field_id=safe_field_id,
+            revision_before=revision_before,
+            revision_after=updated.revision,
+            stage=updated.state.stage.value,
+        )
         return {"ok": True, "revision": updated.revision, "stage": updated.state.stage.value}
     except UC5ConcurrentUpdate as exc:
         turn.stale = True
+        log_step(
+            "uc5.mutation.rejected",
+            correlation_id=turn.correlation_id,
+            mutation=operation,
+            field_id=safe_field_id,
+            revision_before=revision_before,
+            revision_after=turn.revision,
+            error_type=type(exc).__name__,
+            error_code="STALE_REVISION",
+        )
         return _failure("STALE_REVISION", str(exc))
     except ValueError as exc:
+        log_step(
+            "uc5.mutation.rejected",
+            correlation_id=turn.correlation_id,
+            mutation=operation,
+            field_id=safe_field_id,
+            revision_before=revision_before,
+            revision_after=turn.revision,
+            error_type=type(exc).__name__,
+            error_code="DOMAIN_REJECTED",
+        )
         return _failure("DOMAIN_REJECTED", str(exc))
 
 
@@ -405,20 +520,97 @@ async def _skill(
     key = (name, turn.revision)
     if key in turn.skill_cache:
         return turn.skill_cache[key]
+    run_id = str(uuid.uuid4())
+    started = time.perf_counter()
+    before_usage = _usage_counts(turn.usage)
+    model = get_settings().GLM_MODEL
     try:
-        result = await create_skill_agent(name, model_settings=get_model_settings()).run(
-            data.model_dump_json(),
-            deps=turn.agent,
-            usage=turn.usage,
-            usage_limits=turn.limits,
-        )
-        output = output_type.model_validate(result.output.model_dump())
-        validate(data, output)
-        answer = {"ok": True, "result": output.model_dump(mode="json")}
-    except (ValueError, UnexpectedModelBehavior) as exc:
+        with log_context(
+            trace_id=turn.correlation_id,
+            correlation_id=turn.correlation_id,
+            run_id=run_id,
+            parent_run_id=turn.run_id,
+            agent_role=f"skill:{name}",
+            use_case="uc5",
+            session_id=None,
+            user_id=None,
+        ):
+            log_step(
+                "uc5.model_call.started",
+                correlation_id=turn.correlation_id,
+                run_id=run_id,
+                parent_run_id=turn.run_id,
+                agent_role=f"skill:{name}",
+                model=model,
+            )
+            result = await create_skill_agent(name, model_settings=get_model_settings()).run(
+                data.model_dump_json(),
+                deps=turn.agent,
+                usage=turn.usage,
+                usage_limits=turn.limits,
+                run_id=run_id,
+                conversation_id=turn.correlation_id,
+                metadata={"correlation_id": turn.correlation_id, "parent_run_id": turn.run_id},
+            )
+            output = output_type.model_validate(result.output.model_dump())
+            validate(data, output)
+            answer = {"ok": True, "result": output.model_dump(mode="json")}
+            after_usage = _usage_counts(turn.usage)
+            log_step(
+                "uc5.model_call.completed",
+                correlation_id=turn.correlation_id,
+                run_id=run_id,
+                parent_run_id=turn.run_id,
+                agent_role=f"skill:{name}",
+                model=model,
+                usage_scope="nested_delta",
+                requests=after_usage[0] - before_usage[0],
+                tokens_in=after_usage[1] - before_usage[1],
+                tokens_out=after_usage[2] - before_usage[2],
+                latency_ms=int((time.perf_counter() - started) * 1000),
+            )
+    except Exception as exc:
+        after_usage = _usage_counts(turn.usage)
+        with log_context(
+            trace_id=turn.correlation_id,
+            correlation_id=turn.correlation_id,
+            run_id=run_id,
+            parent_run_id=turn.run_id,
+            agent_role=f"skill:{name}",
+            use_case="uc5",
+            session_id=None,
+            user_id=None,
+        ):
+            log_step(
+                "uc5.model_call.failed",
+                correlation_id=turn.correlation_id,
+                run_id=run_id,
+                parent_run_id=turn.run_id,
+                agent_role=f"skill:{name}",
+                model=model,
+                error_type=type(exc).__name__,
+                status_code=getattr(exc, "status_code", None)
+                if isinstance(getattr(exc, "status_code", None), int)
+                else None,
+                usage_scope="nested_delta",
+                requests=after_usage[0] - before_usage[0],
+                tokens_in=after_usage[1] - before_usage[1],
+                tokens_out=after_usage[2] - before_usage[2],
+                latency_ms=int((time.perf_counter() - started) * 1000),
+            )
+        if not isinstance(exc, (ValueError, UnexpectedModelBehavior)):
+            raise
         answer = _failure("INVALID_SKILL_OUTPUT", str(exc)[:500])
     turn.skill_cache[key] = answer
     return answer
+
+
+def _usage_counts(usage: RunUsage) -> tuple[int, int, int]:
+    return (
+        int(usage.requests or 0),
+        int(usage.input_tokens or 0),
+        int(usage.output_tokens or 0),
+    )
 
 
 async def consult_requirement_skill(

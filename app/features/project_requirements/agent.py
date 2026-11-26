@@ -3,6 +3,7 @@
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_ai import Agent, RunContext, ToolOutput
 
+from app.core.logging import log_step
 from app.features.project_requirements import tools
 from app.llm.glm import get_model
 
@@ -104,7 +105,7 @@ for tool in (
     tools.consult_requirement_skill,
     tools.prepare_specification_review,
 ):
-    uc5_agent.tool(tool, sequential=True)
+    uc5_agent.tool(tools.traced_tool(tool), sequential=True)
 
 
 @uc5_agent.output_validator
@@ -113,4 +114,11 @@ async def limit_presented_questions(ctx: RunContext[tools.UC5Turn], reply: Consu
         from pydantic_ai import ModelRetry
 
         raise ModelRetry("Three questions are already recorded. Omit the extra clarification.")
+    log_step(
+        "uc5.finish_consultation.succeeded",
+        correlation_id=ctx.deps.correlation_id,
+        revision=ctx.deps.revision,
+        message_chars=len(reply.message),
+        clarification_present=reply.clarification is not None,
+    )
     return reply

@@ -143,6 +143,7 @@ class ChatService:
             return route.decision.clarification, "chat-intent-router"
         if route.decision.intent == ChatIntent.UC5:
             try:
+                deps.run_id = deps.run_id or str(uuid.uuid4())
                 orchestrator = UC5Orchestrator(self.db, deps.user, deps.session_id)
                 orchestrator.deps = deps
                 reply = await orchestrator.handle(message)
@@ -403,24 +404,46 @@ class ChatService:
             direct_reply = await self._direct_routed_reply(route, deps, message)
             if direct_reply is not None:
                 final_reply, model = direct_reply
-                user_msg, asst_msg = await self.chat_repo.save_turn(
-                    session_id=active_session_id,
-                    user_id=user.user_id,
-                    user_display_text=message,
-                    assistant_display_text=final_reply,
-                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
-                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
-                    ),
-                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
-                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
-                    ),
-                    attachments=persisted_attachments,
-                    client_message_id=client_message_id,
-                    run_id=str(uuid.uuid4()),
-                    tokens_in=deps.pipeline_tokens_in,
-                    tokens_out=deps.pipeline_tokens_out,
-                    status="complete",
-                )
+                message_run_id = deps.run_id if model == "uc5-agent" else str(uuid.uuid4())
+                try:
+                    user_msg, asst_msg = await self.chat_repo.save_turn(
+                        session_id=active_session_id,
+                        user_id=user.user_id,
+                        user_display_text=message,
+                        assistant_display_text=final_reply,
+                        user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                            [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                        ),
+                        assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                            [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                        ),
+                        attachments=persisted_attachments,
+                        client_message_id=client_message_id,
+                        run_id=message_run_id,
+                        tokens_in=deps.pipeline_tokens_in,
+                        tokens_out=deps.pipeline_tokens_out,
+                        status="complete",
+                    )
+                except Exception as exc:
+                    if model == "uc5-agent":
+                        log_step(
+                            "uc5.chat_message.persistence_failed",
+                            trace_id=deps.run_id,
+                            correlation_id=deps.run_id,
+                            run_id=deps.run_id,
+                            error_type=type(exc).__name__,
+                        )
+                    raise
+                if model == "uc5-agent":
+                    log_step(
+                        "uc5.chat_message.persisted",
+                        trace_id=deps.run_id,
+                        correlation_id=deps.run_id,
+                        run_id=deps.run_id,
+                        messages=2,
+                        tokens_in=deps.pipeline_tokens_in,
+                        tokens_out=deps.pipeline_tokens_out,
+                    )
                 return ChatReplyData(
                     sessionId=active_session_id,
                     newSession=new_session,
@@ -564,25 +587,47 @@ class ChatService:
             direct_reply = await self._direct_routed_reply(route, deps, message)
             if direct_reply is not None:
                 final_reply, model = direct_reply
-                await self.chat_repo.save_turn(
-                    session_id=active_session_id,
-                    user_id=user.user_id,
-                    user_display_text=message,
-                    assistant_display_text=final_reply,
-                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
-                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
-                    ),
-                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
-                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
-                    ),
-                    attachments=persisted_attachments,
-                    client_message_id=client_message_id,
-                    run_id=str(uuid.uuid4()),
-                    tokens_in=deps.pipeline_tokens_in,
-                    tokens_out=deps.pipeline_tokens_out,
-                    status="complete",
-                    asst_message_id=turn_message_id,
-                )
+                message_run_id = deps.run_id if model == "uc5-agent" else str(uuid.uuid4())
+                try:
+                    await self.chat_repo.save_turn(
+                        session_id=active_session_id,
+                        user_id=user.user_id,
+                        user_display_text=message,
+                        assistant_display_text=final_reply,
+                        user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                            [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                        ),
+                        assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                            [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                        ),
+                        attachments=persisted_attachments,
+                        client_message_id=client_message_id,
+                        run_id=message_run_id,
+                        tokens_in=deps.pipeline_tokens_in,
+                        tokens_out=deps.pipeline_tokens_out,
+                        status="complete",
+                        asst_message_id=turn_message_id,
+                    )
+                except Exception as exc:
+                    if model == "uc5-agent":
+                        log_step(
+                            "uc5.chat_message.persistence_failed",
+                            trace_id=deps.run_id,
+                            correlation_id=deps.run_id,
+                            run_id=deps.run_id,
+                            error_type=type(exc).__name__,
+                        )
+                    raise
+                if model == "uc5-agent":
+                    log_step(
+                        "uc5.chat_message.persisted",
+                        trace_id=deps.run_id,
+                        correlation_id=deps.run_id,
+                        run_id=deps.run_id,
+                        messages=2,
+                        tokens_in=deps.pipeline_tokens_in,
+                        tokens_out=deps.pipeline_tokens_out,
+                    )
                 yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': turn_message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"
                 yield f"event: delta\ndata: {json.dumps({'text': final_reply})}\n\n"
                 yield f"event: done\ndata: {json.dumps({'model': model, 'usage': {'tokensIn': deps.pipeline_tokens_in, 'tokensOut': deps.pipeline_tokens_out}})}\n\n"
