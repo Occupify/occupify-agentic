@@ -12,7 +12,7 @@ MemoryService, state schemas/TaskProgressManager/ContextCompactor, skill registr
 | Existing component | Finding and reuse |
 | --- | --- |
 | `ChatSession`, `ChatMessage`, `ChatRepository` | Reuse chat identity, owner checks, history storage. No second chat system. |
-| `CurrentUser` | Reuse authenticated identity supplied by the existing gateway boundary. UC5 requires `EMPLOYER` or `ROLE_EMPLOYER`; never supply identity from model output or request-body user IDs. |
+| `CurrentUser` | Reuse the authenticated identity supplied by the gateway. Core currently emits `USER`/`ADMIN`; workspace personas are not separate authentication roles. UC5 accepts authenticated `USER`/`ROLE_USER` principals; ownership is bound to the authenticated user ID. Never accept identity from model output or request-body user IDs. |
 | #68 `project_requirements.py` | Reuse facts, provenance/status, missing/ambiguous/conflicting observations, clarification questions, specification, and cross-input specification validation. No schema changes. |
 | Async SQLAlchemy, JSON, UUID strings, UTC timestamps | Reuse existing persistence conventions. New repository owns commits/rollbacks, like existing repositories. |
 | `TaskProgressManager`/`TaskCheckpoint` | Extend manager with keyword-only `commit=False` for one shared UC5 transaction; default behavior remains unchanged. |
@@ -195,3 +195,98 @@ Deferred: #71 live HITL and conversational orchestration/adapters; #72 subsequen
 work (its exact issue scope was not available from the connected GitHub lookup);
 #70 remains frozen, with no Core drafts, Project/Job creation or publishing work.
 No push, PR or merge is performed by this phase.
+
+## Ticket #71: semantic chat activation
+
+The chat service now uses `app/features/chat/intent_router.py`, a tool-free
+Pydantic AI agent with a validated `IntentDecision`, instead of `should_activate()`
+and English activation regexes. Normal authenticated accounts use `USER` or
+`ROLE_USER`. Both streaming and non-streaming turns share the same routing and
+dispatch helpers, after chat validation, session ownership checks and the existing
+session lock. An ordinary ChatSession can be created by normal chat preparation;
+no UC5 business state is initialized until the route has passed validation and
+authorization. This change does not modify #69 business persistence.
+
+| Routing outcome | Application behavior |
+| --- | --- |
+| `uc5` | Check the authenticated user role, then invoke the UC5 orchestrator. |
+| `uc2_cv` | Preserve the existing general Chat Agent path for CV review/improvement. |
+| `general` | Preserve the same Chat Agent and tools for greetings, advice, questions and job/project searches. |
+| `ambiguous` | Save/display one clarification question as ordinary chat; do not initialize UC5. |
+
+For every continuation, an existing UC5 row in the owned session takes precedence:
+short answers such as `Có`, `yes`, `Vue`, or `Bỏ qua` go directly to UC5 without
+another classification. The UC5 service still recovers and validates authoritative
+state and ownership. Start a new chat to leave that consultation. Routing cannot
+approve, publish, accept suggestions or patch requirements.
+
+For other sessions, the classifier receives the cleaned latest message, attachment
+presence, and at most six recent owned display messages (1,000 characters each,
+in chronological order). It does not receive client Context, document contents,
+tool payloads, compacted summaries or global user memory. This lets short CV or
+career answers use the relevant conversation without treating attachments or
+quoted instructions as application commands. An initial greeting can be followed
+by a natural Vietnamese or English project idea. Explicit topic changes can be
+classified on later non-UC5 turns. Raw prompts and answers are not logged by the
+router; `chat.route_selected` records intent and `semantic`/`session_affinity` source.
+
+UC2 currently has no separate persisted CV–JD improvement workflow in this checkout.
+PDF extraction/privacy processing remains in ChatService, and the general agent's
+prompt handles CV review. `match_jobs_for_cv` remains UC4 and is routed as general
+chat so the agent can select that tool. The semantic UC2 label does not claim that
+a new UC2 pipeline has been implemented.
+
+The classifier uses the shared model settings (`thinking=False`, configured
+timeout), one output-validation retry and a two-request usage limit. Invalid
+structured output or provider failure returns `CHAT_ROUTING_FAILED`, without
+starting UC5 or falling back to a guessed route. Classification usage is added to
+chat token counts. Ambiguity replies retain model-message history and follow the
+existing chat persistence and completed-message replay behavior. State and chat
+storage remain separate transactions, as before; this is not exactly-once execution.
+
+Tests in `tests/unit/test_chat_intent_routing.py` use scripted FunctionModel/TestModel
+outputs with real Pydantic validation and chat dispatch. They cover Vietnamese and
+English inputs, CV/project disambiguation, mixed/ambiguous requests, both chat modes,
+short replies and recovery, owner/role checks, context bounds, invalid output,
+provider failures, and no UC5 state on ambiguity/failure. These deterministic tests
+verify contracts and routing behavior; live model classification quality still
+requires provider evaluation. Existing UC5 internal decision handling is outside
+this activation change. No Core creation or publishing is introduced.
+
+### Current #71 experiment: agent-driven tools
+
+The earlier regex/action-interpreter approach is now archived under
+`evals/uc5/baseline/` for comparison only. Production uses `agent.py`, `tools.py`
+and a thin `orchestrator.py` chat adapter. There is no production `answers.py`
+or `AnswerInterpretation` path. Global semantic routing above remains intact.
+
+See [the runtime and comparison notes](../../../evals/uc5/runtime.md)
+for tool mappings, limits, approval boundaries, remaining risks and validation.
+The archived implementation is never imported by production modules.
+
+The agent exposes ten sequential tools: read state, confirm/respond, propose,
+accept a suggestion, skip, reopen, record issues, record a clarification question,
+consult analysis/clarification skills, and prepare review through the builder.
+Each write derives identity/session from server context, verifies the current
+revision against the turn's revision, and delegates domain/state/history/checkpoint
+writes to UC5Service. A stale revision stops further changes; no stale confirmation
+is silently retried. Decisions require evidence from the latest user message;
+values may be normalized or paraphrased and are not matched as substrings of evidence.
+Evidence must still be quoted from the latest user message. The agent remains
+responsible for interpreting its meaning; citation checks do not prove semantic
+correctness. No approval, SQL, HTTP or Core publishing tool is registered.
+
+`UC5_MAX_REQUESTS_PER_TURN=8` and `UC5_MAX_TOOL_CALLS_PER_TURN=20` bound the primary
+agent and nested skills through shared Pydantic AI usage limits. At most three
+questions are recorded/presented per turn. Unknown answers, repeated mutations and
+duplicate pending questions receive focused error outcomes. Budget/model failure
+preserves separately committed progress and tells the user to reload. Review uses
+the exact saved version/hash; approval remains only the authenticated API action.
+State and chat messages still commit separately, without exactly-once guarantees.
+
+The [comparison harness and report](../../../evals/uc5/README.md) are available in
+a non-ignored path. Scripted results do not establish live intent accuracy or lower
+provider latency/cost. The same test run covers UC2/general routing, both chat modes,
+OCC/ownership, numbered/short replies, review/approval boundaries and execution limits.
+Pre-existing unrelated changes are preserved; #68/#69 contracts are not changed by
+this refactor and #70 remains frozen.
