@@ -34,7 +34,7 @@ from app.core.errors import (
     FileInvalidError,
     SessionNotFoundError,
 )
-from app.core.logging import log_step
+from app.core.logging import log_context, log_step
 from app.core.security import CurrentUser
 from app.db.models import UC5RequirementSession
 from app.db.repositories.chat import ChatRepository
@@ -60,6 +60,21 @@ from app.memory.service import MemoryService
 from app.privacy.gate import clean
 from app.state.compactor import ContextCompactor
 from app.state.task_progress import TaskProgressManager
+
+
+def _log_uc5_persistence(event: str, deps: AgentDeps, **fields: Any) -> None:
+    with log_context(
+        trace_id=deps.run_id,
+        correlation_id=deps.run_id,
+        run_id=deps.run_id,
+        case_id=deps.case_id,
+        case_run_id=deps.case_run_id,
+        parent_run_id=None,
+        use_case="uc5",
+        user_id=None,
+        session_id=None,
+    ):
+        log_step(event, correlation_id=deps.run_id, run_id=deps.run_id, **fields)
 
 
 class AgentStreamProgress:
@@ -426,20 +441,17 @@ class ChatService:
                     )
                 except Exception as exc:
                     if model == "uc5-agent":
-                        log_step(
+                        _log_uc5_persistence(
                             "uc5.chat_message.persistence_failed",
-                            trace_id=deps.run_id,
-                            correlation_id=deps.run_id,
-                            run_id=deps.run_id,
+                            deps,
                             error_type=type(exc).__name__,
                         )
+                        raise ChatPersistenceError() from exc
                     raise
                 if model == "uc5-agent":
-                    log_step(
+                    _log_uc5_persistence(
                         "uc5.chat_message.persisted",
-                        trace_id=deps.run_id,
-                        correlation_id=deps.run_id,
-                        run_id=deps.run_id,
+                        deps,
                         messages=2,
                         tokens_in=deps.pipeline_tokens_in,
                         tokens_out=deps.pipeline_tokens_out,
@@ -610,20 +622,17 @@ class ChatService:
                     )
                 except Exception as exc:
                     if model == "uc5-agent":
-                        log_step(
+                        _log_uc5_persistence(
                             "uc5.chat_message.persistence_failed",
-                            trace_id=deps.run_id,
-                            correlation_id=deps.run_id,
-                            run_id=deps.run_id,
+                            deps,
                             error_type=type(exc).__name__,
                         )
+                        raise ChatPersistenceError() from exc
                     raise
                 if model == "uc5-agent":
-                    log_step(
+                    _log_uc5_persistence(
                         "uc5.chat_message.persisted",
-                        trace_id=deps.run_id,
-                        correlation_id=deps.run_id,
-                        run_id=deps.run_id,
+                        deps,
                         messages=2,
                         tokens_in=deps.pipeline_tokens_in,
                         tokens_out=deps.pipeline_tokens_out,

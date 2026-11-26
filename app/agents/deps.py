@@ -15,6 +15,8 @@ class AgentDeps:
     db_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     rpc: Any = None
     run_id: str | None = None
+    case_id: str | None = None
+    case_run_id: str | None = None
     parent_run_id: str | None = None
     agent_role: str = "primary"
     turn_documents: list[str] = field(default_factory=list)

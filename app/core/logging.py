@@ -113,6 +113,8 @@ class JSONFormatter(logging.Formatter):
         for key in [
             "trace_id",
             "correlation_id",
+            "case_id",
+            "case_run_id",
             "run_id",
             "parent_run_id",
             "agent_role",

@@ -20,6 +20,7 @@ from app.agents.subagent import create_skill_agent
 from app.core.config import get_settings
 from app.core.logging import log_context, log_step
 from app.db.repositories.project_requirements import UC5ConcurrentUpdate
+from app.features.project_requirements.diagnostics import record_evidence
 from app.features.project_requirements.schemas import UC5SessionRead, normalize_field_id
 from app.features.project_requirements.service import UC5Service
 from app.llm.glm import get_model_settings
@@ -108,6 +109,7 @@ def traced_tool(tool: Callable[..., Awaitable[dict[str, Any]]]):
         turn = ctx.deps
         revision_before = turn.revision
         started = time.perf_counter()
+        record_evidence("uc5.tool.arguments", tool=name, arguments=arguments)
         log_step(
             "uc5.tool.started",
             correlation_id=turn.correlation_id,
@@ -118,6 +120,7 @@ def traced_tool(tool: Callable[..., Awaitable[dict[str, Any]]]):
         try:
             result = await tool(ctx, *args, **kwargs)
         except Exception as exc:
+            record_evidence("uc5.tool.error", tool=name, error_type=type(exc).__name__)
             log_step(
                 "uc5.tool.error",
                 correlation_id=turn.correlation_id,
@@ -130,6 +133,10 @@ def traced_tool(tool: Callable[..., Awaitable[dict[str, Any]]]):
             )
             raise
         ok = not isinstance(result, dict) or result.get("ok", True) is not False
+        # Error messages can contain raw validator/provider diagnostics. Retain
+        # typed outcome codes, but never send exception-derived messages to sinks.
+        evidence_result = result if ok else {k: v for k, v in result.items() if k != "message"}
+        record_evidence("uc5.tool.result", tool=name, result=evidence_result)
         code = result.get("code") if isinstance(result, dict) else None
         log_step(
             "uc5.tool.result",
@@ -550,10 +557,19 @@ async def _skill(
                 usage_limits=turn.limits,
                 run_id=run_id,
                 conversation_id=turn.correlation_id,
-                metadata={"correlation_id": turn.correlation_id, "parent_run_id": turn.run_id},
+                metadata={
+                    "correlation_id": turn.correlation_id,
+                    "parent_run_id": turn.run_id,
+                    **(
+                        {"case_id": turn.agent.case_id, "case_run_id": turn.agent.case_run_id}
+                        if turn.agent.case_id
+                        else {}
+                    ),
+                },
             )
             output = output_type.model_validate(result.output.model_dump())
             validate(data, output)
+            record_evidence("uc5.skill.result", skill=name, result=output)
             answer = {"ok": True, "result": output.model_dump(mode="json")}
             after_usage = _usage_counts(turn.usage)
             log_step(

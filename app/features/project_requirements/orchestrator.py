@@ -14,6 +14,7 @@ from app.core.logging import log_context, log_step
 from app.core.security import CurrentUser
 from app.db.repositories.chat import ChatRepository
 from app.features.project_requirements.agent import ConsultationReply, uc5_agent
+from app.features.project_requirements.diagnostics import current_evidence, record_evidence
 from app.features.project_requirements.service import UC5Service
 from app.features.project_requirements.tools import UC5Turn
 from app.llm.glm import get_model_settings
@@ -29,11 +30,17 @@ class UC5Orchestrator:
         self.service = UC5Service(db, user)
 
     async def handle(self, message: str) -> str:
+        turn_started = time.perf_counter()
+        evidence = current_evidence()
+        self.deps.case_id = evidence.case_id if evidence else None
+        self.deps.case_run_id = evidence.case_run_id if evidence else None
         self.deps.run_id = self.deps.run_id or str(uuid.uuid4())
         correlation_id = self.deps.run_id
         with log_context(
             trace_id=correlation_id,
             correlation_id=correlation_id,
+            case_id=self.deps.case_id,
+            case_run_id=self.deps.case_run_id,
             run_id=correlation_id,
             parent_run_id=None,
             agent_role="primary",
@@ -43,10 +50,11 @@ class UC5Orchestrator:
         ):
             log_step("uc5.turn.started")
             try:
-                return await self._handle(message)
+                return await self._handle(message, turn_started)
             except Exception as exc:
                 log_step(
                     "uc5.turn.failed",
+                    latency_ms=int((time.perf_counter() - turn_started) * 1000),
                     error_type=type(exc).__name__,
                     status_code=getattr(exc, "status_code", None)
                     if isinstance(getattr(exc, "status_code", None), int)
@@ -54,10 +62,9 @@ class UC5Orchestrator:
                 )
                 raise
 
-    async def _handle(self, message: str) -> str:
+    async def _handle(self, message: str, turn_started: float) -> str:
         await self.service.initialize(self.session_id)  # Ownership-checked, idempotent.
         recovered = await self.service.recover(self.session_id)
-        turn_started = time.perf_counter()
         log_step(
             "uc5.turn.state_loaded",
             correlation_id=self.deps.run_id,
@@ -156,9 +163,18 @@ class UC5Orchestrator:
                 model_settings=get_model_settings(),
                 run_id=turn.run_id,
                 conversation_id=turn.correlation_id,
-                metadata={"correlation_id": turn.correlation_id, "agent_role": "primary"},
+                metadata={
+                    "correlation_id": turn.correlation_id,
+                    "agent_role": "primary",
+                    **(
+                        {"case_id": self.deps.case_id, "case_run_id": self.deps.case_run_id}
+                        if self.deps.case_id
+                        else {}
+                    ),
+                },
             )
             reply = result.output
+            record_evidence("uc5.agent_output", result=reply)
             completed = True
             log_step(
                 "uc5.model_call.completed",
