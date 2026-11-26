@@ -111,7 +111,7 @@ class UC5Service:
             session_id, revision, lambda w: w.approve(version, expected_hash, self.repo.user_id)
         )
 
-    async def history(self, session_id: str) -> list[UC5ChangeRead]:
+    async def history(self, session_id: str) -> list[UC5ChangeRead]: 
         return await self.repo.history(session_id)
 
     async def versions(self, session_id: str) -> list[UC5VersionRead]:

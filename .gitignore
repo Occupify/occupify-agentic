@@ -43,5 +43,9 @@ GUIDE.md
 evals/uc4/.eval_cache.json
 GUIDE.md
 
-doc/
+docs/
 agent-docs/
+
+AGENT.md
+ARCHITECTURE.md
+
