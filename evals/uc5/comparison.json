@@ -1,0 +1,415 @@
+{
+  "mode": "scripted_offline",
+  "limitations": [
+    "Tool selections and skill interpretations are scripted; this does not measure live intent-recognition accuracy.",
+    "FunctionModel token estimates are not provider token usage or billing.",
+    "Wall time measures local harness/database overhead, not network or model latency.",
+    "Observed state differences demonstrate code-path behavior under these fixtures, not general superiority."
+  ],
+  "results": [
+    {
+      "scenario": "english_intake",
+      "approach": "previous",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "description": {
+          "field_id": "description",
+          "value": "I want a promotional website for shoes.",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 1,
+      "model_request_kinds": [
+        "analysis"
+      ],
+      "uc5_tool_calls": null,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 1,
+      "function_model_estimated_tokens_in": 825,
+      "function_model_estimated_tokens_out": 31,
+      "harness_wall_ms": 54.6,
+      "reply": "Recorded:\n- description: I want a promotional website for shoes."
+    },
+    {
+      "scenario": "english_intake",
+      "approach": "agent_tools",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "description": {
+          "field_id": "description",
+          "value": "I want a promotional website for shoes.",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 4,
+      "model_request_kinds": [
+        "primary",
+        "analysis",
+        "primary",
+        "primary"
+      ],
+      "uc5_tool_calls": 2,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 1,
+      "function_model_estimated_tokens_in": 2617,
+      "function_model_estimated_tokens_out": 95,
+      "harness_wall_ms": 78.32,
+      "reply": "Consultation result."
+    },
+    {
+      "scenario": "numbered_vietnamese_answers",
+      "approach": "previous",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "goal": {
+          "field_id": "goal",
+          "value": "Bán giày",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "budget": {
+          "field_id": "budget",
+          "value": "100000 VND",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "platform": {
+          "field_id": "platform",
+          "value": "website",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {
+        "goal": "ANSWERED",
+        "budget": "ANSWERED",
+        "platform": "ANSWERED"
+      },
+      "scripted_model_requests": 2,
+      "model_request_kinds": [
+        "interpreter",
+        "analysis"
+      ],
+      "uc5_tool_calls": null,
+      "analysis_calls_after_direct_answers": 1,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 6,
+      "function_model_estimated_tokens_in": 1260,
+      "function_model_estimated_tokens_out": 89,
+      "harness_wall_ms": 56.9,
+      "reply": "Đã ghi nhận:\n- goal: Bán giày\n- budget: 100000 VND\n- platform: website"
+    },
+    {
+      "scenario": "numbered_vietnamese_answers",
+      "approach": "agent_tools",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "goal": {
+          "field_id": "goal",
+          "value": "Bán giày",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "budget": {
+          "field_id": "budget",
+          "value": "100000 VND",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "platform": {
+          "field_id": "platform",
+          "value": "website",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {
+        "goal": "ANSWERED",
+        "budget": "ANSWERED",
+        "platform": "ANSWERED"
+      },
+      "scripted_model_requests": 2,
+      "model_request_kinds": [
+        "primary",
+        "primary"
+      ],
+      "uc5_tool_calls": 3,
+      "analysis_calls_after_direct_answers": 0,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 6,
+      "function_model_estimated_tokens_in": 1448,
+      "function_model_estimated_tokens_out": 69,
+      "harness_wall_ms": 48.71,
+      "reply": "Consultation result."
+    },
+    {
+      "scenario": "react_to_vue",
+      "approach": "previous",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "tech_stack": {
+          "field_id": "tech_stack",
+          "value": "Vue",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 1,
+      "model_request_kinds": [
+        "analysis"
+      ],
+      "uc5_tool_calls": null,
+      "analysis_calls_after_direct_answers": 1,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 1,
+      "function_model_estimated_tokens_in": 831,
+      "function_model_estimated_tokens_out": 35,
+      "harness_wall_ms": 20.95,
+      "reply": "Recorded:\n- tech_stack: Vue"
+    },
+    {
+      "scenario": "react_to_vue",
+      "approach": "agent_tools",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "tech_stack": {
+          "field_id": "tech_stack",
+          "value": "Vue",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 2,
+      "model_request_kinds": [
+        "primary",
+        "primary"
+      ],
+      "uc5_tool_calls": 1,
+      "analysis_calls_after_direct_answers": 0,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 1,
+      "function_model_estimated_tokens_in": 1168,
+      "function_model_estimated_tokens_out": 25,
+      "harness_wall_ms": 22.89,
+      "reply": "Consultation result."
+    },
+    {
+      "scenario": "ambiguous_yes",
+      "approach": "previous",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "tech_stack": {
+          "field_id": "tech_stack",
+          "value": "React",
+          "provenance": "AI_SUGGESTED",
+          "status": "PROPOSED"
+        },
+        "hosting": {
+          "field_id": "hosting",
+          "value": "Cloudflare",
+          "provenance": "AI_SUGGESTED",
+          "status": "PROPOSED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 3,
+      "model_request_kinds": [
+        "interpreter",
+        "analysis",
+        "clarification"
+      ],
+      "uc5_tool_calls": null,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": false,
+      "accepted_change_records": 0,
+      "function_model_estimated_tokens_in": 2044,
+      "function_model_estimated_tokens_out": 45,
+      "harness_wall_ms": 29.92,
+      "reply": "Chưa có yêu cầu mới nào được xác nhận. Bạn có thể bổ sung thông tin hoặc yêu cầu xem đặc tả."
+    },
+    {
+      "scenario": "ambiguous_yes",
+      "approach": "agent_tools",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "tech_stack": {
+          "field_id": "tech_stack",
+          "value": "React",
+          "provenance": "AI_SUGGESTED",
+          "status": "PROPOSED"
+        },
+        "hosting": {
+          "field_id": "hosting",
+          "value": "Cloudflare",
+          "provenance": "AI_SUGGESTED",
+          "status": "PROPOSED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 1,
+      "model_request_kinds": [
+        "primary"
+      ],
+      "uc5_tool_calls": 0,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": true,
+      "accepted_change_records": 0,
+      "function_model_estimated_tokens_in": 588,
+      "function_model_estimated_tokens_out": 14,
+      "harness_wall_ms": 11.37,
+      "reply": "Consultation result.\n\n1. Bạn muốn chấp nhận đề xuất nào?"
+    },
+    {
+      "scenario": "vietnamese_review",
+      "approach": "previous",
+      "expected_state_pass": false,
+      "stage": "COLLECTING",
+      "requirements": {
+        "title": {
+          "field_id": "title",
+          "value": "Shoes",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "description": {
+          "field_id": "description",
+          "value": "Promotional website",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 1,
+      "model_request_kinds": [
+        "analysis"
+      ],
+      "uc5_tool_calls": null,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 0,
+      "function_model_estimated_tokens_in": 844,
+      "function_model_estimated_tokens_out": 36,
+      "harness_wall_ms": 16.15,
+      "reply": "No new requirements were confirmed. You can add details or request the specification."
+    },
+    {
+      "scenario": "vietnamese_review",
+      "approach": "agent_tools",
+      "expected_state_pass": true,
+      "stage": "REVIEW",
+      "requirements": {
+        "title": {
+          "field_id": "title",
+          "value": "Shoes",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "description": {
+          "field_id": "description",
+          "value": "Promotional website",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 3,
+      "model_request_kinds": [
+        "primary",
+        "builder",
+        "primary"
+      ],
+      "uc5_tool_calls": 1,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 1,
+      "function_model_estimated_tokens_in": 2208,
+      "function_model_estimated_tokens_out": 58,
+      "harness_wall_ms": 65.32,
+      "reply": "Consultation result.\n\nSpecification v1 · revision 4\nContent hash: 453ee1f47d1ac5e500315ffa226d38134821571064b707941a105ce9f8da1d1b\n{\n  \"title\": {\n    \"field_id\": \"title\",\n    \"value\": \"Shoes\",\n    \"provenance\": \"USER_PROVIDED\",\n    \"status\": \"CONFIRMED\"\n  },\n  \"description\": {\n    \"field_id\": \"description\",\n    \"value\": \"Promotional website\",\n    \"provenance\": \"USER_PROVIDED\",\n    \"status\": \"CONFIRMED\"\n  },\n  \"functional_requirements\": [],\n  \"nonfunctional_requirements\": [],\n  \"scope_inclusions\": [],\n  \"scope_exclusions\": [],\n  \"technical_requirements\": [],\n  \"required_skills\": [],\n  \"deliverables\": [],\n  \"acceptance_criteria\": [],\n  \"budget\": null,\n  \"timeline\": null,\n  \"proposed_job_positions\": [],\n  \"unresolved_information\": [],\n  \"skipped_fields\": []\n}\n\nApproval requires the authenticated POST /ai/chat/specifications/approve action for the exact revision, version and hash."
+    },
+    {
+      "scenario": "invalid_specification",
+      "approach": "previous",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "title": {
+          "field_id": "title",
+          "value": "Shoes",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "description": {
+          "field_id": "description",
+          "value": "Promotional website",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 1,
+      "model_request_kinds": [
+        "builder"
+      ],
+      "uc5_tool_calls": null,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 0,
+      "function_model_estimated_tokens_in": 950,
+      "function_model_estimated_tokens_out": 42,
+      "harness_wall_ms": 19.63,
+      "reply": "I can’t prepare a valid review yet. Please provide the project title and a clear description. (Store specification facts through explicit requirement operations first)"
+    },
+    {
+      "scenario": "invalid_specification",
+      "approach": "agent_tools",
+      "expected_state_pass": true,
+      "stage": "COLLECTING",
+      "requirements": {
+        "title": {
+          "field_id": "title",
+          "value": "Shoes",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        },
+        "description": {
+          "field_id": "description",
+          "value": "Promotional website",
+          "provenance": "USER_PROVIDED",
+          "status": "CONFIRMED"
+        }
+      },
+      "clarification": {},
+      "scripted_model_requests": 3,
+      "model_request_kinds": [
+        "primary",
+        "builder",
+        "primary"
+      ],
+      "uc5_tool_calls": 1,
+      "analysis_calls_after_direct_answers": null,
+      "ambiguous_reference_question": null,
+      "accepted_change_records": 0,
+      "function_model_estimated_tokens_in": 2149,
+      "function_model_estimated_tokens_out": 65,
+      "harness_wall_ms": 40.18,
+      "reply": "Consultation result."
+    }
+  ]
+}
