@@ -7,6 +7,14 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import UploadFile
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    UserPromptPart,
+)
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.deps import AgentDeps
@@ -22,21 +30,32 @@ from app.core.config import get_settings
 from app.core.errors import (
     AppError,
     ChatBusyError,
+    ChatPersistenceError,
     FileInvalidError,
     SessionNotFoundError,
 )
 from app.core.logging import log_step
 from app.core.security import CurrentUser
+from app.db.models import UC5RequirementSession
 from app.db.repositories.chat import ChatRepository
 from app.db.repositories.documents import DocumentRepository
+from app.db.repositories.project_requirements import UC5ConcurrentUpdate
 from app.documents.cv_text import prepare_cv_text
 from app.documents.extract import validate_pdf_bytes
 from app.features.chat.agent import chat_agent
+from app.features.chat.intent_router import (
+    ChatIntent,
+    IntentDecision,
+    RecentMessage,
+    RoutingResult,
+    classify_intent,
+)
 from app.features.chat.schemas import (
     AttachmentInfo,
     ChatReplyData,
     TokenUsage,
 )
+from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.memory.service import MemoryService
 from app.privacy.gate import clean
 from app.state.compactor import ContextCompactor
@@ -54,6 +73,87 @@ class ChatService:
         self.chat_repo = ChatRepository(db)
         self.doc_repo = DocumentRepository(db)
         self.settings = get_settings()
+
+    async def _has_uc5(self, session_id: str) -> bool:
+        return await self.db.get(UC5RequirementSession, session_id) is not None
+
+    async def _route_turn(
+        self,
+        user: CurrentUser,
+        session_id: str,
+        message: str,
+        attachments: list[AttachmentInfo],
+    ) -> RoutingResult:
+        # Routing is a proposal, never an authorization or workflow mutation.
+        if not user.user_id:
+            raise AppError(401, "An authenticated user is required.", "UNAUTHORIZED")
+        if not await self.chat_repo.get_session(session_id, user.user_id):
+            raise SessionNotFoundError()
+        existing = await self._has_uc5(session_id)
+        if existing:
+            decision = IntentDecision(intent=ChatIntent.UC5)
+            result = RoutingResult(decision)
+        else:
+            rows = await self.chat_repo.get_recent_messages(session_id, user.user_id)
+            recent = []
+            for row in rows:
+                if row.role not in {"user", "assistant"}:
+                    continue
+                text, _ = clean(
+                    row.display_text,
+                    source="routing history",
+                    is_file=False,
+                    known_email=user.email,
+                )
+                recent.append(
+                    RecentMessage(
+                        role=row.role, text=text[:1000], has_attachments=bool(row.attachments)
+                    )
+                )
+            latest, _ = clean(
+                message, source="routing message", is_file=False, known_email=user.email
+            )
+            try:
+                result = await classify_intent(latest, recent, has_attachments=bool(attachments))
+                decision = IntentDecision.model_validate(result.decision.model_dump())
+            except Exception as exc:
+                log_step(
+                    "chat.routing_failed", session_id=session_id, error_type=type(exc).__name__
+                )
+                raise AppError(
+                    502,
+                    "I couldn’t determine the conversation intent. Please try again.",
+                    "CHAT_ROUTING_FAILED",
+                ) from exc
+        if decision.intent == ChatIntent.UC5 and user.role not in {"USER", "ROLE_USER"}:
+            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
+        log_step(
+            "chat.route_selected",
+            session_id=session_id,
+            intent=decision.intent.value,
+            source="session_affinity" if existing else "semantic",
+        )
+        return RoutingResult(decision, result.tokens_in, result.tokens_out)
+
+    async def _direct_routed_reply(
+        self, route: RoutingResult, deps: AgentDeps, message: str
+    ) -> tuple[str, str] | None:
+        # UC2 and general chat share the existing agent and its tool selection.
+        if route.decision.intent == ChatIntent.AMBIGUOUS:
+            return route.decision.clarification, "chat-intent-router"
+        if route.decision.intent == ChatIntent.UC5:
+            try:
+                orchestrator = UC5Orchestrator(self.db, deps.user, deps.session_id)
+                orchestrator.deps = deps
+                reply = await orchestrator.handle(message)
+            except UC5ConcurrentUpdate as exc:
+                raise AppError(
+                    409,
+                    "The project requirements changed while this message was being processed. Reload the session and send your choice again.",
+                    "UC5_STALE_REVISION",
+                ) from exc
+            return reply, "uc5-agent"
+        return None
 
     async def _prepare_turn(
         self,
@@ -297,6 +397,42 @@ class ChatService:
                 turn_documents=turn_documents,
             )
 
+            route = await self._route_turn(user, active_session_id, message, attachments_info)
+            deps.pipeline_tokens_in += route.tokens_in
+            deps.pipeline_tokens_out += route.tokens_out
+            direct_reply = await self._direct_routed_reply(route, deps, message)
+            if direct_reply is not None:
+                final_reply, model = direct_reply
+                user_msg, asst_msg = await self.chat_repo.save_turn(
+                    session_id=active_session_id,
+                    user_id=user.user_id,
+                    user_display_text=message,
+                    assistant_display_text=final_reply,
+                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                    ),
+                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                    ),
+                    attachments=persisted_attachments,
+                    client_message_id=client_message_id,
+                    run_id=str(uuid.uuid4()),
+                    tokens_in=deps.pipeline_tokens_in,
+                    tokens_out=deps.pipeline_tokens_out,
+                    status="complete",
+                )
+                return ChatReplyData(
+                    sessionId=active_session_id,
+                    newSession=new_session,
+                    messageId=asst_msg.id,
+                    reply=final_reply,
+                    attachments=attachments_info,
+                    model=model,
+                    usage=TokenUsage(
+                        tokensIn=deps.pipeline_tokens_in, tokensOut=deps.pipeline_tokens_out
+                    ),
+                )
+
             run_output = await run_agent(
                 agent=chat_agent,
                 prompt=final_prompt,
@@ -345,6 +481,8 @@ class ChatService:
                 memory=[m.model_dump(mode="json") for m in active_mem.items],
             )
 
+        except SQLAlchemyError as exc:
+            raise ChatPersistenceError() from exc
         finally:
             if active_session_id and lock_token is not None:
                 await self.chat_repo.clear_busy(active_session_id, user.user_id, token=lock_token)
@@ -419,6 +557,36 @@ class ChatService:
                 turn_documents=turn_documents,
                 on_progress=on_progress,
             )
+
+            route = await self._route_turn(user, active_session_id, message, attachments_info)
+            deps.pipeline_tokens_in += route.tokens_in
+            deps.pipeline_tokens_out += route.tokens_out
+            direct_reply = await self._direct_routed_reply(route, deps, message)
+            if direct_reply is not None:
+                final_reply, model = direct_reply
+                await self.chat_repo.save_turn(
+                    session_id=active_session_id,
+                    user_id=user.user_id,
+                    user_display_text=message,
+                    assistant_display_text=final_reply,
+                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                    ),
+                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                    ),
+                    attachments=persisted_attachments,
+                    client_message_id=client_message_id,
+                    run_id=str(uuid.uuid4()),
+                    tokens_in=deps.pipeline_tokens_in,
+                    tokens_out=deps.pipeline_tokens_out,
+                    status="complete",
+                    asst_message_id=turn_message_id,
+                )
+                yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': turn_message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"
+                yield f"event: delta\ndata: {json.dumps({'text': final_reply})}\n\n"
+                yield f"event: done\ndata: {json.dumps({'model': model, 'usage': {'tokensIn': deps.pipeline_tokens_in, 'tokensOut': deps.pipeline_tokens_out}})}\n\n"
+                return
 
             async def producer():
                 try:
@@ -562,7 +730,12 @@ class ChatService:
             raise
 
         except Exception as exc:
-            err = exc if isinstance(exc, AppError) else _map_llm_exception(exc)
+            if isinstance(exc, AppError):
+                err = exc
+            elif isinstance(exc, SQLAlchemyError):
+                err = ChatPersistenceError()
+            else:
+                err = _map_llm_exception(exc)
             err_payload = {"errorCode": err.error_code, "message": err.message}
             log_step(
                 "chat.stream_error",

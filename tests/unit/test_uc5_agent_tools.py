@@ -14,6 +14,7 @@ from app.core.security import CurrentUser
 from app.db.models import ChatSession
 from app.db.repositories.chat import ChatRepository
 from app.db.repositories.project_requirements import UC5AccessDenied
+from app.features.chat.service import ChatService
 from app.features.project_requirements.agent import uc5_agent
 from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.features.project_requirements.service import UC5Service
@@ -829,6 +830,44 @@ async def test_question_tool_cannot_pack_multiple_questions_into_one_call(test_d
     )
     assert not (await service.get_state("agent-chat")).state.clarification
     assert "What budget?" not in reply
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_uc5_completed_message_retry_does_not_execute_tools_again(test_db, stream):
+    service = await setup(test_db)
+    model, observed = scripted(
+        [
+            [
+                (
+                    "confirm_requirement",
+                    {
+                        "field_id": "budget",
+                        "value": "20 triệu",
+                        "evidence": "20 triệu",
+                    },
+                )
+            ]
+        ]
+    )
+    chat = ChatService(test_db)
+    kwargs = {
+        "user": OWNER,
+        "message": "20 triệu",
+        "session_id": "agent-chat",
+        "client_message_id": "unique-answer",
+    }
+    with uc5_agent.override(model=model):
+        if stream:
+            chunks = [chunk async for chunk in chat.stream_chat_turn(**kwargs)]
+            assert any("event: done" in chunk for chunk in chunks)
+            again = [chunk async for chunk in chat.stream_chat_turn(**kwargs)]
+            assert any("event: done" in chunk for chunk in again)
+        else:
+            first = await chat.send_message(**kwargs)
+            replay = await chat.send_message(**kwargs)
+            assert first.messageId == replay.messageId
+    assert observed["requests"] == 2
+    assert (await service.get_state("agent-chat")).revision == 2
 
 
 async def test_tool_budget_rejects_an_oversized_batch_before_mutation(test_db, monkeypatch):
