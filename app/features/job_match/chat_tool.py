@@ -282,8 +282,10 @@ async def match_jobs_for_cv(
     """Matches candidate CV against open recruiting jobs using the hybrid matching pipeline.
 
     Call this tool whenever the user asks to find, match, or recommend jobs for their CV or profile.
-    Write one short preamble line BEFORE calling this tool. Do NOT re-list or score jobs in your text;
-    the formatted list of matching opportunities will be appended automatically.
+    Write one short preamble line BEFORE calling this tool. The full formatted list with verified
+    scores, salaries, and assessments is appended automatically after your reply.
+    After this tool returns, reply in at most 1-2 brief sentences; NEVER re-list jobs, project IDs,
+    or match percentages.
     """
     # 1. Idempotent per-turn memo
     if ctx.deps.job_match_memo is not None:
@@ -390,7 +392,11 @@ async def match_jobs_for_cv(
                     if ctx.deps.db is not None
                     else None
                 )
-                coordinator = CoordinatorAgent(store=store)
+                coordinator = CoordinatorAgent(
+                    store=store,
+                    db_session=ctx.deps.db,
+                    core_rpc=ctx.deps.rpc or get_core_rpc(),
+                )
                 coord_res = await coordinator.execute(
                     task=CoordinatorTaskInput(
                         cv_text=cv_obj.text if hasattr(cv_obj, "text") else str(cv_obj),

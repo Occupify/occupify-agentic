@@ -1,7 +1,7 @@
 import uuid
 from typing import Any
 
-from pydantic_ai import RunContext
+from pydantic_ai import ModelRetry, RunContext
 
 from app.agents.deps import AgentDeps
 from app.features.projects.schemas import ProjectFilterParams, ProjectGetParams
@@ -22,10 +22,14 @@ async def search_filter_projects(
     params: ProjectFilterParams,
 ) -> dict[str, Any] | str:
     """
-    Search and filter projects on Occupify. Returns a paginated list of projects with their complete details and roles (jobs and skills).
+    Generic keyword/filter browsing of open projects on Occupify ONLY.
+    Do NOT use this tool if the user attached a CV/PDF or asks to match, find, or recommend jobs for their CV or profile — call `match_jobs_for_cv` instead.
     By default (without filters), returns the first page of projects (up to `size`, default 20) with their complete details and roles, along with paging metadata.
-    Each item in the list has the same structure as `get_project_detail` (including jobs, required skills, and employer).
     """
+    if getattr(ctx.deps, "turn_documents", None):
+        raise ModelRetry(
+            "A CV/document is attached in this turn. Call `match_jobs_for_cv` instead of `search_filter_projects`."
+        )
     if (
         params.min_price is not None
         and params.max_price is not None

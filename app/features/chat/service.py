@@ -429,6 +429,10 @@ class ChatService:
                         use_case="chat",
                         history=history,
                     ):
+                        if isinstance(item, AgentStreamDelta) and deps.job_match_block:
+                            # Suppress post-tool LLM text at yield time so it cannot emit
+                            # duplicate/invented job lists above the deterministic job_match_block.
+                            continue
                         await queue.put(item)
                 except Exception as exc:
                     log_step(
@@ -480,10 +484,9 @@ class ChatService:
                     if deps.job_match_block:
                         full_output_chunks.append(deps.job_match_block)
                         yield f"event: delta\ndata: {json.dumps({'text': deps.job_match_block})}\n\n"
-
-                    final_assistant_text = item.output
-                    if deps.job_match_block:
-                        final_assistant_text += deps.job_match_block
+                        final_assistant_text = "".join(full_output_chunks)
+                    else:
+                        final_assistant_text = item.output
 
                     tokens_in = item.tokens_in + deps.pipeline_tokens_in
                     tokens_out = item.tokens_out + deps.pipeline_tokens_out
