@@ -135,6 +135,18 @@ class ChatRepository:
         res = await self.session.execute(stmt)
         return list(res.scalars().all()), total
 
+    async def get_recent_messages(
+        self, session_id: str, user_id: str, limit: int = 6
+    ) -> list[ChatMessage]:
+        """Recent owned display turns, oldest first, without replaying tool payloads."""
+        result = await self.session.execute(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session_id, ChatMessage.user_id == user_id)
+            .order_by(ChatMessage.seq.desc())
+            .limit(min(max(limit, 1), 6))
+        )
+        return list(reversed(result.scalars().all()))
+
     async def get_all_model_messages(self, session_id: str) -> list[Any]:
         """Loads all historical model_messages in seq order for agent turn replay."""
         stmt = (
