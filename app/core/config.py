@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Any
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +24,9 @@ class Settings(BaseSettings):
 
     GLM_TIMEOUT_S: int = 120
     GLM_MAX_REQUESTS_PER_RUN: int = 10
+
+    UC5_MAX_REQUESTS_PER_TURN: int = Field(default=8, ge=1)
+    UC5_MAX_TOOL_CALLS_PER_TURN: int = Field(default=20, ge=1)
 
     # Chat
     CHAT_MAX_MESSAGE_CHARS: int = 20000
