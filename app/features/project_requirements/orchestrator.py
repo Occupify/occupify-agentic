@@ -17,6 +17,7 @@ from app.features.project_requirements.agent import ConsultationReply, uc5_agent
 from app.features.project_requirements.diagnostics import current_evidence, record_evidence
 from app.features.project_requirements.service import UC5Service
 from app.features.project_requirements.tools import UC5Turn
+from app.features.project_requirements.verifier import TurnClaims, render_turn, verify_turn
 from app.llm.glm import get_model_settings
 from app.privacy.gate import clean
 
@@ -144,7 +145,9 @@ class UC5Orchestrator:
             "display_order_known": all(q.question in question_display for _, q in pending),
             "recent_conversation": history,
         }
+        self.service.mutation_observer = turn.mutations.append
         completed = False
+        budget_limited = False
         model_call_started = time.perf_counter()
         log_step(
             "uc5.model_call.started",
@@ -173,7 +176,7 @@ class UC5Orchestrator:
                     ),
                 },
             )
-            reply = result.output
+            reply = ConsultationReply.model_validate(result.output.model_dump(mode="json"))
             record_evidence("uc5.agent_output", result=reply)
             completed = True
             log_step(
@@ -196,6 +199,7 @@ class UC5Orchestrator:
                 output_type="ConsultationReply",
             )
         except UsageLimitExceeded:
+            budget_limited = True
             log_step(
                 "uc5.model_call.failed",
                 correlation_id=turn.correlation_id,
@@ -271,6 +275,7 @@ class UC5Orchestrator:
                 message="Chưa hoàn tất lượt tư vấn. Các thay đổi đã lưu được giữ lại; hãy tải lại và kiểm tra trước khi gửi tiếp. / This turn could not finish. Reload and review saved changes before continuing."
             )
         finally:
+            self.service.mutation_observer = None
             self.deps.pipeline_tokens_in += turn.usage.input_tokens or 0
             self.deps.pipeline_tokens_out += turn.usage.output_tokens or 0
             log_step(
@@ -283,52 +288,69 @@ class UC5Orchestrator:
                 tokens_out=turn.usage.output_tokens,
                 latency_ms=int((time.perf_counter() - turn_started) * 1000),
             )
-        current = await self.service.recover(self.session_id)
-        state = current.workflow.state
-        parts = [reply.message] if reply.message else []
-        if turn.stale:
-            parts = [
-                "Requirements changed concurrently. Reload this session and restate your decision; no stale action was retried."
-            ]
+        recovery_valid = True
+        try:
+            current = await self.service.recover(self.session_id)
+            after, snapshot = current.workflow, current.specification
+        except ValueError:
+            # Invalid snapshot/hash must suppress review display, never repair it.
+            recovery_valid = False
+            after = await self.service.get_state(self.session_id)
+            snapshot = None
+        history_after = await self.service.history(self.session_id)
+        claims = TurnClaims(
+            completed=completed,
+            saved_revisions=list(turn.acknowledged),
+            show_specification=turn.review_requested,
+            approved=after.state.stage.value == "APPROVED",
+        )
+        verdict = verify_turn(
+            before=recovered.workflow,
+            after=after,
+            snapshot=snapshot,
+            history=history_after,
+            mutations=turn.mutations,
+            acknowledged=turn.acknowledged,
+            output_completed=completed and turn.output_completed,
+            claims=claims,
+            recovery_valid=recovery_valid,
+            stale=turn.stale,
+            tool_state_consistent=turn.tool_state_consistent,
+        )
+        log_step("uc5.verifier.verdict", **verdict.model_dump(mode="json"))
+        record_evidence("uc5.verifier.verdict", verdict=verdict.model_dump(mode="json"))
+        state = after.state
         questions = [
             state.clarification[f].last_question.question
             for f in turn.asked_fields
-            if state.clarification[f].status.value == "PENDING"
+            if f in state.clarification
+            and state.clarification[f].last_question
+            and state.clarification[f].status.value == "PENDING"
         ]
         if completed and not questions and not reply.clarification:
             questions = [
                 q.question
                 for f, q in pending
-                if state.clarification.get(f) and state.clarification[f].status.value == "PENDING"
+                if state.clarification.get(f)
+                and state.clarification[f].status.value == "PENDING"
+                and state.clarification[f].last_question == q
             ][:3]
-        if reply.clarification and len(questions) < 3:
-            questions.append(reply.clarification)
-        if questions:
-            parts.append(
-                "\n".join(f"{i}. {question}" for i, question in enumerate(questions[:3], 1))
-            )
-        if turn.review_requested and current.specification:
-            snapshot = current.specification
-            parts.append(
-                f"Specification v{snapshot.version} · revision {current.workflow.revision}\nContent hash: {snapshot.content_hash}\n"
-                + snapshot.specification.model_dump_json(indent=2)
-            )
-        if state.stage.value == "REVIEW":
-            parts.append(
-                "Approval requires the authenticated POST /ai/chat/specifications/approve action for the exact revision, version and hash."
-            )
-        elif state.stage.value == "APPROVED":
-            parts.append(
-                "Specification approved. No Core Project/Job has been created or published."
-            )
-        final_reply = "\n\n".join(parts)
+        final_reply = render_turn(
+            verdict,
+            after,
+            snapshot,
+            claims,
+            questions,
+            reference_question=bool(reply.clarification),
+            budget_limited=budget_limited,
+        )
         log_step(
             "uc5.turn.completed",
             correlation_id=turn.correlation_id,
             run_id=turn.run_id,
-            outcome="success" if completed else "partial_failure",
+            outcome="success" if verdict.passed else "partial_failure",
             revision_before=recovered.workflow.revision,
-            revision_after=current.workflow.revision,
+            revision_after=after.revision,
             requests=turn.usage.requests,
             tokens_in=turn.usage.input_tokens,
             tokens_out=turn.usage.output_tokens,

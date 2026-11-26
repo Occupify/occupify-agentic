@@ -114,6 +114,7 @@ async def limit_presented_questions(ctx: RunContext[tools.UC5Turn], reply: Consu
         from pydantic_ai import ModelRetry
 
         raise ModelRetry("Three questions are already recorded. Omit the extra clarification.")
+    ctx.deps.output_completed = True
     log_step(
         "uc5.finish_consultation.succeeded",
         correlation_id=ctx.deps.correlation_id,

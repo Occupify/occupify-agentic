@@ -6,6 +6,7 @@ future #71 adapters must call them separately from model-generated proposals.
 """
 
 from collections.abc import Callable
+from dataclasses import asdict
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +20,7 @@ from app.features.project_requirements.schemas import (
     UC5VersionRead,
     build_context_snapshot,
 )
+from app.features.project_requirements.verifier import MutationEvidence
 from app.skill_schemas.project_requirements import (
     ClarificationQuestion,
     MissingRequirement,
@@ -31,6 +33,7 @@ from app.skill_schemas.project_requirements import (
 class UC5Service:
     def __init__(self, db: AsyncSession, user: CurrentUser):
         self.repo = UC5Repository(db, user)
+        self.mutation_observer: Callable[[MutationEvidence], None] | None = None
 
     async def initialize(self, session_id: str) -> UC5SessionRead:
         return await self.repo.initialize(session_id)
@@ -46,7 +49,15 @@ class UC5Service:
             raise UC5ConcurrentUpdate("State revision changed; reload before deciding again")
         workflow = UC5Workflow(current.state)
         operation(workflow)
-        return await self.repo.save(workflow, revision)
+        expected = MutationEvidence(
+            revision=revision + 1,
+            state=workflow.state.model_copy(deep=True),
+            changes=[asdict(change) for change in workflow.changes],
+        )
+        saved = await self.repo.save(workflow, revision)
+        if self.mutation_observer is not None:
+            self.mutation_observer(expected)
+        return saved
 
     async def propose_ai(
         self, session_id: str, revision: int, field: str, value: str
@@ -111,7 +122,7 @@ class UC5Service:
             session_id, revision, lambda w: w.approve(version, expected_hash, self.repo.user_id)
         )
 
-    async def history(self, session_id: str) -> list[UC5ChangeRead]: 
+    async def history(self, session_id: str) -> list[UC5ChangeRead]:
         return await self.repo.history(session_id)
 
     async def versions(self, session_id: str) -> list[UC5VersionRead]:

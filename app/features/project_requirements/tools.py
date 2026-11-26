@@ -23,6 +23,7 @@ from app.db.repositories.project_requirements import UC5ConcurrentUpdate
 from app.features.project_requirements.diagnostics import record_evidence
 from app.features.project_requirements.schemas import UC5SessionRead, normalize_field_id
 from app.features.project_requirements.service import UC5Service
+from app.features.project_requirements.verifier import MutationEvidence
 from app.llm.glm import get_model_settings
 from app.skill_schemas.project_requirements import (
     ClarificationInput,
@@ -59,6 +60,10 @@ class UC5Turn:
     review_requested: bool = False
     run_id: str = ""
     correlation_id: str = ""
+    mutations: list[MutationEvidence] = field(default_factory=list)
+    acknowledged: list[int] = field(default_factory=list)
+    output_completed: bool = False
+    tool_state_consistent: bool = True
 
     @property
     def session_id(self) -> str:
@@ -214,6 +219,17 @@ async def _mutate(
     try:
         await turn.current()
         updated = await apply(turn.revision)
+        turn.acknowledged.append(updated.revision)
+        if operation in {"confirm", "propose"}:
+            canonical = normalize_field_id(arguments["field"])
+            expected_value = arguments["value"]
+            fact = updated.state.requirements.get(canonical)
+            if expected_value is None:
+                progress = updated.state.clarification.get(canonical)
+                matches = progress is not None and progress.status.value == "UNRESOLVED"
+            else:
+                matches = fact is not None and fact.value == expected_value
+            turn.tool_state_consistent = turn.tool_state_consistent and matches
         turn.revision = updated.revision
         log_step(
             "uc5.mutation.committed",
