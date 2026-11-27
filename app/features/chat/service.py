@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import UploadFile
+from pydantic import ValidationError
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -31,16 +32,19 @@ from app.core.errors import (
     AppError,
     ChatBusyError,
     ChatPersistenceError,
+    ChatReplayConflict,
     FileInvalidError,
 )
 from app.core.logging import log_context, log_step
 from app.core.security import CurrentUser
+from app.db.models import ChatMessage
 from app.db.repositories.chat import ChatRepository
 from app.db.repositories.documents import DocumentRepository
 from app.db.repositories.project_requirements import UC5ConcurrentUpdate
 from app.documents.cv_text import prepare_cv_text
 from app.documents.extract import validate_pdf_bytes
 from app.features.chat.agent import chat_agent
+from app.features.chat.cache_identity import CacheIdentity, cache_metadata, canonical_request_digest
 from app.features.chat.intent_router import (
     ChatIntent,
     IntentDecision,
@@ -90,6 +94,39 @@ class ChatService:
 
     async def _workflow_kind(self, user: CurrentUser, session_id: str) -> WorkflowKind:
         return await SessionWorkflowResolver(self.db, user.user_id).resolve(session_id)
+
+    async def _cached_turn(
+        self,
+        user: CurrentUser,
+        session_id: str,
+        client_id: str,
+        digest: str,
+    ) -> tuple[ChatMessage, ChatMessage, CacheIdentity] | None:
+        kind = await self._workflow_kind(user, session_id)
+        if kind == WorkflowKind.DRAFT:
+            # V2 uses Draft receipts; generic ChatMessage never proves a Draft result.
+            return None
+        if kind == WorkflowKind.LEGACY and user.role not in {"USER", "ROLE_USER"}:
+            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
+        cached = await self.chat_repo.get_by_client_message_id(
+            session_id, client_id, user_id=user.user_id
+        )
+        if cached is None:
+            return None
+        try:
+            identity = CacheIdentity.model_validate(cached.request_identity)
+        except ValidationError:
+            raise ChatReplayConflict() from None
+        if identity.digest != digest or (kind == WorkflowKind.LEGACY) != (
+            identity.intent == ChatIntent.UC5
+        ):
+            # Includes ELIGIBLE UC5: only an actual Draft receipt could prove that
+            # outcome, even if the raw cached prose claims it was saved/confirmed.
+            raise ChatReplayConflict()
+        response = await self.chat_repo.assistant_after(cached, user.user_id)
+        if cached.status != "complete" or response is None or response.status != "complete":
+            raise ChatReplayConflict()
+        return cached, response, identity
 
     async def _route_turn(
         self,
@@ -378,35 +415,33 @@ class ChatService:
         client_message_id: str | None = None,
         files: Sequence[UploadFile] | None = None,
     ) -> ChatReplyData:
-        # Idempotency check (F-17)
-        if session_id and client_message_id:
-            kind = await self._workflow_kind(user, session_id)
-            # V2 replay must eventually use Draft receipts, never the general
-            # ChatMessage cache. M2 routes it to the unavailable skeleton.
-            existing_user_msg = (
-                await self.chat_repo.get_by_client_message_id(session_id, client_message_id)
-                if kind != WorkflowKind.DRAFT
-                else None
+        digest = (
+            await canonical_request_digest(message, context, files, user.role, self.settings)
+            if client_message_id
+            else None
+        )
+        cached = (
+            await self._cached_turn(user, session_id, client_message_id, digest)
+            if session_id and client_message_id
+            else None
+        )
+        if cached:
+            existing_user_msg, msg, identity = cached
+            clean_atts = [
+                AttachmentInfo(**{k: v for k, v in a.items() if k != "sha256"})
+                if isinstance(a, dict)
+                else AttachmentInfo(**a)
+                for a in (existing_user_msg.attachments or [])
+            ]
+            return ChatReplyData(
+                sessionId=session_id,
+                newSession=False,
+                messageId=msg.id,
+                reply=msg.display_text,
+                attachments=clean_atts,
+                model=identity.model,
+                usage=TokenUsage(tokensIn=msg.tokens_in, tokensOut=msg.tokens_out),
             )
-            if existing_user_msg:
-                messages, _ = await self.chat_repo.get_messages(session_id, user.user_id, 1, 100)
-                for msg in messages:
-                    if msg.seq == existing_user_msg.seq + 1:
-                        clean_atts = [
-                            AttachmentInfo(**{k: v for k, v in a.items() if k != "sha256"})
-                            if isinstance(a, dict)
-                            else AttachmentInfo(**a)
-                            for a in (existing_user_msg.attachments or [])
-                        ]
-                        return ChatReplyData(
-                            sessionId=session_id,
-                            newSession=False,
-                            messageId=msg.id,
-                            reply=msg.display_text,
-                            attachments=clean_atts,
-                            model=self.settings.GLM_MODEL,
-                            usage=TokenUsage(tokensIn=msg.tokens_in, tokensOut=msg.tokens_out),
-                        )
 
         active_session_id = None
         lock_token: datetime | None = None
@@ -460,6 +495,7 @@ class ChatService:
                         tokens_in=deps.pipeline_tokens_in,
                         tokens_out=deps.pipeline_tokens_out,
                         status="complete",
+                        request_identity=cache_metadata(digest, route.decision.intent, model),
                     )
                 except Exception as exc:
                     if model == "uc5-agent":
@@ -518,6 +554,7 @@ class ChatService:
                 tokens_in=total_tokens_in,
                 tokens_out=total_tokens_out,
                 status="complete",
+                request_identity=cache_metadata(digest, route.decision.intent, run_output.model),
             )
 
             latest_cp = await TaskProgressManager(self.db).get_latest_checkpoint(active_session_id)
@@ -553,32 +590,30 @@ class ChatService:
         client_message_id: str | None = None,
         files: Sequence[UploadFile] | None = None,
     ) -> AsyncIterator[str]:
-        # Idempotency check for streaming path (F-17)
-        if session_id and client_message_id:
-            try:
-                kind = await self._workflow_kind(user, session_id)
-            except AppError as exc:
-                yield f"event: error\ndata: {json.dumps({'errorCode': exc.error_code, 'message': exc.message})}\n\n"
-                return
-            existing_user_msg = (
-                await self.chat_repo.get_by_client_message_id(session_id, client_message_id)
-                if kind != WorkflowKind.DRAFT
+        try:
+            digest = (
+                await canonical_request_digest(message, context, files, user.role, self.settings)
+                if client_message_id
                 else None
             )
-            if existing_user_msg:
-                messages, _ = await self.chat_repo.get_messages(session_id, user.user_id, 1, 100)
-                for msg in messages:
-                    if msg.seq == existing_user_msg.seq + 1:
-                        clean_atts = [
-                            {k: v for k, v in a.items() if k != "sha256"}
-                            if isinstance(a, dict)
-                            else a
-                            for a in (existing_user_msg.attachments or [])
-                        ]
-                        yield f"event: meta\ndata: {json.dumps({'sessionId': session_id, 'newSession': False, 'messageId': msg.id, 'attachments': clean_atts})}\n\n"
-                        yield f"event: delta\ndata: {json.dumps({'text': msg.display_text})}\n\n"
-                        yield f"event: done\ndata: {json.dumps({'model': self.settings.GLM_MODEL, 'usage': {'tokensIn': msg.tokens_in, 'tokensOut': msg.tokens_out}})}\n\n"
-                        return
+            cached = (
+                await self._cached_turn(user, session_id, client_message_id, digest)
+                if session_id and client_message_id
+                else None
+            )
+        except AppError as exc:
+            yield f"event: error\ndata: {json.dumps({'errorCode': exc.error_code, 'message': exc.message})}\n\n"
+            return
+        if cached:
+            existing_user_msg, msg, identity = cached
+            clean_atts = [
+                {k: v for k, v in a.items() if k != "sha256"} if isinstance(a, dict) else a
+                for a in (existing_user_msg.attachments or [])
+            ]
+            yield f"event: meta\ndata: {json.dumps({'sessionId': session_id, 'newSession': False, 'messageId': msg.id, 'attachments': clean_atts})}\n\n"
+            yield f"event: delta\ndata: {json.dumps({'text': msg.display_text})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'model': identity.model, 'usage': {'tokensIn': msg.tokens_in, 'tokensOut': msg.tokens_out}})}\n\n"
+            return
 
         active_session_id = None
         lock_token: datetime | None = None
@@ -647,6 +682,7 @@ class ChatService:
                         tokens_in=deps.pipeline_tokens_in,
                         tokens_out=deps.pipeline_tokens_out,
                         status="complete",
+                        request_identity=cache_metadata(digest, route.decision.intent, model),
                         asst_message_id=turn_message_id,
                     )
                 except Exception as exc:
@@ -753,6 +789,7 @@ class ChatService:
                         tokens_out=tokens_out,
                         status="complete",
                         asst_message_id=turn_message_id,
+                        request_identity=cache_metadata(digest, route.decision.intent, item.model),
                     )
 
                     latest_cp = await TaskProgressManager(self.db).get_latest_checkpoint(
@@ -803,6 +840,9 @@ class ChatService:
                             tokens_in=tokens_in,
                             tokens_out=tokens_out,
                             status="interrupted",
+                            request_identity=cache_metadata(
+                                digest, route.decision.intent, self.settings.GLM_MODEL
+                            ),
                             asst_message_id=turn_message_id,
                         )
                     if lock_token is not None:

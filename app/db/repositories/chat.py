@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import ChatReplayConflict
 from app.db.models import ChatMessage, ChatSession
 
 
@@ -173,14 +174,32 @@ class ChatRepository:
         self,
         session_id: str,
         client_message_id: str,
+        *,
+        user_id: str,
     ) -> ChatMessage | None:
         stmt = (
             select(ChatMessage)
             .where(ChatMessage.session_id == session_id)
             .where(ChatMessage.client_message_id == client_message_id)
+            .where(ChatMessage.user_id == user_id, ChatMessage.role == "user")
+            .limit(2)
         )
         res = await self.session.execute(stmt)
-        return res.scalar_one_or_none()
+        rows = list(res.scalars())
+        if len(rows) > 1:
+            raise ChatReplayConflict()
+        return rows[0] if rows else None
+
+    async def assistant_after(self, message: ChatMessage, user_id: str) -> ChatMessage | None:
+        result = await self.session.execute(
+            select(ChatMessage).where(
+                ChatMessage.session_id == message.session_id,
+                ChatMessage.user_id == user_id,
+                ChatMessage.seq == message.seq + 1,
+                ChatMessage.role == "assistant",
+            )
+        )
+        return result.scalar_one_or_none()
 
     async def save_turn(
         self,
@@ -197,6 +216,7 @@ class ChatRepository:
         tokens_out: int = 0,
         status: str = "complete",
         asst_message_id: str | None = None,
+        request_identity: dict[str, Any] | None = None,
     ) -> tuple[ChatMessage, ChatMessage]:
         now = datetime.now(UTC)
         sess = await self.session.get(ChatSession, session_id)
@@ -214,6 +234,7 @@ class ChatRepository:
             attachments=attachments or [],
             model_messages=user_model_messages,
             client_message_id=client_message_id,
+            request_identity=request_identity,
             run_id=run_id,
             tokens_in=0,
             tokens_out=0,

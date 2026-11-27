@@ -51,6 +51,15 @@ class ChatPersistenceError(AppError):
         )
 
 
+class ChatReplayConflict(AppError):
+    def __init__(self):
+        super().__init__(
+            409,
+            "This request cannot safely replay a completed turn. Reload before retrying.",
+            "CHAT_IDEMPOTENCY_CONFLICT",
+        )
+
+
 class FileInvalidError(AppError):
     def __init__(
         self,

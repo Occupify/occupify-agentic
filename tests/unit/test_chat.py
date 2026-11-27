@@ -108,10 +108,17 @@ async def test_chat_idempotency_client_message_id(client):
         # Duplicate call with same clientMessageId & sessionId
         res2 = await client.post(
             "/ai/chat/messages",
-            data={"sessionId": sess_id, "message": "Duplicate call", "clientMessageId": cid},
+            data={"sessionId": sess_id, "message": "First call", "clientMessageId": cid},
         )
         assert res2.status_code == 200
         assert res2.json()["data"]["reply"] == "Idempotent response"
+        assert res2.json()["data"]["messageId"] == res1.json()["data"]["messageId"]
+        changed = await client.post(
+            "/ai/chat/messages",
+            data={"sessionId": sess_id, "message": "Different call", "clientMessageId": cid},
+        )
+        assert changed.status_code == 409
+        assert changed.json()["errorCode"] == "CHAT_IDEMPOTENCY_CONFLICT"
 
 
 @pytest.mark.asyncio

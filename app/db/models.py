@@ -141,6 +141,8 @@ class ChatMessage(Base):
     attachments: Mapped[list[Any]] = mapped_column(JSON, default=list)
     model_messages: Mapped[list[Any]] = mapped_column(JSON, default=list)
     client_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Server-generated canonical request/route binding; old records remain NULL.
+    request_identity: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     tokens_in: Mapped[int] = mapped_column(Integer, default=0)
     tokens_out: Mapped[int] = mapped_column(Integer, default=0)
