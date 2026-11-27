@@ -1,0 +1,25 @@
+{
+  "description": "Synthetic minimized pair from original E14_r2, primary request_index3; original files untouched.",
+  "source": {
+    "case_run_id": "E14_r2",
+    "artifact_sha256": "7ef3a66951d2677f22a59524b4701791c1ce62e3950d3f6590822709d9c91185",
+    "request_pointer": "/turns/0/calls/6/request_messages/4/parts/0",
+    "history_pointer": "/turns/0/envelopes/5/payload/messages/4/parts/0",
+    "sdk": "2.61.0"
+  },
+  "canonical_part": {
+    "content": "Please include your response in a tool call.",
+    "retry": {
+      "cause": "no_output",
+      "attempt": 1,
+      "max_retries": 1
+    },
+    "timestamp": "2026-11-27T04:54:28.218215Z",
+    "part_kind": "retry-feedback"
+  },
+  "prepared_part": {
+    "content": "<system>Please include your response in a tool call.</system>",
+    "timestamp": "2026-11-27T04:54:28.218215Z",
+    "part_kind": "user-prompt"
+  }
+}

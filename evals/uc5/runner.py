@@ -34,6 +34,7 @@ from evals.uc5.contracts import (
     schedule,
     summarize,
 )
+from evals.uc5.message_evidence import CHECKER_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = (
@@ -96,6 +97,7 @@ def fingerprint() -> dict:
     value = {
         "source": source,
         "evidence_schema": EVIDENCE_SCHEMA,
+        "checker_version": CHECKER_VERSION,
         "head": head,
         "config": config,
         "runtime_model": model,
@@ -352,6 +354,7 @@ async def execute_case(case, row, maker, model, budget, frozen, output, capture)
         for turn_fixture in case["turns"]:
             turn = {
                 "id": turn_fixture["id"],
+                "evidence_schema": EVIDENCE_SCHEMA,
                 "user_input": turn_fixture["user"],
                 "case_id": case["id"],
                 "case_run_id": row["case_run_id"],

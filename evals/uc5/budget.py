@@ -2,7 +2,9 @@
 
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
+from importlib.metadata import version
 
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ToolCallPart
 from pydantic_ai.models.wrapper import WrapperModel
@@ -99,6 +101,25 @@ class BudgetModel(WrapperModel):
         super().__init__(wrapped)
         self.budget = budget
         self.live_guard = live
+        self._pending_capture = ContextVar("uc5_eval_request_capture", default=None)
+
+    def prepare_messages(self, messages, model_request_parameters=None):
+        self._pending_capture.set(
+            (
+                get_current_context().get("run_id"),
+                {
+                    "canonical_messages": model_message_evidence(messages),
+                    "sdk_version": version("pydantic-ai-slim"),
+                    "profile": {
+                        "supports_inline_system_prompts": self.wrapped.profile.get(
+                            "supports_inline_system_prompts", False
+                        ),
+                        "renders_retry_feedback": self.wrapped._renders_retry_feedback,
+                    },
+                },
+            )
+        )
+        return super().prepare_messages(messages, model_request_parameters)
 
     async def request(self, messages, model_settings, model_request_parameters):
         # Serialize cả tool schemas; UTF-8 bytes + margin là reservation bảo thủ,
@@ -115,6 +136,8 @@ class BudgetModel(WrapperModel):
             + 2048
         )
         context = get_current_context()
+        pending = self._pending_capture.get()
+        self._pending_capture.set(None)
         call = {
             key: context.get(key)
             for key in (
@@ -133,6 +156,9 @@ class BudgetModel(WrapperModel):
                 "request_index": 1
                 + sum(c.get("run_id") == call["run_id"] for c in self.budget.calls),
                 "request_messages": model_message_evidence(messages),
+                "request_capture": pending[1]
+                if pending and pending[0] == context.get("run_id")
+                else None,
                 "input_reservation": estimated,
                 "model_class": type(self.wrapped).__name__,
                 "live_guard": self.live_guard,

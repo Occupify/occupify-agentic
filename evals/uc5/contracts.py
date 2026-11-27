@@ -8,9 +8,10 @@ from typing import Any
 
 from app.features.project_requirements.domain import UC5Workflow, content_hash
 from app.features.project_requirements.schemas import UC5Recovery, UC5Stage
+from evals.uc5.message_evidence import normalized, request_history_matches
 
 FIXTURES = Path(__file__).with_name("cases.v1.json")
-EVIDENCE_SCHEMA = "uc5-m3-evidence-v2"
+EVIDENCE_SCHEMA = "uc5-m3-evidence-v3"
 CRITERIA = {
     "intent",
     "information",
@@ -65,7 +66,7 @@ def schedule(cases: list[dict], phase: str) -> list[dict]:
 
 
 def _invocation_evidence(
-    logs: list[dict], envelopes: list[dict], calls: list[dict], primary: str
+    logs: list[dict], envelopes: list[dict], calls: list[dict], primary: str, evidence_schema: str
 ) -> list[str]:
     """Join independent lifecycle, synthetic sink and model boundary by server IDs."""
     from app.features.project_requirements.agent import uc5_agent
@@ -139,14 +140,6 @@ def _invocation_evidence(
     request_ids = [call.get("request_id") for call in calls]
     if None in request_ids or len(set(request_ids)) != len(request_ids):
         failures.append("MODEL_REQUEST_ID_INVALID")
-
-    def normalized(messages):
-        # SDK assigns these IDs after request returns. Everything else, including
-        # original model/tool/retry parts, must agree with the independent capture.
-        return [
-            {k: v for k, v in message.items() if k not in {"run_id", "conversation_id"}}
-            for message in messages
-        ]
 
     for run in runs:
         traced = [row for row in model_logs if row.get("run_id") == run]
@@ -250,7 +243,9 @@ def _invocation_evidence(
             if not isinstance(request, list) or not request or call.get("request_index") != index:
                 failures.append("MODEL_REQUEST_HISTORY_MISSING")
                 continue
-            if normalized(messages[: len(request)]) != normalized(request):
+            if not request_history_matches(
+                messages[: len(request)], call, require_canonical=evidence_schema == EVIDENCE_SCHEMA
+            ):
                 failures.append("MODEL_REQUEST_HISTORY_MISMATCH")
             if call.get("outcome") == "response" and (
                 not call.get("raw_response")
@@ -261,7 +256,9 @@ def _invocation_evidence(
     return failures
 
 
-def completeness(turn: dict, denied: bool = False) -> list[str]:
+def completeness(
+    turn: dict, denied: bool = False, *, evidence_schema: str | None = None
+) -> list[str]:
     failures = []
     if not turn.get("before") or not turn.get("after"):
         failures.append("STATE_EVIDENCE_MISSING")
@@ -286,7 +283,13 @@ def completeness(turn: dict, denied: bool = False) -> list[str]:
                 break
     else:
         failures.append("RUN_ID_MISSING")
-    failures += _invocation_evidence(logs, envelopes, calls, turn.get("run_id"))
+    failures += _invocation_evidence(
+        logs,
+        envelopes,
+        calls,
+        turn.get("run_id"),
+        evidence_schema or turn.get("evidence_schema", "uc5-m3-evidence-v2"),
+    )
     raw = [
         row
         for row in envelopes
@@ -567,16 +570,30 @@ def _observed_ref(artifact: dict, ref: str, turn_id: str) -> bool:
         return False
 
 
-def grade_case(case: dict, artifact: dict, review: dict | None = None) -> dict:
+def grade_case(
+    case: dict, artifact: dict, review: dict | None = None, *, recompute_evidence: bool = False
+) -> dict:
+    """Explicit derived offline analysis may recompute cached turn completeness only.
+
+    Original artifact/review identity and execution/infra failures remain intact.
+    Callers must label the result separately, never overwrite a historical score.
+    """
     turns = artifact.get("turns", [])
     infrastructure = artifact.get("infrastructure_failures", []) + [
-        failure for turn in turns for failure in turn.get("evidence_failures", [])
+        failure
+        for turn in turns
+        for failure in turn.get("evidence_failures", [])
+        if not recompute_evidence
     ]
     infrastructure += [
         failure
         for turn in turns
         if not turn.get("execution_skipped")
-        for failure in completeness(turn, denied=turn.get("authorization_denied", False))
+        for failure in completeness(
+            turn,
+            denied=turn.get("authorization_denied", False),
+            evidence_schema=artifact.get("evidence_schema"),
+        )
     ]
     infrastructure = sorted(set(infrastructure))
     if artifact["mode"] == "live" and any(
