@@ -139,3 +139,38 @@ hoặc convert dữ liệu bằng việc tắt flag. State/issues trước D1 kh
 Owner tự restart sau Lead/Auditor review; Builder chưa stop/restart app, bật flag,
 đọc/sửa DB/session manual. Sau restart, gửi ngày/range lại bằng **clientMessageId
 mới**; retry ID cũ replay kết quả cũ theo idempotency. Không auto-reapply transcript.
+
+## Cách2 — giải thích field và gợi ý theo Draft trong cùng call
+
+`guidance.py` có catalogue explanation/writing_hint theo FieldId và helper thuần
+`question_help`. Catalogue được gửi trong payload understanding **hiện có**, cùng
+State/raw_text/constraints và business day D1. Không thêm Agent/tool/call hoặc schema.
+Input tokens có thể tăng vì hướng dẫn; không là lời hứa cost hoặc live quality.
+
+Collect giải thích nhóm trước khi hỏi, ưu tiên một nhóm. Chỉ cho phép câu hỏi thứ
+hai với Title–Overview, Overview–Goal hoặc Goal–Deliverables. Khi focus vừa đủ
+thông tin/đã hỏi, chọn một required group còn thiếu chưa hỏi; không hỏi lại SET/
+SKIPPED. Optional không tự thành required; date pending clarification giữ D1.
+Giới hạn câu hỏi không giới hạn extraction: mọi facts rõ trong cùng tin vẫn đi
+qua batch/source/domain như trước. Period được giải thích là hình thức tính phí,
+khác số tiền start_price optional; không sửa enum aliases hoặc money parser.
+
+Advice/explain có nội dung được trả lời trước status/missing, không chen câu hỏi
+collect không liên quan. Nếu advice rỗng nhưng model xác định focus, dùng help của
+field đó; nếu chưa biết focus, chỉ mời làm rõ nhóm muốn tìm hiểu. Không đoán câu
+hỏi từ prose bằng parser mới hoặc gọi model lại để sinh hướng dẫn.
+
+Khi nhờ viết mẫu, prompt yêu cầu proposal một field/tối đa ba options (một mẫu có
+thể là A), không coi directive “hãy viết giúp” là Fact. Renderer giải thích field,
+ghi đề xuất/chưa chọn, chỉ mời chọn nhãn thực có, chỉnh sửa hoặc không chọn. State
+constraints/raw phủ định được đưa vào request; proposal chưa chọn không SET slot.
+Acceptance/source/owner/revision/display/receipt và direct user edits giữ cơ chế
+cũ; “được/đồng ý” không tự là acceptance. Raw SDK attempts vẫn synthetic opt-in.
+
+Đây là prompt/context/rendering contract, **không universal semantic guard**: model
+vẫn có thể gán nhầm directive thành fact hoặc viết đề xuất trái qualifier/phủ định;
+không thêm heuristic classifier/LLM Judge để tuyên bố chặn mọi lỗi. Scripted tests
+chứng minh inputs, proposal separation, persisted choice và rendering; chưa chứng
+minh GLM thật giữ đúng nghĩa. Các lỗi period/money/UI đã chẩn đoán vẫn chưa sửa.
+Không migration/rollout/restart/eval/live trong patch; Owner tự thử sau review và
+restart theo phối hợp Lead, dùng request ID mới để nhận response theo source mới.

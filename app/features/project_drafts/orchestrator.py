@@ -8,7 +8,7 @@ import json
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from pydantic_ai import capture_run_messages
 from pydantic_ai.messages import (
@@ -35,6 +35,7 @@ from app.features.project_drafts.conversation import (
     render_reply,
 )
 from app.features.project_drafts.dates import DatePolicy
+from app.features.project_drafts.guidance import FIELD_GUIDANCE
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
 from app.features.project_drafts.service import ProjectDraftService
 from app.features.project_drafts.understanding import Understanding, folded
@@ -231,6 +232,7 @@ class ProjectDraftOrchestrator:
         else:
             payload = {
                 "current_message": tail,
+                "field_guidance": {field: asdict(guide) for field, guide in FIELD_GUIDANCE.items()},
                 "state": {
                     "slots": {
                         key: {
