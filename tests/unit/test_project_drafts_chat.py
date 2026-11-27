@@ -236,7 +236,7 @@ async def test_committed_facts_survive_chat_save_failure_and_retry_does_not_call
     assert ChatRepository.save_turn == original
 
 
-async def test_advice_unknown_skip_and_date_gate_for_manual_path(test_db, monkeypatch):
+async def test_advice_unknown_skip_and_date_policy_for_manual_path(test_db, monkeypatch):
     from app.core.config import get_settings
     from app.features.project_drafts.agent import draft_agent
     from app.features.project_drafts.orchestrator import ProjectDraftOrchestrator
@@ -271,11 +271,9 @@ async def test_advice_unknown_skip_and_date_gate_for_manual_path(test_db, monkey
             "Hạn ngày mai", client_message_id="date", input_digest="e" * 64
         )
         state = await service.get_state("manual-chat")
-        assert (
-            state.slots["due_date"].status == "UNSET"
-            and state.issues[-1].code == "DATE_POLICY_UNAVAILABLE"
-        )
-        assert "Chính sách ngày" in final.reply and len(calls) == 3
+        assert state.slots["due_date"].status == "SET"
+        assert state.slots["due_date"].raw_text == "Hạn ngày mai"
+        assert "Chính sách ngày chưa" not in final.reply and len(calls) == 3
 
 
 @pytest.mark.parametrize(

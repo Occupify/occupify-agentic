@@ -98,11 +98,11 @@ def test_exact_price_roundtrip_and_utf16_title_boundary():
 
 
 @pytest.mark.parametrize("field", ["due_date", "start_date", "end_date"])
-def test_date_policy_unavailable_preserves_raw_without_interpretation(field):
+def test_date_offset_preserves_raw_without_implicit_conversion(field):
     w = workflow()
     result = apply(w, candidate(field, "ngày mai +07", raw="ngày mai +07"))
     assert result.slots[field].status == "UNSET"
-    assert result.issues[-1].code == "DATE_POLICY_UNAVAILABLE"
+    assert result.issues[-1].code == "DATE_OFFSET_NEEDS_CLARIFICATION"
     assert result.issues[-1].raw_text == "ngày mai +07"
     assert result.stage == "COLLECTING"
 

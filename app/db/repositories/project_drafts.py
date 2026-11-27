@@ -27,6 +27,7 @@ from app.db.models import (
     UC5RequirementSession,
     utc_now,
 )
+from app.features.project_drafts.dates import DatePolicy
 from app.features.project_drafts.domain import DraftWorkflow
 from app.features.project_drafts.routing import (
     DraftConflict,
@@ -63,12 +64,13 @@ def _contention(exc: OperationalError) -> bool:
 
 
 class ProjectDraftRepository:
-    def __init__(self, db: AsyncSession, user: CurrentUser):
+    def __init__(self, db: AsyncSession, user: CurrentUser, date_policy: DatePolicy | None = None):
         if not user.user_id or user.role not in {"USER", "ROLE_USER"}:
             raise AppError(403, "An authenticated Occupify user is required", "USER_REQUIRED")
         self.db = db
         self.user_id = user.user_id
         self.resolver = SessionWorkflowResolver(db, self.user_id)
+        self.date_policy = date_policy or DatePolicy()
 
     async def get(self, session_id: str) -> DraftState:
         if await self.resolver.resolve(session_id) != WorkflowKind.DRAFT:
@@ -272,7 +274,7 @@ class ProjectDraftRepository:
             if current.revision != expected_revision:
                 raise DraftConflict()
             receipt_id = str(uuid.uuid4())
-            workflow = DraftWorkflow(current)
+            workflow = DraftWorkflow(current, date_policy=self.date_policy)
             workflow.apply(candidates, receipt_id=receipt_id, actor_id=self.user_id)
             state = workflow.state
             # Even no-op requests participate in CAS to avoid stale receipt claims.

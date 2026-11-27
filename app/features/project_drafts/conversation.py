@@ -4,13 +4,17 @@ import re
 import uuid
 from dataclasses import dataclass
 
+from app.features.project_drafts.dates import RANGE, DatePolicy
 from app.features.project_drafts.domain import DraftWorkflow
 from app.features.project_drafts.schemas import (
+    DATE_FIELDS,
     AcceptanceReceipt,
     CandidateIssue,
+    DateRelation,
     DraftState,
     FactCandidate,
     FieldId,
+    PendingDate,
     Slot,
     SourceRef,
     Suggestion,
@@ -115,7 +119,10 @@ def plan_turn(
     decision: Decision,
     receipt_id: str,
     display_verified: bool,
+    *,
+    date_policy: DatePolicy | None = None,
 ) -> tuple[DraftState, list[dict], dict]:
+    date_policy = date_policy or DatePolicy()
     candidates = []
     evidence = []
     binding_issues = []
@@ -125,7 +132,10 @@ def plan_turn(
     )
     for fact in output.facts:
         quote = fact.quote
-        if len({f.field_id for f in output.facts if f.quote == quote}) > 1:
+        shared_fields = {f.field_id for f in output.facts if f.quote == quote}
+        if len(shared_fields) > 1 and not (
+            shared_fields <= {FieldId.START_DATE, FieldId.END_DATE} and RANGE.fullmatch(quote)
+        ):
             binding_issues.append((fact.field_id, "SOURCE_REUSED_ACROSS_FIELDS", quote))
             continue
         if active_choices(state) and quote.upper() in {"A", "B", "C"}:
@@ -158,6 +168,53 @@ def plan_turn(
             if state.slots[fact.field_id].status == "UNKNOWN":
                 continue
             value = None
+        elif fact.field_id in DATE_FIELDS:
+            try:
+                resolved = date_policy.resolve(fact.field_id, quote, text)
+                if resolved.relation_days is not None:
+                    candidates.append(
+                        FactCandidate(
+                            field_id=fact.field_id,
+                            status="PENDING",
+                            raw_text=raw,
+                            value=fact.normalized_value,
+                            date_relation=DateRelation(days_after=resolved.relation_days),
+                        )
+                    )
+                else:
+                    if fact.normalized_value is not None and fact.normalized_value != (
+                        resolved.value or resolved.day
+                    ):
+                        if resolved.day:
+                            # A forged complete datetime cannot invent a time,
+                            # but the verified literal day remains useful.
+                            binding_issues.append(
+                                (fact.field_id, "DATE_NORMALIZATION_MISMATCH", raw)
+                            )
+                        else:
+                            raise ValueError("DATE_NORMALIZATION_MISMATCH")
+                    candidates.append(
+                        FactCandidate(
+                            field_id=fact.field_id,
+                            status="SET" if resolved.value else "PENDING",
+                            value=resolved.value,
+                            raw_text=raw,
+                            pending_date=PendingDate(day=resolved.day, reason="DATE_TIME_REQUIRED")
+                            if resolved.day
+                            else None,
+                        )
+                    )
+                evidence.append(
+                    {
+                        "field_id": fact.field_id,
+                        "quote": quote,
+                        "start": start + decision.tail_start,
+                        "end": start + decision.tail_start + len(quote),
+                    }
+                )
+            except ValueError as exc:
+                binding_issues.append((fact.field_id, str(exc), raw))
+            continue
         elif fact.field_id in {FieldId.PERIOD, FieldId.EXPERIENCE}:
             mapped = ENUM_ALIASES.get(folded(quote), quote)
             if fact.normalized_value is not None and mapped != fact.normalized_value:
@@ -194,7 +251,17 @@ def plan_turn(
     if selected and any(c.field_id == selected.field_id for c in candidates):
         warning = "Lựa chọn và dữ kiện cùng field chưa rõ; vui lòng nói lại giá trị muốn giữ."
         selected = None
-    workflow = DraftWorkflow(state)
+    if selected and selected.field_id in DATE_FIELDS:
+        warning = "Vui lòng nhập ngày/giờ trực tiếp; chưa áp dụng lựa chọn ngày do AI đề xuất."
+        selected = None
+    if any(field == FieldId.END_DATE for field, _, _ in binding_issues):
+        candidates = [
+            c.model_copy(update={"pending_date": PendingDate(reason="DATE_ANCHOR_REQUIRED")})
+            if c.date_relation
+            else c
+            for c in candidates
+        ]
+    workflow = DraftWorkflow(state, date_policy=date_policy)
     workflow.apply(candidates, receipt_id=receipt_id, actor_id=state.owner_id)
     data = workflow.state.model_dump(mode="json")
     changes = list(workflow.changes)
@@ -248,6 +315,8 @@ def plan_turn(
     if output.proposal:
         proposal = output.proposal
         try:
+            if proposal.field_id in DATE_FIELDS:
+                raise ValueError("DATE_PROPOSAL_UNSUPPORTED")
             options = [typed_value(proposal.field_id, option.value) for option in proposal.options]
         except ValueError:
             warning = "Các phương án chưa hợp lệ cho field này; chưa ghi nhận lựa chọn."
@@ -294,10 +363,19 @@ def plan_turn(
 def render_reply(
     state: DraftState, changes: list[dict], presentation: dict, asked: set[str]
 ) -> tuple[str, list[str]]:
-    changed = list(dict.fromkeys(c["field_id"] for c in changes if "after" in c))
+    changed = list(
+        dict.fromkeys(
+            c["field_id"]
+            for c in changes
+            if "after" in c and not (c["field_id"] in DATE_FIELDS and c["after"]["status"] != "SET")
+        )
+    )
+    date_changes = [c for c in changes if "after" in c and c["field_id"] in DATE_FIELDS]
     lines = [
         "Đã ghi nhận trong bản nháp Agent: " + ", ".join(LABELS[f] for f in changed) + "."
         if changed
+        else "Đã cập nhật trạng thái thông tin ngày trong bản nháp; chi tiết bên dưới."
+        if date_changes
         else "Các dữ kiện đã có được giữ nguyên trong lượt này."
     ]
     if presentation.get("advice"):
@@ -311,15 +389,51 @@ def render_reply(
                 "REQUIRED_CANNOT_SKIP": "đây là thông tin bắt buộc, bạn có thể bổ sung sau",
                 "DATE_POLICY_UNAVAILABLE": "chính sách ngày đang chờ được chốt",
                 "CONFLICTING_CANDIDATES": "có các giá trị khác nhau trong cùng lượt",
+                "INVALID_DATE": "ngày hoặc giờ không tồn tại; dùng dd/mm/yyyy hoặc ISO và giờ HH:mm nếu có",
+                "DATE_FORMAT_UNSUPPORTED": "dùng dd/mm/yyyy hoặc yyyy-mm-dd; ngày giờ dùng thêm HH:mm",
+                "DATE_OFFSET_NEEDS_CLARIFICATION": "có offset/múi giờ; hãy xác nhận ngày giờ địa phương Việt Nam, hệ thống chưa chuyển đổi",
+                "DATE_AMBIGUOUS": "ngày còn ước lượng, có điều kiện hoặc nhiều cách hiểu; vui lòng nói rõ",
+                "DUE_DATE_IN_PAST": "hạn bàn giao phải từ hôm nay theo giờ Việt Nam trở đi",
+                "END_BEFORE_START": "ngày giờ kết thúc phải bằng hoặc sau bắt đầu; dữ liệu trước được giữ nguyên",
+                "DATE_NORMALIZATION_MISMATCH": "ngày model diễn giải không khớp nguồn; vui lòng gửi lại ngày rõ ràng",
+                "DATE_RELATION_UNSUPPORTED": "chỉ hỗ trợ hạn bàn giao N ngày sau ngày kết thúc, với N từ 0 đến 3650",
+                "DUE_DATE_TIME_UNSUPPORTED": "hạn bàn giao dùng ngày, vui lòng làm rõ phần giờ đã nhập",
+                "INVALID_DATE_RELATION": "quan hệ vượt miền ngày hợp lệ; vui lòng cung cấp khoảng ngày nhỏ hơn hoặc ngày trực tiếp",
             }
             reason = reasons.get(
                 change["issue"]["code"], "nguồn hoặc giá trị chưa đủ rõ, vui lòng nói lại cụ thể"
             )
             lines.append(f"Chưa ghi nhận {LABELS[change['field_id']]}: {reason}.")
-    if any(c.get("issue", {}).get("code") == "DATE_POLICY_UNAVAILABLE" for c in changes):
-        lines.append(
-            "Chính sách ngày chưa được chốt; yêu cầu ngày gốc được giữ trong issue, chưa diễn giải hay xuất ngày."
-        )
+    for change in date_changes:
+        status = change["after"]["status"]
+        if status == "SKIPPED":
+            lines.append(
+                f"Đã bỏ qua {LABELS[change['field_id']]} theo yêu cầu; có thể bổ sung sau."
+            )
+        elif status == "UNKNOWN":
+            lines.append(
+                f"Đã ghi nhận {LABELS[change['field_id']]} chưa quyết định; chưa chốt ngày."
+            )
+    for field in DATE_FIELDS:
+        slot = state.slots[field]
+        if slot.pending_date:
+            pending = slot.pending_date
+            if pending.reason == "DATE_TIME_REQUIRED":
+                lines.append(
+                    f"Đã giữ phần ngày {LABELS[field]}: {pending.day}; chưa có giờ, chưa ghi thành ngày giờ đầy đủ. Nếu muốn dùng mốc này, hãy bổ sung giờ Việt Nam; ngày vẫn là tùy chọn."
+                )
+            elif pending.reason == "DATE_ANCHOR_REQUIRED":
+                lines.append(
+                    "Đã giữ quan hệ hạn bàn giao; còn thiếu ngày kết thúc rõ ràng để tính. Bạn có thể bổ sung hoặc bỏ qua mốc tùy chọn này."
+                )
+            else:
+                lines.append(
+                    "Ngày kết thúc đã đổi; hạn bàn giao dẫn xuất cũ không còn được dùng. Đã giữ quan hệ gốc, hãy áp dụng lại quan hệ nếu vẫn muốn dùng."
+                )
+        elif slot.status == "SET" and slot.date_relation:
+            lines.append(
+                f"Hạn bàn giao {slot.value} được tính từ quan hệ {slot.date_relation.days_after} ngày sau ngày kết thúc {slot.date_relation.anchor_day}; không phải ngày do model tự chốt."
+            )
     if presentation.get("batch_id"):
         options = [s for s in state.suggestions if s.choice_batch_id == presentation["batch_id"]]
         lines.append(f"Đề xuất cho {LABELS[options[0].field_id]} (chưa chọn):")
@@ -345,7 +459,9 @@ def render_reply(
         )
     if presentation.get("mode") in {"progress", "preview"}:
         lines.extend(
-            f"{LABELS[f]}: «{slot.value}»"
+            f"{LABELS[f]}: phần ngày {slot.pending_date.day or 'chưa đủ anchor'}, đang chờ làm rõ"
+            if slot.pending_date
+            else f"{LABELS[f]}: «{slot.value}»"
             if slot.status == "SET"
             else f"{LABELS[f]}: {slot.status}"
             for f, slot in state.slots.items()

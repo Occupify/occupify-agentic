@@ -1,4 +1,4 @@
-# UC5 V2 M3 — checkpoint guided chat non-date
+# UC5 V2 M3 — checkpoint guided chat và ngày theo D1
 
 Source nối UC5 V2 tới một understanding Agent (`PromptedOutput`, model đang cấu
 hình, không business tools/nested skills). Backend kiểm catalogue/source, áp dụng
@@ -38,8 +38,8 @@ M2 migration prerequisites vẫn giữ nguyên; M3 không thêm bảng/cột/mig
 - UNMARKED/V1 giữ route/cache cũ; ELIGIBLE giữ strict canonical cache; chỉ UC5 ở
   ELIGIBLE có flag hoặc DRAFT đã bound vào M3. General/UC2/UC4 không tự tạo Draft.
   Tắt enrollment không tắt reader/handler của session đã bound.
-- D1 chưa chốt: date giữ raw issue `DATE_POLICY_UNAVAILABLE`, không chọn timezone,
-  resolve hay export. M4 description/preview/confirmation/export chưa có. Không Core
+- D1 đã chốt 2026-11-28: business day theo `Asia/Ho_Chi_Minh`, clock injectable;
+  date grammar/partial precision theo phần dưới. M4 description/preview/confirmation/export chưa có. Không Core
   Project/Job, READY/CONFIRMED producer. Attachments/context chưa là nguồn facts của
   understanding M3: manual checkpoint ưu tiên text-only.
 
@@ -81,3 +81,61 @@ Lead cần phối hợp trước khi bật enrollment, start app hoặc áp migr
 Suggestion JSON có ba optional keys mới; không downgrade binary về M2 trên State
 đã có dữ liệu M3 mà chưa review compatibility. Giữ guards/reader và DB; không tự
 drop/convert dữ liệu. Auditor/Lead quyết định bước tiếp theo; chưa tự chuyển M4/M5.
+
+## Date policy D1 — giờ Việt Nam, không là deployment timezone Core
+
+Owner chọn Asia/Ho_Chi_Minh trên Lead Item66. `DatePolicy` nhận clock trả aware
+instant, tính hôm nay trong zone này. Business day không lấy từ model/user/bot
+timezone. Timestamp audit vẫn UTC như trước. Không Core integration/export ở M3.
+
+- `due_date`: ISO yyyy-mm-dd, hôm nay hoặc tương lai khi ghi candidate mới. Đọc/
+  replay một deadline đã persist trước đây không tự xóa hoặc lỗi khi ngày trôi qua.
+- `start_date`/`end_date`: canonical local `yyyy-mm-ddTHH:mm:ss`, không offset.
+  Không buộc future, không buộc có cả cặp. Nếu có cả cặp thì end >= start; ngày
+  pending có thể so thứ tự ngày đã biết, không tự suy giờ. Due có thể sau end.
+- Grammar hữu hạn: `dd/mm/yyyy` (luôn ngày/tháng/năm bốn chữ số), `yyyy-mm-dd`,
+  `hôm nay`, `ngày mai`; local time thêm ` HH:mm[:ss]`, ` lúc HH:mm[:ss]` hoặc
+  ISO `THH:mm[:ss]`. Giờ/phút đã cho có thể canonical seconds=00, **không** tự thêm
+  giờ 00:00 cho input chỉ ngày. Leap/impossible dates và time được kiểm thực tế.
+- Range quote `1/1/2027 - 1/3/2027` hoặc `từ ... đến ...` dùng cùng source cho
+  start/end, backend chọn endpoint theo vị trí. Không parser toàn bộ prose. Nếu
+  model quote nằm ngoài grammar, giữ raw issue và hướng dẫn format rõ; không đoán.
+- Offset/Z/UTC/GMT trong current input phải làm rõ; không strip/convert. Không
+  century guessing cho năm hai chữ số, MM/DD guessing, fractional time, approximate
+  date, holiday/calendar math hoặc parser ngôn ngữ tổng quát. Cụm condition/choice
+  trong turn có thể bị từ chối bảo thủ; không tuyên bố hiểu mọi ngữ nghĩa.
+- Source quote vẫn exact/unique trong input cleaned/NFC hiện tại. Model không
+  cấp normalized date: backend parse/resolve và đối chiếu nếu model có emit value.
+  Normalization giả không SET. Nếu model tự thêm midnight cho một ngày nguyên
+  văn hợp lệ, giữ phần ngày pending và issue, không lưu giờ giả. AI date proposals
+  chưa hỗ trợ; nhập trực tiếp ngày/giờ thay vì accept suggestion thành date authority.
+
+Hai optional Slot metadata JSON: `pending_date` và `date_relation`, default null.
+Không thêm bảng/cột/migration; schema_version vẫn 2. Input date-only start/end giữ
+`status=UNSET`, `value=null`, raw/source + `pending_date.day` và reason
+DATE_TIME_REQUIRED, **không phải UNKNOWN/SKIPPED hoặc valid LocalDateTime**.
+Unknown/skip explicit giữ semantics cũ. Để bổ sung giờ, gửi lại **ngày cùng giờ**
+trong input mới, không lấy source quote từ turn trước. Dates vẫn optional: không
+hỏi ngày cho mọi Draft chỉ vì field còn UNSET. Metadata này có trong response,
+State/history/checkpoint/receipt theo CAS; default trace vẫn không raw/date content.
+
+Relation nhỏ: due quote `N ngày sau ngày kết thúc [dự án]`, N nguyên 0..3650,
+backend tính từ end day rõ trong batch hoặc persisted State. End pending ngày vẫn
+đủ anchor cho due-date-only; không đủ anchor thì giữ relation/raw ở pending.
+Ví dụ range Owner: start day 2027-01-01, end day 2027-03-01, due 2027-03-06; start/
+end chưa có giờ nên chưa SET. `date_relation` giữ days_after/anchor/end day, source
+vẫn là chỉ dẫn Employer, canonical day do backend tính, không model tự chốt.
+
+Khi end **đổi ngày hoặc bị unset/unknown/skip**, due dẫn xuất không được giữ SET
+stale: clear value, giữ raw/relation/source, reason DATE_ANCHOR_CHANGED và nói rõ
+cần **áp dụng lại quan hệ**. Không tự repair/recompute/publish. Cùng end day chỉ
+bổ sung/sửa giờ không đổi phép tính ngày. Due trực tiếp mới hoặc explicit skip thay
+relation thì không bị tự kích hoạt lại. End candidate lỗi trong current turn không
+cho relation mới lặng dùng anchor cũ như thể edit đã thành công.
+
+Binary mới đọc State cũ thiếu metadata; binary cũ extra=forbid không đọc được State
+có hai keys mới (kể cả null), nên giữ version-aware reader; không downgrade binary
+hoặc convert dữ liệu bằng việc tắt flag. State/issues trước D1 không được tự promote.
+Owner tự restart sau Lead/Auditor review; Builder chưa stop/restart app, bật flag,
+đọc/sửa DB/session manual. Sau restart, gửi ngày/range lại bằng **clientMessageId
+mới**; retry ID cũ replay kết quả cũ theo idempotency. Không auto-reapply transcript.

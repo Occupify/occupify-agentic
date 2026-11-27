@@ -1,16 +1,17 @@
-"""Trusted non-date operations only. No public API/model/preview/confirm/export."""
+"""Trusted Draft operations. No public API/model/preview/confirm/export."""
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import CurrentUser
 from app.db.models import ProjectDraftChange, ProjectDraftTurnReceipt
 from app.db.repositories.project_drafts import DraftOutcome, ProjectDraftRepository
+from app.features.project_drafts.dates import DatePolicy
 from app.features.project_drafts.schemas import DraftState, FactCandidate
 
 
 class ProjectDraftService:
-    def __init__(self, db: AsyncSession, user: CurrentUser):
-        self.repo = ProjectDraftRepository(db, user)
+    def __init__(self, db: AsyncSession, user: CurrentUser, date_policy: DatePolicy | None = None):
+        self.repo = ProjectDraftRepository(db, user, date_policy=date_policy)
 
     async def get_state(self, session_id: str) -> DraftState:
         return await self.repo.get(session_id)

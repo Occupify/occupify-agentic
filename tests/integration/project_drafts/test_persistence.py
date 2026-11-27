@@ -277,7 +277,7 @@ async def test_invalid_and_date_candidates_are_persisted_as_issues(draft_maker):
         assert state.slots["title"].value == "Salon"
         assert state.slots["due_date"].status == "UNSET"
         assert state.issues[-1].raw_text == "tomorrow"
-        assert state.issues[-1].code == "DATE_POLICY_UNAVAILABLE"
+        assert state.issues[-1].code == "INVALID_DATE"
 
 
 async def test_history_preview_immutability_and_state_identity_guard(draft_maker):

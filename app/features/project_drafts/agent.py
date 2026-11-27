@@ -16,7 +16,15 @@ UNKNOWN chỉ khi Employer nói chưa biết/chưa quyết định; tuyệt đ�
 normalized_value chỉ cho enum period DAY/FIXED/HOURLY/WEEKLY/MONTHLY hoặc
 experience ENTRY/INTERMEDIATE/EXPERT có nghĩa rõ trong quote; không tự default.
 Giá phải exact decimal, không tự chuyển 'khoảng 20 triệu' thành số chắc chắn/currency.
-Date policy chưa chốt: giữ quote gốc, không tự resolve hôm nay/mai/offset/timezone.
+Date policy giờ Việt Nam Asia/Ho_Chi_Minh: quote ngày/giờ NGUYÊN VĂN, backend tự
+parse/resolve; không tự tính normalized_value cho ngày. Date fields là optional.
+start_date/end_date cần giờ địa phương nếu muốn ngày giờ đầy đủ; chỉ có ngày thì
+backend giữ pending, không tự thêm 00:00. due_date chỉ ngày, cho phép sau end_date.
+Nhận dd/mm/yyyy hoặc ISO; có thể quote cả range từ ngày bắt đầu đến kết thúc
+cho start_date/end_date. Hạn N ngày sau end: quote nguyên cụm, backend tính từ
+anchor trong batch/State. Không strip offset, không đoán ngày mơ hồ/ước lượng.
+Nếu State.pending_date có phần ngày nhưng user chỉ bổ sung giờ, hãy hỏi họ nhắc
+lại ngày cùng giờ để có source hiện tại đầy đủ, không lấy ngày cũ làm quote giả.
 proposal là các lựa chọn AI chưa được chấp nhận, một field, tối đa ba options kèm
 rationale ngắn; không overwrite facts. Backend gán IDs/ABC và giải quyết lựa chọn.
 Chọn/bác/skip/confirm không do model authorize. Nếu server đã tách selection clause,

@@ -34,6 +34,7 @@ from app.features.project_drafts.conversation import (
     plan_turn,
     render_reply,
 )
+from app.features.project_drafts.dates import DatePolicy
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
 from app.features.project_drafts.service import ProjectDraftService
 from app.features.project_drafts.understanding import Understanding, folded
@@ -57,9 +58,12 @@ class DraftChatResult:
 
 
 class ProjectDraftOrchestrator:
-    def __init__(self, db, user: CurrentUser, session_id: str):
+    def __init__(
+        self, db, user: CurrentUser, session_id: str, date_policy: DatePolicy | None = None
+    ):
         self.db, self.user, self.session_id = db, user, session_id
-        self.service = ProjectDraftService(db, user)
+        self.date_policy = date_policy or DatePolicy()
+        self.service = ProjectDraftService(db, user, date_policy=self.date_policy)
         self.repo = self.service.repo
 
     async def _persist(
@@ -233,6 +237,12 @@ class ProjectDraftOrchestrator:
                             "status": slot.status,
                             "value": str(slot.value) if slot.value is not None else None,
                             "raw_text": slot.raw_text,
+                            "pending_date": slot.pending_date.model_dump(mode="json")
+                            if slot.pending_date
+                            else None,
+                            "date_relation": slot.date_relation.model_dump(mode="json")
+                            if slot.date_relation
+                            else None,
                         }
                         for key, slot in before.slots.items()
                     },
@@ -243,6 +253,10 @@ class ProjectDraftOrchestrator:
                     ],
                 },
                 "selection_handled_by_backend": decision.kind != "none",
+                "business_date": {
+                    "today": self.date_policy.today().isoformat(),
+                    "zone": "Asia/Ho_Chi_Minh",
+                },
             }
             log_step("uc5_v2.model.started", model=get_settings().GLM_MODEL, request_limit=2)
             with capture_run_messages() as captured:
@@ -274,7 +288,7 @@ class ProjectDraftOrchestrator:
             record_evidence("uc5_v2.understanding", output=output, valid=not model_error)
         receipt_id = str(uuid.uuid4())
         state, changes, presentation = plan_turn(
-            before, cleaned, output, decision, receipt_id, display_ok
+            before, cleaned, output, decision, receipt_id, display_ok, date_policy=self.date_policy
         )
         if model_error:
             # Incomplete model output cannot authorize acceptance or any mutation.

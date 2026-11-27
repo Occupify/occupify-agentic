@@ -8,6 +8,8 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.features.project_drafts.dates import canonical_date
+
 
 class FieldId(StrEnum):
     TITLE = "title"
@@ -41,7 +43,7 @@ def utf16_length(text: str) -> int:
 def typed_value(field: FieldId, value: Any) -> str | Decimal:
     """UC5 export guards, not additional Core-required fields or semantic parsing."""
     if field in DATE_FIELDS:
-        raise ValueError("DATE_POLICY_UNAVAILABLE")
+        return canonical_date(field, value)
     if field == FieldId.START_PRICE:
         if isinstance(value, bool) or not isinstance(value, str | int | Decimal):
             raise ValueError("INVALID_PRICE")
@@ -85,6 +87,33 @@ class AcceptanceReceipt(Contract):
     input_revision: int = Field(ge=1)
 
 
+class PendingDate(Contract):
+    day: str | None = None
+    reason: Literal["DATE_TIME_REQUIRED", "DATE_ANCHOR_REQUIRED", "DATE_ANCHOR_CHANGED"]
+
+    @field_validator("day")
+    @classmethod
+    def valid_day(cls, value):
+        return canonical_date("due_date", value) if value is not None else None
+
+    @model_validator(mode="after")
+    def precision(self):
+        if self.reason == "DATE_TIME_REQUIRED" and self.day is None:
+            raise ValueError("Missing time requires a verified day")
+        return self
+
+
+class DateRelation(Contract):
+    anchor: Literal["end_date"] = "end_date"
+    days_after: int = Field(ge=0, le=3650)
+    anchor_day: str | None = None
+
+    @field_validator("anchor_day")
+    @classmethod
+    def valid_day(cls, value):
+        return canonical_date("due_date", value) if value is not None else None
+
+
 class Slot(Contract):
     status: Literal["UNSET", "UNKNOWN", "SET", "SKIPPED"] = "UNSET"
     raw_text: str | None = None
@@ -92,6 +121,8 @@ class Slot(Contract):
     provenance: Literal["USER_PROVIDED", "AI_SUGGESTED"] | None = None
     source: SourceRef | None = None
     acceptance: AcceptanceReceipt | None = None
+    pending_date: PendingDate | None = None
+    date_relation: DateRelation | None = None
 
     @field_validator("value", mode="before")
     @classmethod
@@ -103,6 +134,8 @@ class Slot(Contract):
     @model_validator(mode="after")
     def consistent(self) -> Self:
         if self.status == "SET":
+            if self.pending_date is not None:
+                raise ValueError("A pending date is not a valid SET slot")
             if self.value is None or self.source is None or self.raw_text is None:
                 raise ValueError("SET requires value and source")
             if self.provenance not in {"USER_PROVIDED", "AI_SUGGESTED"}:
@@ -111,14 +144,18 @@ class Slot(Contract):
                 raise ValueError("AI suggestion requires explicit acceptance receipt")
         elif self.value is not None or self.provenance is not None or self.acceptance is not None:
             raise ValueError("Non-SET slots cannot carry decisions")
+        if self.pending_date and (self.status != "UNSET" or not self.raw_text or not self.source):
+            raise ValueError("Pending date requires raw source and UNSET status")
         return self
 
 
 class FactCandidate(Contract):
     field_id: FieldId
-    status: Literal["SET", "UNKNOWN", "SKIPPED"] = "SET"
+    status: Literal["SET", "UNKNOWN", "SKIPPED", "PENDING"] = "SET"
     raw_text: str
     value: Any = None
+    pending_date: PendingDate | None = None
+    date_relation: DateRelation | None = None
 
 
 class CandidateIssue(Contract):
@@ -224,6 +261,15 @@ class DraftState(Contract):
         if set(self.slots) != set(FieldId):
             raise ValueError("Draft catalogue mismatch")
         for key, slot in self.slots.items():
+            if (slot.pending_date or slot.date_relation) and key not in DATE_FIELDS:
+                raise ValueError("Date metadata belongs only to date slots")
+            if slot.date_relation and key != FieldId.DUE_DATE:
+                raise ValueError("Only due_date can depend on end_date")
+            if slot.source and (
+                slot.source.actor_id != self.owner_id
+                or slot.source.recorded_revision > self.revision
+            ):
+                raise ValueError("Source ownership/revision mismatch")
             if key in REQUIRED and slot.status == "SKIPPED":
                 raise ValueError("Required field cannot be skipped")
             if slot.status == "SET":
@@ -252,6 +298,28 @@ class DraftState(Contract):
                         or match.input_revision != a.input_revision
                     ):
                         raise ValueError("Acceptance does not bind a displayed accepted suggestion")
+        start, end = self.slots[FieldId.START_DATE], self.slots[FieldId.END_DATE]
+        if start.status == end.status == "SET" and end.value < start.value:
+            raise ValueError("END_BEFORE_START")
+        due = self.slots[FieldId.DUE_DATE]
+        if due.status == "SET" and due.date_relation:
+            from datetime import date, timedelta
+
+            anchor_day = (
+                str(end.value)[:10]
+                if end.status == "SET"
+                else (end.pending_date.day if end.pending_date else None)
+            )
+            relation = due.date_relation
+            if (
+                not anchor_day
+                or relation.anchor_day != anchor_day
+                or due.value
+                != (
+                    date.fromisoformat(anchor_day) + timedelta(days=relation.days_after)
+                ).isoformat()
+            ):
+                raise ValueError("Date relation is stale or inconsistent")
         if self.stage != "COLLECTING" and not self.ready:
             raise ValueError("READY requires current description and required fields")
         if self.stage == "CONFIRMED_DRAFT":
