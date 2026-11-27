@@ -95,38 +95,70 @@ class ChatService:
     async def _workflow_kind(self, user: CurrentUser, session_id: str) -> WorkflowKind:
         return await SessionWorkflowResolver(self.db, user.user_id).resolve(session_id)
 
+    async def _cache_request_digest(
+        self,
+        user: CurrentUser,
+        message: str,
+        context: str | None,
+        files: Sequence[UploadFile] | None,
+        session_id: str | None,
+        client_id: str | None,
+    ) -> str | None:
+        if not client_id:
+            return None
+        if session_id:
+            # Persisted marker alone selects V2 scope, even when enrollment is
+            # now OFF. Metadata/history/absence of rows never enroll a session.
+            scoped = await self._workflow_kind(user, session_id) == WorkflowKind.ELIGIBLE
+        else:
+            # Precompute only for the trusted new-session INSERT path; this does
+            # not create a marker or grant workflow/affinity by itself.
+            scoped = self.settings.UC5_V2_ENROLLMENT_ENABLED and user.role in {"USER", "ROLE_USER"}
+        return (
+            await canonical_request_digest(message, context, files, user.role, self.settings)
+            if scoped
+            else None
+        )
+
     async def _cached_turn(
         self,
         user: CurrentUser,
         session_id: str,
         client_id: str,
-        digest: str,
-    ) -> tuple[ChatMessage, ChatMessage, CacheIdentity] | None:
+        digest: str | None,
+    ) -> tuple[ChatMessage, ChatMessage, str] | None:
         kind = await self._workflow_kind(user, session_id)
+        if kind in {WorkflowKind.LEGACY, WorkflowKind.DRAFT} and user.role not in {
+            "USER",
+            "ROLE_USER",
+        }:
+            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
         if kind == WorkflowKind.DRAFT:
             # V2 uses Draft receipts; generic ChatMessage never proves a Draft result.
             return None
-        if kind == WorkflowKind.LEGACY and user.role not in {"USER", "ROLE_USER"}:
-            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
         cached = await self.chat_repo.get_by_client_message_id(
             session_id, client_id, user_id=user.user_id
         )
         if cached is None:
             return None
+        if kind in {WorkflowKind.UNMARKED, WorkflowKind.LEGACY}:
+            # Preserve pre-V2 ID-only replay, including old records without
+            # metadata and retries whose body differs. Never infer V2 scope from
+            # a record's metadata. Pair lookup remains owner/role/seq bound.
+            response = await self.chat_repo.assistant_after(cached, user.user_id)
+            return (cached, response, self.settings.GLM_MODEL) if response is not None else None
         try:
             identity = CacheIdentity.model_validate(cached.request_identity)
         except ValidationError:
             raise ChatReplayConflict() from None
-        if identity.digest != digest or (kind == WorkflowKind.LEGACY) != (
-            identity.intent == ChatIntent.UC5
-        ):
+        if identity.digest != digest or identity.intent == ChatIntent.UC5:
             # Includes ELIGIBLE UC5: only an actual Draft receipt could prove that
             # outcome, even if the raw cached prose claims it was saved/confirmed.
             raise ChatReplayConflict()
         response = await self.chat_repo.assistant_after(cached, user.user_id)
         if cached.status != "complete" or response is None or response.status != "complete":
             raise ChatReplayConflict()
-        return cached, response, identity
+        return cached, response, identity.model
 
     async def _route_turn(
         self,
@@ -415,10 +447,8 @@ class ChatService:
         client_message_id: str | None = None,
         files: Sequence[UploadFile] | None = None,
     ) -> ChatReplyData:
-        digest = (
-            await canonical_request_digest(message, context, files, user.role, self.settings)
-            if client_message_id
-            else None
+        digest = await self._cache_request_digest(
+            user, message, context, files, session_id, client_message_id
         )
         cached = (
             await self._cached_turn(user, session_id, client_message_id, digest)
@@ -426,7 +456,7 @@ class ChatService:
             else None
         )
         if cached:
-            existing_user_msg, msg, identity = cached
+            existing_user_msg, msg, replay_model = cached
             clean_atts = [
                 AttachmentInfo(**{k: v for k, v in a.items() if k != "sha256"})
                 if isinstance(a, dict)
@@ -439,7 +469,7 @@ class ChatService:
                 messageId=msg.id,
                 reply=msg.display_text,
                 attachments=clean_atts,
-                model=identity.model,
+                model=replay_model,
                 usage=TokenUsage(tokensIn=msg.tokens_in, tokensOut=msg.tokens_out),
             )
 
@@ -591,10 +621,8 @@ class ChatService:
         files: Sequence[UploadFile] | None = None,
     ) -> AsyncIterator[str]:
         try:
-            digest = (
-                await canonical_request_digest(message, context, files, user.role, self.settings)
-                if client_message_id
-                else None
+            digest = await self._cache_request_digest(
+                user, message, context, files, session_id, client_message_id
             )
             cached = (
                 await self._cached_turn(user, session_id, client_message_id, digest)
@@ -605,14 +633,14 @@ class ChatService:
             yield f"event: error\ndata: {json.dumps({'errorCode': exc.error_code, 'message': exc.message})}\n\n"
             return
         if cached:
-            existing_user_msg, msg, identity = cached
+            existing_user_msg, msg, replay_model = cached
             clean_atts = [
                 {k: v for k, v in a.items() if k != "sha256"} if isinstance(a, dict) else a
                 for a in (existing_user_msg.attachments or [])
             ]
             yield f"event: meta\ndata: {json.dumps({'sessionId': session_id, 'newSession': False, 'messageId': msg.id, 'attachments': clean_atts})}\n\n"
             yield f"event: delta\ndata: {json.dumps({'text': msg.display_text})}\n\n"
-            yield f"event: done\ndata: {json.dumps({'model': identity.model, 'usage': {'tokensIn': msg.tokens_in, 'tokensOut': msg.tokens_out}})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'model': replay_model, 'usage': {'tokensIn': msg.tokens_in, 'tokensOut': msg.tokens_out}})}\n\n"
             return
 
         active_session_id = None

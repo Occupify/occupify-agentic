@@ -271,12 +271,12 @@ async def test_eligible_uc5_route_is_not_a_draft_receipt_even_with_matching_dige
     "metadata",
     [None, {}, {"version": 99, "digest": "a" * 64, "intent": "general", "model": "scripted"}],
 )
-async def test_unmarked_legacy_cache_metadata_is_not_retrofitted(
+async def test_unmarked_legacy_cache_metadata_does_not_select_v2_policy(
     client, test_db, mock_user, eligible, stream, metadata
 ):
     test_db.add(ChatSession(id="unmarked-cache", user_id=mock_user.user_id, title="Historical"))
     await test_db.commit()
-    await ChatRepository(test_db).save_turn(
+    _, assistant = await ChatRepository(test_db).save_turn(
         "unmarked-cache",
         mock_user.user_id,
         "Explain",
@@ -290,9 +290,39 @@ async def test_unmarked_legacy_cache_metadata_is_not_retrofitted(
         f"/ai/chat/messages?stream={str(stream).lower()}",
         data={"sessionId": "unmarked-cache", "clientMessageId": "old", "message": "Explain"},
     )
-    assert_conflict(response, stream)
+    assert response.status_code == 200
+    assert message_id(response, stream) == assistant.id
+    assert FAKE_GENERAL in response.text
     assert eligible["model"] == eligible["route"] == 0
     assert (await test_db.get(ChatSession, "unmarked-cache")).uc5_generation is None
+    cached = await test_db.scalar(select(ChatMessage).where(ChatMessage.role == "user"))
+    assert cached.request_identity == metadata
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "metadata",
+    [None, {}, {"version": 99, "digest": "a" * 64, "intent": "general", "model": "scripted"}],
+)
+async def test_enrolled_cache_still_rejects_missing_or_invalid_identity(
+    client, test_db, mock_user, eligible, stream, metadata
+):
+    await ChatRepository(test_db).save_turn(
+        "eligible-cache",
+        mock_user.user_id,
+        "Explain",
+        FAKE_GENERAL,
+        [],
+        [],
+        client_message_id="invalid",
+        request_identity=metadata,
+    )
+    response = await client.post(
+        f"/ai/chat/messages?stream={str(stream).lower()}",
+        data={"sessionId": "eligible-cache", "clientMessageId": "invalid", "message": "Explain"},
+    )
+    assert_conflict(response, stream)
+    assert eligible["model"] == eligible["route"] == 0
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -360,7 +390,7 @@ async def test_duplicate_stored_client_identity_is_ambiguous_not_a_cached_succes
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_owned_existing_v1_can_replay_its_verified_uc5_pair(
+async def test_owned_existing_v1_replays_its_id_only_pair(
     client, test_db, mock_user, eligible, monkeypatch, stream
 ):
     from evals.uc5.legacy_fixture import seed_historical_v1
@@ -383,4 +413,262 @@ async def test_owned_existing_v1_can_replay_its_verified_uc5_pair(
     assert message_id(replay, stream) == message_id(first, False)
     assert "Historical V1 scripted response" in replay.text
     assert len(legacy_calls) == 1
+    assert eligible["model"] == eligible["route"] == 0
+    user_message = await test_db.scalar(select(ChatMessage).where(ChatMessage.role == "user"))
+    assert user_message.request_identity is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("enrollment", [False, True])
+@pytest.mark.parametrize(
+    "old_input,old_reply",
+    [
+        ("Explain period", "Previous general advice"),
+        ("Review my CV", "Previous UC2 feedback"),
+        ("Find Python jobs", "Previous UC4 search results"),
+    ],
+)
+async def test_old_unmarked_cache_preserves_pre_v2_id_only_contract(
+    client, test_db, mock_user, eligible, monkeypatch, stream, enrollment, old_input, old_reply
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "UC5_V2_ENROLLMENT_ENABLED", enrollment)
+    test_db.add(ChatSession(id="old-uc-cache", user_id=mock_user.user_id, title="Old UC"))
+    await test_db.commit()
+    _, assistant = await ChatRepository(test_db).save_turn(
+        "old-uc-cache",
+        mock_user.user_id,
+        old_input,
+        old_reply,
+        [],
+        [],
+        client_message_id="old-contract",
+    )
+    response = await client.post(
+        f"/ai/chat/messages?stream={str(stream).lower()}",
+        data={
+            "sessionId": "old-uc-cache",
+            "clientMessageId": "old-contract",
+            "message": "Duplicate call",
+            "context": "Different retry context",
+        },
+    )
+    assert response.status_code == 200
+    assert message_id(response, stream) == assistant.id
+    assert old_reply in response.text
+    assert eligible["model"] == eligible["route"] == 0
+    assert await test_db.scalar(select(func.count()).select_from(ChatMessage)) == 2
+    user_message = await test_db.scalar(select(ChatMessage).where(ChatMessage.role == "user"))
+    assert user_message.request_identity is None
+    row = await test_db.get(ChatSession, "old-uc-cache")
+    assert row.uc5_generation is None and row.uc5_binding is None
+    assert await test_db.scalar(select(func.count()).select_from(ProjectDraft)) == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_compatibility_replay_does_not_process_changed_attachment_flags(
+    client, test_db, mock_user, eligible, monkeypatch, stream
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "UC5_V2_ENROLLMENT_ENABLED", False)
+    test_db.add(ChatSession(id="old-files-cache", user_id=mock_user.user_id, title="Old"))
+    await test_db.commit()
+    _, assistant = await ChatRepository(test_db).save_turn(
+        "old-files-cache",
+        mock_user.user_id,
+        "Old input",
+        "Original cached reply",
+        [],
+        [],
+        client_message_id="old",
+    )
+    # Pre-V2 replay occurs before turn validation/preparation; no file/hash work
+    # should impose a new contract on the non-enrolled completed request.
+    files = [("files", (f"{i}.pdf", b"synthetic", "application/pdf")) for i in range(4)]
+    response = await client.post(
+        f"/ai/chat/messages?stream={str(stream).lower()}",
+        data={
+            "sessionId": "old-files-cache",
+            "clientMessageId": "old",
+            "message": "Duplicate call",
+        },
+        files=files,
+    )
+    assert response.status_code == 200
+    assert message_id(response, stream) == assistant.id
+    assert "Original cached reply" in response.text
+    assert eligible["model"] == eligible["route"] == 0 and not eligible["pdf"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_default_off_new_general_cache_keeps_base_contract(
+    client, test_db, eligible, monkeypatch, stream
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "UC5_V2_ENROLLMENT_ENABLED", False)
+    first = await client.post(
+        "/ai/chat/messages", data={"clientMessageId": "base-contract", "message": "Explain period"}
+    )
+    assert first.status_code == 200
+    sid = first.json()["data"]["sessionId"]
+    response = await client.post(
+        f"/ai/chat/messages?stream={str(stream).lower()}",
+        data={"sessionId": sid, "clientMessageId": "base-contract", "message": "Different call"},
+    )
+    assert response.status_code == 200
+    assert message_id(response, stream) == message_id(first, False)
+    assert FAKE_GENERAL in response.text
+    assert eligible["model"] == eligible["route"] == 1
+    assert (await test_db.get(ChatSession, sid)).uc5_generation is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_existing_v1_old_cache_replays_without_metadata_or_body_revalidation(
+    client, test_db, mock_user, eligible, monkeypatch, stream
+):
+    from app.core.config import get_settings
+    from evals.uc5.legacy_fixture import seed_historical_v1
+
+    monkeypatch.setattr(get_settings(), "UC5_V2_ENROLLMENT_ENABLED", False)
+    test_db.add(ChatSession(id="v1-old-cache", user_id=mock_user.user_id, title="Old V1"))
+    await test_db.commit()
+    await seed_historical_v1(test_db, mock_user, "v1-old-cache")
+    _, assistant = await ChatRepository(test_db).save_turn(
+        "v1-old-cache",
+        mock_user.user_id,
+        "Continue",
+        "Previous V1 response",
+        [],
+        [],
+        client_message_id="old-v1",
+    )
+    response = await client.post(
+        f"/ai/chat/messages?stream={str(stream).lower()}",
+        data={
+            "sessionId": "v1-old-cache",
+            "clientMessageId": "old-v1",
+            "message": "Duplicate call",
+        },
+    )
+    assert response.status_code == 200
+    assert message_id(response, stream) == assistant.id
+    assert "Previous V1 response" in response.text
+    assert eligible["model"] == eligible["route"] == 0
+    assert (await test_db.get(UC5RequirementSession, "v1-old-cache")).revision == 1
+    assert await test_db.scalar(select(func.count()).select_from(ChatMessage)) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_persisted_eligible_marker_keeps_strict_guard_when_flag_is_off(
+    client, test_db, eligible, monkeypatch, stream
+):
+    from app.core.config import get_settings
+
+    body = {
+        "sessionId": "eligible-cache",
+        "clientMessageId": "still-v2",
+        "message": "Explain period",
+    }
+    await client.post("/ai/chat/messages", data=body)
+    monkeypatch.setattr(get_settings(), "UC5_V2_ENROLLMENT_ENABLED", False)
+    response = await client.post(
+        f"/ai/chat/messages?stream={str(stream).lower()}",
+        data=body | {"message": "Create a Project Draft"},
+    )
+    assert_conflict(response, stream)
+    assert eligible["model"] == eligible["route"] == 1
+    assert (await test_db.get(ChatSession, "eligible-cache")).uc5_generation == 2
+    assert await test_db.scalar(select(func.count()).select_from(ProjectDraft)) == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("invalid", ["foreign", "marker_conflict", "v1_role", "v2_role"])
+async def test_owner_role_and_marker_guards_precede_cached_message_reads(
+    client, test_db, mock_user, eligible, stream, invalid
+):
+    from sqlalchemy import event
+
+    from app.features.project_drafts.schemas import DraftState
+    from evals.uc5.legacy_fixture import seed_historical_v1
+
+    owner = "foreign-owner" if invalid == "foreign" else mock_user.user_id
+    bound = invalid in {"marker_conflict", "v2_role"}
+    test_db.add(
+        ChatSession(
+            id="guard-cache",
+            user_id=owner,
+            title="Guard",
+            uc5_generation=2 if bound else None,
+            uc5_binding="project_draft_v2" if bound else None,
+        )
+    )
+    await test_db.commit()
+    if invalid == "v1_role":
+        await seed_historical_v1(test_db, mock_user, "guard-cache")
+    if invalid == "v2_role":
+        state = DraftState.new("guard-draft", "guard-cache", owner)
+        test_db.add(
+            ProjectDraft(
+                draft_id=state.draft_id,
+                session_id=state.session_id,
+                owner_id=owner,
+                schema_version=2,
+                revision=1,
+                state=state.model_dump(mode="json"),
+            )
+        )
+        await test_db.commit()
+    await ChatRepository(test_db).save_turn(
+        "guard-cache",
+        owner,
+        "Previous",
+        "Private cached content",
+        [],
+        [],
+        client_message_id="guard",
+    )
+    queries = []
+    engine = test_db.bind.sync_engine
+
+    def capture(conn, cursor, statement, parameters, context, many):
+        queries.append(statement.lower())
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        headers = (
+            {"X-User-Id": mock_user.user_id, "X-User-Role": "ADMIN"}
+            if invalid.endswith("role")
+            else {}
+        )
+        response = await client.post(
+            f"/ai/chat/messages?stream={str(stream).lower()}",
+            headers=headers,
+            data={"sessionId": "guard-cache", "clientMessageId": "guard", "message": "Duplicate"},
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    expected = (
+        "CHAT_SESSION_NOT_FOUND"
+        if invalid == "foreign"
+        else "UC5_V2_CONFLICT"
+        if invalid == "marker_conflict"
+        else "USER_REQUIRED"
+    )
+    assert "Private cached content" not in response.text
+    assert expected in response.text
+    assert response.status_code == (
+        200
+        if stream
+        else 404
+        if invalid == "foreign"
+        else 409
+        if invalid == "marker_conflict"
+        else 403
+    )
+    if stream:
+        assert [name for name, _ in events(response)] == ["error"]
+    assert queries and not any("from chat_messages" in query for query in queries)
     assert eligible["model"] == eligible["route"] == 0

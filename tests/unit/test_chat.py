@@ -92,7 +92,10 @@ async def test_chat_pii_cleaned_before_model(client):
 
 @pytest.mark.asyncio
 async def test_chat_idempotency_client_message_id(client):
+    model_calls = []
+
     async def mock_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        model_calls.append(1)
         return ModelResponse(parts=[TextPart("Idempotent response")])
 
     with chat_agent.override(model=FunctionModel(mock_fn)):
@@ -108,7 +111,7 @@ async def test_chat_idempotency_client_message_id(client):
         # Duplicate call with same clientMessageId & sessionId
         res2 = await client.post(
             "/ai/chat/messages",
-            data={"sessionId": sess_id, "message": "First call", "clientMessageId": cid},
+            data={"sessionId": sess_id, "message": "Duplicate call", "clientMessageId": cid},
         )
         assert res2.status_code == 200
         assert res2.json()["data"]["reply"] == "Idempotent response"
@@ -117,8 +120,10 @@ async def test_chat_idempotency_client_message_id(client):
             "/ai/chat/messages",
             data={"sessionId": sess_id, "message": "Different call", "clientMessageId": cid},
         )
-        assert changed.status_code == 409
-        assert changed.json()["errorCode"] == "CHAT_IDEMPOTENCY_CONFLICT"
+        assert changed.status_code == 200
+        assert changed.json()["data"]["reply"] == "Idempotent response"
+        assert changed.json()["data"]["messageId"] == res1.json()["data"]["messageId"]
+        assert len(model_calls) == 1
 
 
 @pytest.mark.asyncio
