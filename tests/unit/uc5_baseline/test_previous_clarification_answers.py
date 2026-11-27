@@ -23,6 +23,7 @@ from evals.uc5.baseline.answers import (
     presented_items,
 )
 from evals.uc5.baseline.orchestrator import UC5Orchestrator
+from evals.uc5.legacy_fixture import seed_historical_v1
 
 USER = CurrentUser(user_id="answer-owner")
 
@@ -30,6 +31,7 @@ USER = CurrentUser(user_id="answer-owner")
 async def consultation(db, fields, questions=True):
     db.add(ChatSession(id="answers", user_id=USER.user_id, title="Shoes"))
     await db.commit()
+    await seed_historical_v1(db, USER, "answers")
     service = UC5Service(db, USER)
     current = await service.initialize("answers")
     lines = []

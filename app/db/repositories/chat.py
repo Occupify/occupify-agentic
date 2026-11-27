@@ -25,13 +25,19 @@ class ChatRepository:
         self,
         user_id: str,
         title: str,
+        *,
+        uc5_generation: int | None = None,
     ) -> ChatSession:
+        # Internal server argument only. Public chat/model schemas cannot set it.
+        if uc5_generation not in (None, 2):
+            raise ValueError("Unsupported server enrollment generation")
         now = datetime.now(UTC)
         chat_sess = ChatSession(
             id=str(uuid.uuid4()),
             user_id=user_id,
             title=title[:255],
             message_count=0,
+            uc5_generation=uc5_generation,
             created_at=now,
             updated_at=now,
         )

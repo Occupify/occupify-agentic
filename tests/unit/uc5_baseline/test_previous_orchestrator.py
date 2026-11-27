@@ -18,6 +18,7 @@ from evals.uc5.baseline.orchestrator import (
     UC5Orchestrator,
     _unquoted,
 )
+from evals.uc5.legacy_fixture import seed_historical_v1
 
 OWNER = CurrentUser(user_id="uc5-user", role="ROLE_USER")
 
@@ -30,6 +31,7 @@ def test_quoted_document_text_cannot_trigger_user_actions():
 async def test_incomplete_idea_persists_three_or_fewer_questions(test_db, monkeypatch):
     test_db.add(ChatSession(id="uc5-chat", user_id=OWNER.user_id, title="Project"))
     await test_db.commit()
+    await seed_historical_v1(test_db, OWNER, "uc5-chat")
     orchestrator = UC5Orchestrator(test_db, OWNER, "uc5-chat")
 
     async def skill(name, data, output):
@@ -70,6 +72,7 @@ async def test_ambiguous_yes_does_not_accept_any_of_multiple_suggestions(test_db
     test_db.add(ChatSession(id="uc5-chat-yes", user_id=OWNER.user_id, title="Project"))
     await test_db.commit()
     service = UC5Service(test_db, OWNER)
+    await seed_historical_v1(test_db, OWNER, "uc5-chat-yes")
     state = await service.initialize("uc5-chat-yes")
     state = await service.propose_ai("uc5-chat-yes", state.revision, "tech_stack", "React")
     await service.propose_ai("uc5-chat-yes", state.revision, "hosting", "AWS")
@@ -93,6 +96,7 @@ async def test_review_request_persists_versioned_snapshot(test_db, monkeypatch):
     test_db.add(ChatSession(id="uc5-chat-review", user_id=OWNER.user_id, title="Project"))
     await test_db.commit()
     service = UC5Service(test_db, OWNER)
+    await seed_historical_v1(test_db, OWNER, "uc5-chat-review")
     state = await service.initialize("uc5-chat-review")
     state = await service.confirm_user("uc5-chat-review", state.revision, "title", "Market")
     state = await service.confirm_user(
@@ -122,6 +126,7 @@ async def test_explicit_approval_api_binds_owner_revision_version_and_hash(test_
     test_db.add(ChatSession(id="uc5-chat-approve", user_id=OWNER.user_id, title="Project"))
     await test_db.commit()
     service = UC5Service(test_db, OWNER)
+    await seed_historical_v1(test_db, OWNER, "uc5-chat-approve")
     state = await service.initialize("uc5-chat-approve")
     state = await service.confirm_user("uc5-chat-approve", state.revision, "title", "Market")
     state = await service.confirm_user(

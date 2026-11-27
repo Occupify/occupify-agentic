@@ -167,6 +167,7 @@ async def isolated_db(pg_url: str | None):
                     await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
                 names = (
                     "chat_sessions",
+                    "project_drafts",
                     "chat_messages",
                     "task_checkpoints",
                     "uc5_requirement_sessions",
@@ -254,6 +255,9 @@ async def seed(maker, case, owner, session_id):
     async with maker() as db:
         db.add(ChatSession(id=session_id, user_id=owner.user_id, title=case["id"]))
         await db.commit()
+        from evals.uc5.legacy_fixture import seed_historical_v1
+
+        await seed_historical_v1(db, owner, session_id)
         service = UC5Service(db, owner)
         current = await service.initialize(session_id)
         for field, value in case["setup"].get("facts", {}).items():

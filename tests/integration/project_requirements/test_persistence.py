@@ -26,10 +26,12 @@ from app.db.repositories.project_requirements import (
     UC5ConcurrentUpdate,
     UC5Repository,
 )
+from app.features.project_drafts.routing import DraftConflict
 from app.features.project_requirements.domain import UC5Workflow, content_hash
 from app.features.project_requirements.schemas import UC5Stage
 from app.features.project_requirements.service import UC5Service
 from app.skill_schemas.project_requirements import ClarificationQuestion, ProjectSpecification
+from evals.uc5.legacy_fixture import seed_historical_v1
 
 pytestmark = pytest.mark.integration
 EMPLOYER = CurrentUser(user_id="employer-a", role="USER")
@@ -57,6 +59,7 @@ async def uc5_maker(request, tmp_path):
         Base.metadata.tables[name]
         for name in (
             "chat_sessions",
+            "project_drafts",
             "task_checkpoints",
             "uc5_requirement_sessions",
             "uc5_requirement_changes",
@@ -90,6 +93,7 @@ def question(field="budget", can_skip=True):
 
 async def initialized(maker):
     async with maker() as db:
+        await seed_historical_v1(db, EMPLOYER, "chat-a")
         return await UC5Service(db, EMPLOYER).initialize("chat-a")
 
 
@@ -108,10 +112,12 @@ async def review_ready(service, current):
 async def test_initialization_ownership_isolation(uc5_maker):
     async with uc5_maker() as db:
         service = UC5Service(db, EMPLOYER)
+        await seed_historical_v1(db, EMPLOYER, "chat-a")
         first = await service.initialize("chat-a")
         assert first.revision == 1 and first.state.stage == UC5Stage.COLLECTING
         assert (await service.initialize("chat-a")) == first
         await service.propose_ai("chat-a", 1, "tech_stack", "React")
+        await seed_historical_v1(db, EMPLOYER, "chat-b")
         second = await service.initialize("chat-b")
         assert second.state.requirements == {}
         assert second.state.session_id != first.state.session_id
@@ -131,7 +137,7 @@ async def test_initialization_ownership_isolation(uc5_maker):
         assert (await user_service.recover("chat-a")).workflow.state.user_id == EMPLOYER.user_id
         with pytest.raises(UC5AccessDenied):
             UC5Service(db, CurrentUser(user_id=EMPLOYER.user_id, role="ADMIN"))
-        with pytest.raises(UC5AccessDenied):
+        with pytest.raises((UC5AccessDenied, DraftConflict)):
             await UC5Service(db, OTHER).recover("chat-a")
         with pytest.raises(UC5AccessDenied):
             await service.initialize("nonexistent")
@@ -308,9 +314,9 @@ async def test_database_one_to_one_and_owner_tampering(uc5_maker):
         row = await db.get(UC5RequirementSession, "chat-a")
         row.user_id = OTHER.user_id
         await db.commit()
-        with pytest.raises(UC5AccessDenied):
+        with pytest.raises((UC5AccessDenied, DraftConflict)):
             await UC5Service(db, EMPLOYER).recover("chat-a")
-        with pytest.raises(UC5AccessDenied):
+        with pytest.raises((UC5AccessDenied, DraftConflict)):
             await UC5Service(db, OTHER).recover("chat-a")
 
 
@@ -385,7 +391,10 @@ async def test_issue_recovery_and_deterministic_context(uc5_maker):
         assert recovered.workflow.state.conflicts["budget"].statements == ["100", "200"]
 
 
-async def test_concurrent_initialization_and_engine_restart(uc5_maker):
+async def test_concurrent_legacy_resume_and_engine_restart(uc5_maker):
+    async with uc5_maker() as db:
+        await seed_historical_v1(db, EMPLOYER, "chat-a")
+
     async def initialize():
         async with uc5_maker() as db:
             try:

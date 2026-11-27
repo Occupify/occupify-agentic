@@ -9,6 +9,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import SessionNotFoundError
 from app.core.security import CurrentUser
 from app.db.models import (
     ChatSession,
@@ -17,7 +18,7 @@ from app.db.models import (
     UC5SpecificationVersion,
     utc_now,
 )
-from app.db.repositories.chat import ChatRepository
+from app.features.project_drafts.routing import SessionWorkflowResolver, WorkflowKind
 from app.features.project_requirements.domain import UC5Workflow, content_hash
 from app.features.project_requirements.schemas import (
     UC5ChangeRead,
@@ -48,7 +49,11 @@ class UC5Repository:
         self.user_id = user.user_id
 
     async def _check_chat(self, session_id: str) -> None:
-        if not await ChatRepository(self.db).get_session(session_id, self.user_id):
+        try:
+            kind = await SessionWorkflowResolver(self.db, self.user_id).resolve(session_id)
+        except SessionNotFoundError as exc:
+            raise UC5AccessDenied("UC5 session unavailable") from exc
+        if kind != WorkflowKind.LEGACY:
             raise UC5AccessDenied("UC5 session unavailable")
 
     async def _row(self, session_id: str) -> UC5RequirementSession | None:
@@ -78,36 +83,12 @@ class UC5Repository:
         return self._read(row)
 
     async def initialize(self, session_id: str) -> UC5SessionRead:
+        """Resume historical V1 only. New workflows belong to guarded V2 rollout."""
         try:
             row = await self._row(session_id)
             if row:
                 return self._read(row)
-            state = UC5State(session_id=session_id, user_id=self.user_id)
-            row = UC5RequirementSession(
-                session_id=session_id,
-                user_id=self.user_id,
-                state=state.model_dump(mode="json"),
-                revision=1,
-            )
-            self.db.add(row)
-            await self.db.flush()
-            self.db.add(
-                UC5RequirementChange(
-                    session_id=session_id,
-                    revision=1,
-                    operation="initialize",
-                    actor_type="EMPLOYER",
-                    actor_id=self.user_id,
-                    old_value=None,
-                    new_value={"stage": state.stage.value},
-                )
-            )
-            await self._checkpoint(state)
-            await self.db.commit()
-            return UC5SessionRead(revision=1, state=state)
-        except IntegrityError as exc:
-            await self.db.rollback()
-            raise UC5ConcurrentUpdate("Workflow initialized concurrently; reload") from exc
+            raise UC5AccessDenied("New legacy UC5 initialization is disabled")
         except BaseException:
             await self.db.rollback()
             raise

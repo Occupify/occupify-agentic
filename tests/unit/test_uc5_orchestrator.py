@@ -6,6 +6,7 @@ from app.db.models import ChatSession
 from app.features.chat.router import SpecificationApprovalRequest, approve_specification
 from app.features.project_requirements.service import UC5Service
 from app.skill_schemas.project_requirements import ProjectSpecification
+from evals.uc5.legacy_fixture import seed_historical_v1
 
 OWNER = CurrentUser(user_id="uc5-user", role="ROLE_USER")
 
@@ -14,6 +15,7 @@ OWNER = CurrentUser(user_id="uc5-user", role="ROLE_USER")
 async def test_explicit_approval_api_binds_owner_revision_version_and_hash(test_db):
     test_db.add(ChatSession(id="uc5-chat-approve", user_id=OWNER.user_id, title="Project"))
     await test_db.commit()
+    await seed_historical_v1(test_db, OWNER, "uc5-chat-approve")
     service = UC5Service(test_db, OWNER)
     state = await service.initialize("uc5-chat-approve")
     state = await service.confirm_user("uc5-chat-approve", state.revision, "title", "Market")

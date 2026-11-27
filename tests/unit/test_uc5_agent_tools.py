@@ -20,6 +20,7 @@ from app.features.project_requirements.agent import uc5_agent
 from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.features.project_requirements.service import UC5Service
 from app.skill_schemas.project_requirements import ClarificationQuestion, ProjectSpecification
+from evals.uc5.legacy_fixture import seed_historical_v1
 
 OWNER = CurrentUser(user_id="agent-owner", role="USER")
 
@@ -59,6 +60,7 @@ def scripted(steps, message="Đã ghi nhận.", clarification=None, inspect=None
 async def setup(db, requirements=None, questions=None):
     db.add(ChatSession(id="agent-chat", user_id=OWNER.user_id, title="UC5"))
     await db.commit()
+    await seed_historical_v1(db, OWNER, "agent-chat")
     service = UC5Service(db, OWNER)
     current = await service.initialize("agent-chat")
     for field, value in (requirements or {}).items():

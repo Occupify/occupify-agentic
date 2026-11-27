@@ -32,11 +32,9 @@ from app.core.errors import (
     ChatBusyError,
     ChatPersistenceError,
     FileInvalidError,
-    SessionNotFoundError,
 )
 from app.core.logging import log_context, log_step
 from app.core.security import CurrentUser
-from app.db.models import UC5RequirementSession
 from app.db.repositories.chat import ChatRepository
 from app.db.repositories.documents import DocumentRepository
 from app.db.repositories.project_requirements import UC5ConcurrentUpdate
@@ -55,6 +53,7 @@ from app.features.chat.schemas import (
     ChatReplyData,
     TokenUsage,
 )
+from app.features.project_drafts.routing import SessionWorkflowResolver, WorkflowKind
 from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.memory.service import MemoryService
 from app.privacy.gate import clean
@@ -89,8 +88,8 @@ class ChatService:
         self.doc_repo = DocumentRepository(db)
         self.settings = get_settings()
 
-    async def _has_uc5(self, session_id: str) -> bool:
-        return await self.db.get(UC5RequirementSession, session_id) is not None
+    async def _workflow_kind(self, user: CurrentUser, session_id: str) -> WorkflowKind:
+        return await SessionWorkflowResolver(self.db, user.user_id).resolve(session_id)
 
     async def _route_turn(
         self,
@@ -102,9 +101,8 @@ class ChatService:
         # Routing is a proposal, never an authorization or workflow mutation.
         if not user.user_id:
             raise AppError(401, "An authenticated user is required.", "UNAUTHORIZED")
-        if not await self.chat_repo.get_session(session_id, user.user_id):
-            raise SessionNotFoundError()
-        existing = await self._has_uc5(session_id)
+        kind = await self._workflow_kind(user, session_id)
+        existing = kind in {WorkflowKind.LEGACY, WorkflowKind.DRAFT}
         if existing:
             decision = IntentDecision(intent=ChatIntent.UC5)
             result = RoutingResult(decision)
@@ -157,6 +155,18 @@ class ChatService:
         if route.decision.intent == ChatIntent.AMBIGUOUS:
             return route.decision.clarification, "chat-intent-router"
         if route.decision.intent == ChatIntent.UC5:
+            kind = await self._workflow_kind(deps.user, deps.session_id)
+            if kind != WorkflowKind.LEGACY:
+                if kind == WorkflowKind.UNMARKED and self.settings.UC5_V2_ENROLLMENT_ENABLED:
+                    return (
+                        "Please start a new chat to use Project Draft V2. This historical session cannot be upgraded.",
+                        "uc5-v2-unavailable",
+                    )
+                # M2 has no Agent V2. Eligibility is not a saved Draft or success.
+                return (
+                    "Project Draft V2 is not available yet. This turn saved no new Draft facts; existing data is preserved.",
+                    "uc5-v2-unavailable",
+                )
             try:
                 deps.run_id = deps.run_id or str(uuid.uuid4())
                 orchestrator = UC5Orchestrator(self.db, deps.user, deps.session_id)
@@ -210,9 +220,7 @@ class ChatService:
         new_session = False
         lock_token: datetime | None = None
         if session_id:
-            chat_sess = await self.chat_repo.get_session(session_id, user.user_id)
-            if not chat_sess:
-                raise SessionNotFoundError()
+            await self._workflow_kind(user, session_id)
             lock_token = await self.chat_repo.mark_busy(session_id, user.user_id)
             if not lock_token:
                 raise ChatBusyError()
@@ -285,7 +293,16 @@ class ChatService:
             # 5. Create new session only after validation, extraction, and cleaning succeed (F-24)
             if not session_id:
                 title = cleaned_message[:60].strip() or "New Chat"
-                chat_sess = await self.chat_repo.create_session(user.user_id, title)
+                generation = (
+                    2
+                    if self.settings.UC5_V2_ENROLLMENT_ENABLED
+                    and user.user_id
+                    and user.role in {"USER", "ROLE_USER"}
+                    else None
+                )
+                chat_sess = await self.chat_repo.create_session(
+                    user.user_id, title, uc5_generation=generation
+                )
                 session_id = chat_sess.id
                 new_session = True
                 lock_token = await self.chat_repo.mark_busy(session_id, user.user_id)
@@ -363,8 +380,13 @@ class ChatService:
     ) -> ChatReplyData:
         # Idempotency check (F-17)
         if session_id and client_message_id:
-            existing_user_msg = await self.chat_repo.get_by_client_message_id(
-                session_id, client_message_id
+            kind = await self._workflow_kind(user, session_id)
+            # V2 replay must eventually use Draft receipts, never the general
+            # ChatMessage cache. M2 routes it to the unavailable skeleton.
+            existing_user_msg = (
+                await self.chat_repo.get_by_client_message_id(session_id, client_message_id)
+                if kind != WorkflowKind.DRAFT
+                else None
             )
             if existing_user_msg:
                 messages, _ = await self.chat_repo.get_messages(session_id, user.user_id, 1, 100)
@@ -533,8 +555,15 @@ class ChatService:
     ) -> AsyncIterator[str]:
         # Idempotency check for streaming path (F-17)
         if session_id and client_message_id:
-            existing_user_msg = await self.chat_repo.get_by_client_message_id(
-                session_id, client_message_id
+            try:
+                kind = await self._workflow_kind(user, session_id)
+            except AppError as exc:
+                yield f"event: error\ndata: {json.dumps({'errorCode': exc.error_code, 'message': exc.message})}\n\n"
+                return
+            existing_user_msg = (
+                await self.chat_repo.get_by_client_message_id(session_id, client_message_id)
+                if kind != WorkflowKind.DRAFT
+                else None
             )
             if existing_user_msg:
                 messages, _ = await self.chat_repo.get_messages(session_id, user.user_id, 1, 100)

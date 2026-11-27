@@ -27,6 +27,8 @@ class Settings(BaseSettings):
 
     UC5_MAX_REQUESTS_PER_TURN: int = Field(default=8, ge=1)
     UC5_MAX_TOOL_CALLS_PER_TURN: int = Field(default=20, ge=1)
+    # Server-only enrollment. Keep OFF through M2 audit/integration gates.
+    UC5_V2_ENROLLMENT_ENABLED: bool = False
 
     # Chat
     CHAT_MAX_MESSAGE_CHARS: int = 20000

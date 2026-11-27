@@ -13,6 +13,7 @@ from app.core.errors import AppError
 from app.core.security import CurrentUser
 from app.db.models import ChatMessage
 from app.features.chat.service import ChatService
+from app.features.project_drafts.routing import WorkflowKind
 
 
 @pytest.fixture
@@ -21,7 +22,7 @@ def uc5_chat(monkeypatch):
     service._prepare_turn = AsyncMock(
         return_value=("chat-session", True, "idea", [], [], datetime.now(UTC), [], [])
     )
-    service._has_uc5 = AsyncMock(return_value=True)
+    service._workflow_kind = AsyncMock(return_value=WorkflowKind.LEGACY)
     service.chat_repo.get_session = AsyncMock(return_value=object())
     service.chat_repo.clear_busy = AsyncMock()
     handler = AsyncMock(return_value="What is your budget?")

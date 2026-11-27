@@ -91,6 +91,9 @@ async def evaluate(db, scenario, previous):
     session_id = ("old-" if previous else "new-") + scenario["name"]
     db.add(ChatSession(id=session_id, user_id=user.user_id, title=scenario["name"]))
     await db.commit()
+    from evals.uc5.legacy_fixture import seed_historical_v1
+
+    await seed_historical_v1(db, user, session_id)
     service = UC5Service(db, user)
     current = await service.initialize(session_id)
     for field, value in scenario.get("facts", {}).items():
@@ -257,6 +260,7 @@ async def compare():
         engine = create_async_engine(f"sqlite+aiosqlite:///{directory}/comparison.db")
         names = [
             "chat_sessions",
+            "project_drafts",
             "chat_messages",
             "task_checkpoints",
             "uc5_requirement_sessions",

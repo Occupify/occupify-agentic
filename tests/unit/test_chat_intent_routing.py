@@ -25,6 +25,7 @@ from app.features.chat.intent_router import (
     intent_agent,
 )
 from app.features.chat.service import ChatService
+from app.features.project_drafts.routing import WorkflowKind
 
 CASES = [
     ("Tôi cần một website bán hàng có giỏ hàng và thanh toán VNPay.", "uc5"),
@@ -145,7 +146,7 @@ def routing_service(monkeypatch):
     service = ChatService(MagicMock())
     service.chat_repo.get_session = AsyncMock(return_value=object())
     service.chat_repo.get_recent_messages = AsyncMock(return_value=[])
-    service._has_uc5 = AsyncMock(return_value=False)
+    service._workflow_kind = AsyncMock(return_value=WorkflowKind.UNMARKED)
     classifier = AsyncMock(return_value=RoutingResult(IntentDecision(intent=ChatIntent.GENERAL)))
     monkeypatch.setattr("app.features.chat.service.classify_intent", classifier)
     return service, classifier
@@ -154,7 +155,7 @@ def routing_service(monkeypatch):
 @pytest.mark.parametrize("answer", ["Có", "yes", "Vue", "Bỏ qua", "hi"])
 async def test_existing_uc5_bypasses_classification_for_short_answers(routing_service, answer):
     service, classifier = routing_service
-    service._has_uc5.return_value = True
+    service._workflow_kind.return_value = WorkflowKind.LEGACY
     result = await service._route_turn(CurrentUser(user_id="owner"), "session", answer, [])
     assert result.decision.intent == ChatIntent.UC5
     classifier.assert_not_awaited()
@@ -163,17 +164,16 @@ async def test_existing_uc5_bypasses_classification_for_short_answers(routing_se
 
 async def test_foreign_session_is_rejected_before_routing(routing_service):
     service, classifier = routing_service
-    service.chat_repo.get_session.return_value = None
+    service._workflow_kind.side_effect = SessionNotFoundError()
     with pytest.raises(SessionNotFoundError):
         await service._route_turn(CurrentUser(user_id="stranger"), "session", "yes", [])
     classifier.assert_not_awaited()
-    service._has_uc5.assert_not_awaited()
 
 
 @pytest.mark.parametrize("existing", [False, True])
 async def test_classification_cannot_grant_uc5_role(routing_service, existing):
     service, classifier = routing_service
-    service._has_uc5.return_value = existing
+    service._workflow_kind.return_value = WorkflowKind.LEGACY if existing else WorkflowKind.UNMARKED
     classifier.return_value = RoutingResult(IntentDecision(intent=ChatIntent.UC5))
     with pytest.raises(AppError) as rejected:
         await service._route_turn(CurrentUser(user_id="admin", role="ADMIN"), "session", "idea", [])
@@ -269,9 +269,9 @@ async def test_chat_dispatches_semantic_routes_consistently(
         await service.send_message(CurrentUser(user_id="owner"), message)
     assert len(persisted) == 1
     if intent == "uc5":
-        assert persisted[0]["assistant_display_text"] == "UC5 question"
+        assert "not available" in persisted[0]["assistant_display_text"]
         assert not regular_calls
-        workflow.assert_awaited_once_with(message)
+        workflow.assert_not_awaited()
     elif intent == "ambiguous":
         assert persisted[0]["assistant_display_text"] == question
         assert persisted[0]["user_model_messages"]

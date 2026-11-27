@@ -1,0 +1,338 @@
+"""Owned, request-scoped transactions for UC5 V2; no LLM or Core side effects.
+
+The repository owns commit/rollback, like legacy UC5. Do not pass a session with
+unrelated pending writes. Parent CAS serializes bootstrap; child CAS serializes
+facts/history/checkpoint/receipt. Never rebase a stale business decision.
+"""
+
+import re
+import uuid
+from dataclasses import dataclass
+
+from pydantic import ValidationError
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.errors import AppError
+from app.core.logging import log_step
+from app.core.security import CurrentUser
+from app.db.models import (
+    ChatSession,
+    ProjectDraft,
+    ProjectDraftChange,
+    ProjectDraftTurnReceipt,
+    UC5RequirementSession,
+    utc_now,
+)
+from app.features.project_drafts.domain import DraftWorkflow
+from app.features.project_drafts.routing import (
+    DraftConflict,
+    DraftUnavailable,
+    SessionWorkflowResolver,
+    WorkflowKind,
+)
+from app.features.project_drafts.schemas import DraftState, FactCandidate
+from app.state.schemas import TaskStateUpdate
+from app.state.task_progress import TaskProgressManager
+
+
+@dataclass(frozen=True)
+class DraftOutcome:
+    state: DraftState
+    receipt_id: str
+    committed_revision: int
+    replayed: bool = False
+
+
+def _request_key(client_id: str | None, digest: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise AppError(400, "A SHA256 input digest is required", "UC5_V2_INPUT_DIGEST")
+    if client_id is not None and (not client_id or len(client_id) > 64):
+        raise AppError(400, "Invalid client message identity", "UC5_V2_REQUEST_ID")
+    return "client:" + client_id if client_id is not None else "internal:" + str(uuid.uuid4())
+
+
+def _contention(exc: OperationalError) -> bool:
+    code = getattr(exc.orig, "sqlite_errorcode", 0)
+    return (isinstance(code, int) and code & 255 in {5, 6}) or getattr(
+        exc.orig, "sqlstate", None
+    ) in {"40001", "40P01", "55P03"}
+
+
+class ProjectDraftRepository:
+    def __init__(self, db: AsyncSession, user: CurrentUser):
+        if not user.user_id or user.role not in {"USER", "ROLE_USER"}:
+            raise AppError(403, "An authenticated Occupify user is required", "USER_REQUIRED")
+        self.db = db
+        self.user_id = user.user_id
+        self.resolver = SessionWorkflowResolver(db, self.user_id)
+
+    async def get(self, session_id: str) -> DraftState:
+        if await self.resolver.resolve(session_id) != WorkflowKind.DRAFT:
+            raise DraftConflict("This session has no bound Project Draft")
+        row = (
+            await self.db.execute(
+                select(ProjectDraft)
+                .where(ProjectDraft.session_id == session_id, ProjectDraft.owner_id == self.user_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        try:
+            state = DraftState.model_validate(row.state)
+        except ValidationError as exc:
+            raise DraftConflict(
+                "Persisted Draft schema is inconsistent; reload before proceeding"
+            ) from exc
+        if (
+            state.owner_id != self.user_id
+            or state.session_id != session_id
+            or state.draft_id != row.draft_id
+            or state.revision != row.revision
+        ):
+            raise DraftConflict("Draft state identity/revision mismatch")
+        return state
+
+    async def _receipt(self, draft_id: str, key: str) -> ProjectDraftTurnReceipt | None:
+        return (
+            await self.db.execute(
+                select(ProjectDraftTurnReceipt)
+                .where(
+                    ProjectDraftTurnReceipt.draft_id == draft_id,
+                    ProjectDraftTurnReceipt.request_key == key,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+
+    @staticmethod
+    def _replay(state: DraftState, receipt: ProjectDraftTurnReceipt, digest: str) -> DraftOutcome:
+        if receipt.input_digest != digest:
+            raise DraftConflict("Request identity was already used for different input")
+        if receipt.execution_status == "IN_PROGRESS":
+            raise DraftConflict("Request is in progress; reload before retrying")
+        return DraftOutcome(state, receipt.id, receipt.revision_after, replayed=True)
+
+    async def receipt(self, session_id: str, client_id: str) -> ProjectDraftTurnReceipt | None:
+        state = await self.get(session_id)
+        return await self._receipt(state.draft_id, "client:" + client_id)
+
+    async def _checkpoint(self, state: DraftState) -> None:
+        await TaskProgressManager(self.db).update_and_checkpoint(
+            session_id=state.session_id,
+            user_id=self.user_id,
+            task_type="project_draft_v2",
+            initial_goal="Project Draft",
+            update=TaskStateUpdate(
+                stage=state.stage,
+                pending_steps=["Complete required facts"]
+                if state.missing_required
+                else ["Prepare description"],
+                next_action="Collect facts"
+                if state.missing_required
+                else "Description unavailable in M2",
+            ),
+            commit=False,
+        )
+
+    def _add_receipt(
+        self,
+        state: DraftState,
+        key: str,
+        digest: str,
+        receipt_id: str,
+        before: int,
+        changes: list[dict],
+    ) -> ProjectDraftTurnReceipt:
+        receipt = ProjectDraftTurnReceipt(
+            id=receipt_id,
+            draft_id=state.draft_id,
+            request_key=key,
+            input_digest=digest,
+            execution_status="COMMITTED",
+            revision_before=before,
+            revision_after=state.revision,
+            outcome_metadata={
+                "changed_fields": [c["field_id"] for c in changes if "after" in c],
+                "issue_codes": [c["issue"]["code"] for c in changes if "issue" in c],
+            },
+        )
+        self.db.add(receipt)
+        return receipt
+
+    async def _recover_race(self, session_id: str, key: str, digest: str) -> DraftOutcome:
+        # Fresh transaction after rollback; metadata/ownership always revalidated.
+        state = await self.get(session_id)
+        receipt = await self._receipt(state.draft_id, key)
+        if receipt:
+            return self._replay(state, receipt, digest)
+        raise DraftConflict()
+
+    async def bootstrap(
+        self, session_id: str, *, client_message_id: str | None, input_digest: str
+    ) -> DraftOutcome:
+        key = _request_key(client_message_id, input_digest)
+        try:
+            kind = await self.resolver.resolve(session_id)
+            if kind == WorkflowKind.DRAFT:
+                return await self._recover_race(session_id, key, input_digest)
+            if kind != WorkflowKind.ELIGIBLE:
+                raise DraftConflict("Only a persisted server-enrolled session can start V2")
+            if not get_settings().UC5_V2_ENROLLMENT_ENABLED:
+                raise DraftUnavailable()
+            cas = await self.db.execute(
+                update(ChatSession)
+                .where(
+                    ChatSession.id == session_id,
+                    ChatSession.user_id == self.user_id,
+                    ChatSession.uc5_generation == 2,
+                    ChatSession.uc5_binding.is_(None),
+                )
+                .values(uc5_binding="project_draft_v2")
+                .execution_options(synchronize_session=False)
+            )
+            if cas.rowcount != 1:
+                raise DraftConflict()
+            legacy = await self.db.scalar(
+                select(UC5RequirementSession.session_id).where(
+                    UC5RequirementSession.session_id == session_id
+                )
+            )
+            draft = await self.db.scalar(
+                select(ProjectDraft.draft_id).where(ProjectDraft.session_id == session_id)
+            )
+            if legacy or draft:
+                raise DraftConflict()
+            state = DraftState.new(str(uuid.uuid4()), session_id, self.user_id)
+            receipt_id = str(uuid.uuid4())
+            self.db.add(
+                ProjectDraft(
+                    draft_id=state.draft_id,
+                    session_id=session_id,
+                    owner_id=self.user_id,
+                    schema_version=2,
+                    revision=1,
+                    state=state.model_dump(mode="json"),
+                )
+            )
+            await self.db.flush()
+            self.db.add(
+                ProjectDraftChange(
+                    draft_id=state.draft_id,
+                    revision=1,
+                    operation="initialize",
+                    actor_id=self.user_id,
+                    receipt_id=receipt_id,
+                    changes=[],
+                )
+            )
+            self._add_receipt(state, key, input_digest, receipt_id, 0, [])
+            await self._checkpoint(state)
+            await self.db.commit()
+            log_step(
+                "uc5_v2.mutation_committed",
+                operation="initialize",
+                revision_before=0,
+                revision_after=1,
+            )
+            return DraftOutcome(state, receipt_id, 1)
+        except (IntegrityError, OperationalError) as exc:
+            await self.db.rollback()
+            if isinstance(exc, OperationalError) and not _contention(exc):
+                raise
+            return await self._recover_race(session_id, key, input_digest)
+        except DraftConflict:
+            await self.db.rollback()
+            # A CAS loser may replay only its exact committed request. An unbound,
+            # orphan or conflicting session is never initialized as "recovery".
+            if await self.resolver.resolve(session_id) == WorkflowKind.DRAFT:
+                return await self._recover_race(session_id, key, input_digest)
+            raise
+        except BaseException:
+            await self.db.rollback()
+            raise
+
+    async def apply(
+        self,
+        session_id: str,
+        expected_revision: int,
+        candidates: list[FactCandidate],
+        *,
+        client_message_id: str | None,
+        input_digest: str,
+    ) -> DraftOutcome:
+        key = _request_key(client_message_id, input_digest)
+        try:
+            current = await self.get(session_id)
+            old_receipt = await self._receipt(current.draft_id, key)
+            if old_receipt:
+                return self._replay(current, old_receipt, input_digest)
+            if current.revision != expected_revision:
+                raise DraftConflict()
+            receipt_id = str(uuid.uuid4())
+            workflow = DraftWorkflow(current)
+            workflow.apply(candidates, receipt_id=receipt_id, actor_id=self.user_id)
+            state = workflow.state
+            # Even no-op requests participate in CAS to avoid stale receipt claims.
+            cas = await self.db.execute(
+                update(ProjectDraft)
+                .where(
+                    ProjectDraft.draft_id == current.draft_id,
+                    ProjectDraft.owner_id == self.user_id,
+                    ProjectDraft.revision == expected_revision,
+                    ProjectDraft.schema_version == 2,
+                )
+                .values(
+                    state=state.model_dump(mode="json"),
+                    revision=state.revision,
+                    updated_at=utc_now(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if cas.rowcount != 1:
+                raise DraftConflict()
+            if workflow.changes:
+                self.db.add(
+                    ProjectDraftChange(
+                        draft_id=state.draft_id,
+                        revision=state.revision,
+                        operation="fact_batch",
+                        actor_id=self.user_id,
+                        receipt_id=receipt_id,
+                        changes=workflow.changes,
+                    )
+                )
+                await self._checkpoint(state)
+            self._add_receipt(
+                state, key, input_digest, receipt_id, current.revision, workflow.changes
+            )
+            await self.db.commit()
+            log_step(
+                "uc5_v2.mutation_committed",
+                operation="fact_batch",
+                revision_before=current.revision,
+                revision_after=state.revision,
+                change_count=len(workflow.changes),
+            )
+            return DraftOutcome(state, receipt_id, state.revision)
+        except (IntegrityError, OperationalError) as exc:
+            await self.db.rollback()
+            if isinstance(exc, OperationalError) and not _contention(exc):
+                raise
+            return await self._recover_race(session_id, key, input_digest)
+        except BaseException:
+            await self.db.rollback()
+            raise
+
+    async def history(self, session_id: str) -> list[ProjectDraftChange]:
+        state = await self.get(session_id)
+        return list(
+            (
+                await self.db.scalars(
+                    select(ProjectDraftChange)
+                    .where(ProjectDraftChange.draft_id == state.draft_id)
+                    .order_by(ProjectDraftChange.revision)
+                )
+            ).all()
+        )
