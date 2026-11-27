@@ -137,6 +137,9 @@ class Suggestion(Contract):
     status: Literal["PROPOSED", "ACCEPTED", "REJECTED", "SUPERSEDED"] = "PROPOSED"
     input_revision: int = Field(ge=1)
     display_message_id: str | None = None
+    choice_batch_id: str | None = None
+    label: Literal["A", "B", "C"] | None = None
+    rationale: str = ""
 
 
 class DescriptionCandidate(Contract):

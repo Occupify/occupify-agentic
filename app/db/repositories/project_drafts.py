@@ -19,6 +19,7 @@ from app.core.errors import AppError
 from app.core.logging import log_step
 from app.core.security import CurrentUser
 from app.db.models import (
+    ChatMessage,
     ChatSession,
     ProjectDraft,
     ProjectDraftChange,
@@ -336,3 +337,207 @@ class ProjectDraftRepository:
                 )
             ).all()
         )
+
+    async def conversation_receipt(
+        self, session_id: str, client_id: str | None, digest: str
+    ) -> ProjectDraftTurnReceipt | None:
+        state = await self.get(session_id)
+        if client_id is None:
+            return None
+        receipt = await self._receipt(state.draft_id, _request_key(client_id, digest))
+        if receipt and receipt.input_digest != digest:
+            raise DraftConflict("Request identity was already used for different input")
+        if receipt is None and await self.db.scalar(
+            select(ChatMessage.id)
+            .where(
+                ChatMessage.session_id == session_id,
+                ChatMessage.user_id == self.user_id,
+                ChatMessage.role == "user",
+                ChatMessage.client_message_id == client_id,
+            )
+            .limit(1)
+        ):
+            raise DraftConflict("Existing chat identity has no authoritative Draft receipt")
+        return receipt
+
+    async def asked_fields(self, session_id: str) -> set[str]:
+        state = await self.get(session_id)
+        rows = await self.db.scalars(
+            select(ProjectDraftTurnReceipt)
+            .where(
+                ProjectDraftTurnReceipt.draft_id == state.draft_id,
+                ProjectDraftTurnReceipt.revision_after == state.revision,
+            )
+            .order_by(ProjectDraftTurnReceipt.created_at.desc())
+            .limit(8)
+        )
+        return {f for row in rows for f in row.outcome_metadata.get("asked_fields", [])}
+
+    async def choice_display_verified(self, session_id: str, choices: list) -> bool:
+        import hashlib
+
+        state = await self.get(session_id)
+        if not choices:
+            return False
+        rows = await self.db.scalars(
+            select(ProjectDraftTurnReceipt).where(
+                ProjectDraftTurnReceipt.draft_id == state.draft_id,
+                ProjectDraftTurnReceipt.message_id == choices[0].display_message_id,
+                ProjectDraftTurnReceipt.execution_status == "DELIVERED",
+            )
+        )
+        for row in rows:
+            if row.outcome_metadata.get("batch_id") != choices[0].choice_batch_id:
+                continue
+            message = await self.db.scalar(
+                select(ChatMessage).where(
+                    ChatMessage.id == row.message_id,
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.user_id == self.user_id,
+                    ChatMessage.role == "assistant",
+                    ChatMessage.status == "complete",
+                )
+            )
+            if (
+                message
+                and hashlib.sha256(message.display_text.encode()).hexdigest() == row.render_hash
+            ):
+                return True
+        return False
+
+    async def commit_conversation(
+        self,
+        before: DraftState,
+        state: DraftState,
+        changes: list[dict],
+        receipt_id: str,
+        client_id: str | None,
+        digest: str,
+        metadata: dict,
+    ) -> ProjectDraftTurnReceipt:
+        key = _request_key(client_id, digest)
+        try:
+            current = await self.get(before.session_id)
+            old = await self._receipt(current.draft_id, key)
+            if old:
+                self._replay(current, old, digest)
+                return old
+            if current.revision != before.revision or state.revision != before.revision + bool(
+                changes
+            ):
+                raise DraftConflict()
+            if (state.draft_id, state.session_id, state.owner_id) != (
+                current.draft_id,
+                current.session_id,
+                self.user_id,
+            ):
+                raise DraftConflict()
+            state = DraftState.model_validate(state.model_dump(mode="json"))
+            cas = await self.db.execute(
+                update(ProjectDraft)
+                .where(
+                    ProjectDraft.draft_id == state.draft_id,
+                    ProjectDraft.owner_id == self.user_id,
+                    ProjectDraft.revision == before.revision,
+                )
+                .values(
+                    state=state.model_dump(mode="json"),
+                    revision=state.revision,
+                    updated_at=utc_now(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if cas.rowcount != 1:
+                raise DraftConflict()
+            if changes:
+                self.db.add(
+                    ProjectDraftChange(
+                        draft_id=state.draft_id,
+                        revision=state.revision,
+                        operation="conversation",
+                        actor_id=self.user_id,
+                        receipt_id=receipt_id,
+                        changes=changes,
+                    )
+                )
+                await self._checkpoint(state)
+            row = ProjectDraftTurnReceipt(
+                id=receipt_id,
+                draft_id=state.draft_id,
+                request_key=key,
+                input_digest=digest,
+                execution_status="COMMITTED",
+                revision_before=before.revision,
+                revision_after=state.revision,
+                outcome_metadata=metadata,
+            )
+            self.db.add(row)
+            await self.db.commit()
+            log_step(
+                "uc5_v2.mutation_committed",
+                operation="conversation",
+                revision_before=before.revision,
+                revision_after=state.revision,
+                change_count=len(changes),
+            )
+            return row
+        except BaseException:
+            await self.db.rollback()
+            raise
+
+    async def deliver_conversation(self, session_id: str, receipt_id: str, message_id: str) -> None:
+        import hashlib
+
+        try:
+            state = await self.get(session_id)
+            receipt = await self.db.get(ProjectDraftTurnReceipt, receipt_id, populate_existing=True)
+            if not receipt or receipt.draft_id != state.draft_id:
+                raise DraftConflict()
+            message = await self.db.scalar(
+                select(ChatMessage).where(
+                    ChatMessage.id == message_id,
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.user_id == self.user_id,
+                    ChatMessage.role == "assistant",
+                    ChatMessage.status == "complete",
+                )
+            )
+            if not message or message.run_id != receipt.outcome_metadata.get("run_id"):
+                raise DraftConflict()
+            expected = receipt.outcome_metadata.get("pending_reply")
+            actual_hash = hashlib.sha256(message.display_text.encode()).hexdigest()
+            if expected is not None and expected != message.display_text:
+                raise DraftConflict()
+            if expected is None and receipt.render_hash != actual_hash:
+                raise DraftConflict()
+            batch = receipt.outcome_metadata.get("batch_id")
+            if batch and state.revision == receipt.revision_after:
+                data = state.model_dump(mode="json")
+                for option in data["suggestions"]:
+                    if option.get("choice_batch_id") == batch:
+                        option["display_message_id"] = message.id
+                updated = DraftState.model_validate(data)
+                cas = await self.db.execute(
+                    update(ProjectDraft)
+                    .where(
+                        ProjectDraft.draft_id == state.draft_id,
+                        ProjectDraft.owner_id == self.user_id,
+                        ProjectDraft.revision == state.revision,
+                    )
+                    .values(state=updated.model_dump(mode="json"))
+                    .execution_options(synchronize_session=False)
+                )
+                if cas.rowcount != 1:
+                    raise DraftConflict()
+            receipt.message_id = message.id
+            receipt.render_hash = actual_hash
+            receipt.execution_status = "DELIVERED"
+            receipt.outcome_metadata = {
+                k: v
+                for k, v in receipt.outcome_metadata.items()
+                if k not in {"pending_reply", "cleaned_message"}
+            }
+            await self.db.commit()
+        except BaseException:
+            await self.db.rollback()
+            raise

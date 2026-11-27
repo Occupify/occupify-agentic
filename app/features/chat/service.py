@@ -57,6 +57,7 @@ from app.features.chat.schemas import (
     ChatReplyData,
     TokenUsage,
 )
+from app.features.project_drafts.orchestrator import DraftChatResult, ProjectDraftOrchestrator
 from app.features.project_drafts.routing import SessionWorkflowResolver, WorkflowKind
 from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.memory.service import MemoryService
@@ -109,7 +110,10 @@ class ChatService:
         if session_id:
             # Persisted marker alone selects V2 scope, even when enrollment is
             # now OFF. Metadata/history/absence of rows never enroll a session.
-            scoped = await self._workflow_kind(user, session_id) == WorkflowKind.ELIGIBLE
+            scoped = await self._workflow_kind(user, session_id) in {
+                WorkflowKind.ELIGIBLE,
+                WorkflowKind.DRAFT,
+            }
         else:
             # Precompute only for the trusted new-session INSERT path; this does
             # not create a marker or grant workflow/affinity by itself.
@@ -218,13 +222,29 @@ class ChatService:
         return RoutingResult(decision, result.tokens_in, result.tokens_out)
 
     async def _direct_routed_reply(
-        self, route: RoutingResult, deps: AgentDeps, message: str
-    ) -> tuple[str, str] | None:
+        self,
+        route: RoutingResult,
+        deps: AgentDeps,
+        message: str,
+        *,
+        client_message_id: str | None = None,
+        input_digest: str | None = None,
+        persisted_attachments: list | None = None,
+    ) -> tuple[str, str] | DraftChatResult | None:
         # UC2 and general chat share the existing agent and its tool selection.
         if route.decision.intent == ChatIntent.AMBIGUOUS:
             return route.decision.clarification, "chat-intent-router"
         if route.decision.intent == ChatIntent.UC5:
             kind = await self._workflow_kind(deps.user, deps.session_id)
+            if kind == WorkflowKind.DRAFT or (
+                kind == WorkflowKind.ELIGIBLE and self.settings.UC5_V2_ENROLLMENT_ENABLED
+            ):
+                return await ProjectDraftOrchestrator(self.db, deps.user, deps.session_id).handle(
+                    message,
+                    client_message_id=client_message_id,
+                    input_digest=input_digest,
+                    attachments=persisted_attachments,
+                )
             if kind != WorkflowKind.LEGACY:
                 if kind == WorkflowKind.UNMARKED and self.settings.UC5_V2_ENROLLMENT_ENABLED:
                     return (
@@ -503,7 +523,27 @@ class ChatService:
             route = await self._route_turn(user, active_session_id, message, attachments_info)
             deps.pipeline_tokens_in += route.tokens_in
             deps.pipeline_tokens_out += route.tokens_out
-            direct_reply = await self._direct_routed_reply(route, deps, message)
+            direct_reply = await self._direct_routed_reply(
+                route,
+                deps,
+                message,
+                client_message_id=client_message_id,
+                input_digest=digest,
+                persisted_attachments=persisted_attachments,
+            )
+            if isinstance(direct_reply, DraftChatResult):
+                return ChatReplyData(
+                    sessionId=active_session_id,
+                    newSession=new_session,
+                    messageId=direct_reply.message_id,
+                    reply=direct_reply.reply,
+                    attachments=attachments_info,
+                    model=direct_reply.model,
+                    usage=TokenUsage(
+                        tokensIn=direct_reply.tokens_in, tokensOut=direct_reply.tokens_out
+                    ),
+                    state=direct_reply.state,
+                )
             if direct_reply is not None:
                 final_reply, model = direct_reply
                 message_run_id = deps.run_id if model == "uc5-agent" else str(uuid.uuid4())
@@ -688,7 +728,19 @@ class ChatService:
             route = await self._route_turn(user, active_session_id, message, attachments_info)
             deps.pipeline_tokens_in += route.tokens_in
             deps.pipeline_tokens_out += route.tokens_out
-            direct_reply = await self._direct_routed_reply(route, deps, message)
+            direct_reply = await self._direct_routed_reply(
+                route,
+                deps,
+                message,
+                client_message_id=client_message_id,
+                input_digest=digest,
+                persisted_attachments=persisted_attachments,
+            )
+            if isinstance(direct_reply, DraftChatResult):
+                yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': direct_reply.message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"
+                yield f"event: delta\ndata: {json.dumps({'text': direct_reply.reply})}\n\n"
+                yield f"event: done\ndata: {json.dumps({'model': direct_reply.model, 'usage': {'tokensIn': direct_reply.tokens_in, 'tokensOut': direct_reply.tokens_out}, 'state': direct_reply.state})}\n\n"
+                return
             if direct_reply is not None:
                 final_reply, model = direct_reply
                 message_run_id = deps.run_id if model == "uc5-agent" else str(uuid.uuid4())

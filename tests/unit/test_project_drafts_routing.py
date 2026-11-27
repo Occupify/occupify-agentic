@@ -10,31 +10,39 @@ from app.db.models import ChatSession
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
-async def test_trusted_new_session_enrollment_without_v1_or_draft(
+async def test_trusted_new_session_enrollment_bootstraps_only_enabled_uc5(
     client, test_db, monkeypatch, stream, enabled
 ):
+    from pydantic_ai.models.test import TestModel
+
     from app.core.config import get_settings
     from app.db.models import ProjectDraft, UC5RequirementSession
     from app.features.chat.intent_router import ChatIntent, IntentDecision, RoutingResult
+    from app.features.project_drafts.agent import draft_agent
 
     monkeypatch.setattr(get_settings(), "UC5_V2_ENROLLMENT_ENABLED", enabled)
     monkeypatch.setattr(
         "app.features.chat.service.classify_intent",
         AsyncMock(return_value=RoutingResult(IntentDecision(intent=ChatIntent.UC5))),
     )
-    response = await client.post(
-        f"/ai/chat/messages?stream={str(stream).lower()}",
-        data={"message": "Create a Project Draft", "uc5_generation": "2"},
-    )
+    with draft_agent.override(
+        model=TestModel(call_tools=[], custom_output_args={"mode": "progress"})
+    ):
+        response = await client.post(
+            f"/ai/chat/messages?stream={str(stream).lower()}",
+            data={"message": "Create a Project Draft", "uc5_generation": "2"},
+        )
     assert response.status_code == 200
     rows = (await test_db.scalars(select(ChatSession))).all()
     assert len(rows) == 1
     assert rows[0].uc5_generation == (2 if enabled else None)
-    assert rows[0].uc5_binding is None
-    assert not (await test_db.scalars(select(ProjectDraft))).all()
+    assert rows[0].uc5_binding == ("project_draft_v2" if enabled else None)
+    assert len((await test_db.scalars(select(ProjectDraft))).all()) == int(enabled)
     assert not (await test_db.scalars(select(UC5RequirementSession))).all()
-    assert "not available" in response.text.lower()
-    if not enabled:
+    if enabled:
+        assert "COLLECTING" in response.text and "not available" not in response.text.lower()
+    else:
+        assert "not available" in response.text.lower()
         assert "new chat" not in response.text.lower()
 
 
@@ -232,7 +240,7 @@ async def test_conflicting_metadata_blocks_cached_success_before_delivery(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_bound_v2_skeleton_does_not_classify_or_replay_general_cache(
+async def test_bound_v2_rejects_generic_cache_without_authoritative_draft_receipt(
     client, test_db, mock_user, monkeypatch, stream
 ):
     from app.db.models import ProjectDraft
@@ -270,12 +278,14 @@ async def test_bound_v2_skeleton_does_not_classify_or_replay_general_cache(
 
     monkeypatch.setattr("app.features.chat.service.classify_intent", forbidden)
     monkeypatch.setattr("app.features.chat.service.UC5Orchestrator.handle", forbidden)
+    monkeypatch.setattr("app.features.project_drafts.orchestrator.draft_agent.run", forbidden)
     response = await client.post(
         f"/ai/chat/messages?stream={str(stream).lower()}",
         data={"sessionId": "bound", "clientMessageId": "old", "message": "old"},
     )
-    assert response.status_code == 200
-    assert "not available" in response.text
+    assert response.status_code == (200 if stream else 409)
+    assert "UC5_V2_CONFLICT" in response.text
+    assert "event: delta" not in response.text
     assert "Old unverified success" not in response.text
     await test_db.refresh(await test_db.get(ProjectDraft, "bound-draft"))
     assert (await test_db.get(ProjectDraft, "bound-draft")).state == state.model_dump(mode="json")
