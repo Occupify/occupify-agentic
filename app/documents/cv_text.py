@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import re
+import threading
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -94,6 +95,13 @@ def gate_cv_text(raw_text: str, user: Any = None) -> CvText:
 
 
 _mem_cv_cache: dict[str, CvText] = {}
+# PDFium (pypdfium2) is not thread-safe; serialize C-extension calls across worker threads.
+_PDFIUM_LOCK = threading.Lock()
+
+
+def _extract_pdf_text_locked(pdf_bytes: bytes):
+    with _PDFIUM_LOCK:
+        return extract_pdf_text(pdf_bytes)
 
 
 def _cache_key(sha256_hash: str) -> str:
@@ -162,7 +170,7 @@ async def prepare_cv_text(
     if cached is not None:
         return cached
 
-    raw_text, _, _ = await asyncio.to_thread(extract_pdf_text, pdf_bytes)
+    raw_text, _, _ = await asyncio.to_thread(_extract_pdf_text_locked, pdf_bytes)
     cv_text = gate_cv_text(raw_text, user)
     await cache_cv_text(pdf_sha256, cv_text, session=session)
     return cv_text
