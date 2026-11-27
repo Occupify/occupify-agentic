@@ -1,6 +1,9 @@
 import pytest
 
-from app.features.job_match.freshness import check_projects_freshness
+from app.features.job_match.freshness import (
+    check_projects_freshness,
+    check_projects_freshness_concurrent,
+)
 
 
 @pytest.mark.asyncio
@@ -141,3 +144,43 @@ async def test_freshness_drops_closed_and_refills_from_candidates():
     assert len(verified_items) == 2
     pids = [item["project_id"] for item in verified_items]
     assert pids == ["p2", "p3"]
+
+
+@pytest.mark.asyncio
+async def test_check_projects_freshness_concurrent_preserves_order_and_drops_stale():
+    class ConcurrentRpc:
+        async def call(self, routing_key: str, args: dict):
+            pid = args.get("projectId")
+            if pid == "p1":
+                return {
+                    "ok": True,
+                    "data": {"status": "CLOSED", "jobs": [{"id": "j1", "status": "RECRUITING"}]},
+                }
+            if pid == "p2":
+                return {
+                    "ok": True,
+                    "data": {
+                        "status": "OPEN",
+                        "jobs": [
+                            {"id": "j2a", "status": "RECRUITING"},
+                            {"id": "j2b", "status": "FILLED"},
+                        ],
+                    },
+                }
+            return {
+                "ok": True,
+                "data": {"status": "OPEN", "jobs": [{"id": "j3", "status": "RECRUITING"}]},
+            }
+
+    projects = [
+        {"project_id": "p1", "jobs": [{"job_id": "j1"}]},
+        {"project_id": "p2", "jobs": [{"job_id": "j2a"}, {"job_id": "j2b"}]},
+        {"project_id": "p3", "jobs": [{"job_id": "j3"}]},
+    ]
+    verified, warnings, is_partial = await check_projects_freshness_concurrent(
+        projects=projects, rpc=ConcurrentRpc(), concurrency=4
+    )
+    assert warnings == []
+    assert is_partial is False
+    assert [p["project_id"] for p in verified] == ["p2", "p3"]
+    assert [j["job_id"] for j in verified[0]["jobs"]] == ["j2a"]
