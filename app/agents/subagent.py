@@ -96,6 +96,7 @@ def create_subagent(
         model=model,
         system_prompt=system_prompt,
         deps_type=AgentDeps,
+        retries=2,
     )
     if tools:
         for tool in tools:

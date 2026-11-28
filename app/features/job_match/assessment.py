@@ -23,6 +23,7 @@ async def assess_single_project(
     lang: str = "vi",
     model_override: Any = None,
     parent_run_id: str | None = None,
+    usage_out: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Runs assess-job-fit skill for a single project's jobs with boundary isolation and rules fallback."""
     project_id = project_item.get("project_id") or project_item.get("id", "unknown")
@@ -117,6 +118,9 @@ async def assess_single_project(
                 parent_run_id=parent_run_id,
                 redact_errors=True,
             )
+            if usage_out is not None:
+                usage_out["tokens_in"] = usage_out.get("tokens_in", 0) + (res.tokens_in or 0)
+                usage_out["tokens_out"] = usage_out.get("tokens_out", 0) + (res.tokens_out or 0)
             raw_out = res.output
             if isinstance(raw_out, ProjectAssessment):
                 cleaned_asmt = validate_and_filter_assessment(raw_out, valid_req_ids)
