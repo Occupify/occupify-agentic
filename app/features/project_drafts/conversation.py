@@ -487,8 +487,6 @@ def render_reply(
             + ", ".join(LABELS[f].lower() for f in offered)
             + ". Đây là thông tin không bắt buộc; có thể bỏ qua hoặc bổ sung sau."
         )
-    if presentation.get("mode") == "preview":
-        lines.append("Chưa có bản mô tả tổng hợp để xem trước hoặc xác nhận.")
     if presentation.get("mode") in {"progress", "preview"}:
         lines.extend(
             f"{LABELS[f]}: phần ngày {slot.pending_date.day or 'chưa đủ anchor'}, đang chờ làm rõ"
@@ -502,5 +500,9 @@ def render_reply(
             for f, slot in state.slots.items()
             if not slot.pending_date and not slot.date_relation
         )
-    lines.append("Chưa xác nhận bản nháp; chưa tạo Project/Job trên Core.")
+    lines.append(
+        "Đã xác nhận bản nháp trên Agent; chưa tạo Project/Job trên Core."
+        if state.stage == "CONFIRMED_DRAFT"
+        else "Chưa xác nhận bản nháp; chưa tạo Project/Job trên Core."
+    )
     return _reply_blocks(exchange, lines, steps), questions

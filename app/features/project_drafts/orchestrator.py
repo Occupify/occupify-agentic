@@ -1,6 +1,7 @@
 """One understanding call, backend commit, then verified chat persistence.
 
-M3 only: no description/preview/confirmation/export or Core operations.
+M4 adds persisted description/Preview/confirmation and data-only payload export.
+No Core operations, provider evaluation or automatic publishing.
 """
 
 import hashlib
@@ -191,8 +192,23 @@ class ProjectDraftOrchestrator:
                     details={"committed_revision": committed_revision},
                 ) from exc
         state = await self.service.get_state(self.session_id)
+        reply = response.display_text
+        if metadata.get("m4_version") == 1 and committed_revision != state.revision:
+            reply = (
+                "Kết quả lịch sử của lượt trước, không phải xác nhận trạng thái hiện tại:\n"
+                + reply
+                + "\nTrạng thái hiện tại: "
+                + state.stage
+                + ". Nếu dữ kiện đã sửa, hãy xem và duyệt Preview mới."
+            )
+            trace_event(
+                "final.historical_view",
+                text=reply,
+                original_message_id=response.id,
+                current_revision=state.revision,
+            )
         return DraftChatResult(
-            response.display_text,
+            reply,
             response.id,
             state.model_dump(mode="json"),
             metadata.get("model", get_settings().GLM_MODEL),
@@ -208,8 +224,10 @@ class ProjectDraftOrchestrator:
         input_digest: str | None,
         attachments: list | None = None,
         trace=None,
+        confirmation_context_supplied=False,
     ) -> DraftChatResult:
         started = time.perf_counter()
+        self.confirmation_context_supplied = confirmation_context_supplied
         if get_settings().APP_ENV not in {"local", "test"}:
             trace = None
         if trace and (trace.owner_id != self.user.user_id or trace.session_id != self.session_id):
@@ -249,7 +267,7 @@ class ProjectDraftOrchestrator:
                 result = await self._handle(
                     message, client_message_id, input_digest, attachments, run_id
                 )
-                compact_persisted(delivered=True)
+                compact_persisted(delivered=True, final_text=result.reply)
                 trace_event(
                     "final.returned",
                     status="response_ready",
@@ -261,6 +279,8 @@ class ProjectDraftOrchestrator:
                     trace.finish(
                         "replayed"
                         if trace.original_run_id
+                        else "composition_failed_partial_commit"
+                        if getattr(trace, "composition_failed", False)
                         else "model_failed_safe_response"
                         if getattr(trace, "model_failed", False)
                         else "completed"
@@ -308,6 +328,22 @@ class ProjectDraftOrchestrator:
         trace_event("draft.bound", draft_id=before.draft_id, revision=before.revision)
         previous = await self.repo.conversation_receipt(self.session_id, client_id, digest)
         if previous:
+            if previous.outcome_metadata.get("m4_operation") == "export":
+                await self.service.export_confirmed_payload(self.session_id)
+            if (
+                previous.outcome_metadata.get("review_phase") == "GENERATING"
+                and not previous.message_id
+            ):
+                from app.features.project_drafts.review import review_repo
+
+                previous = await review_repo(self).finish(
+                    before,
+                    before,
+                    previous,
+                    previous.outcome_metadata["pending_reply"]
+                    + "\nDữ kiện của lượt trước đã commit nhưng phần mô tả chưa hoàn tất. Không tự gọi model lại; bạn có thể yêu cầu viết lại.",
+                    operation="review_interrupted",
+                )
             if trace:
                 trace.receipt_id = previous.id
                 trace.original_run_id = previous.outcome_metadata.get("run_id")
@@ -319,6 +355,17 @@ class ProjectDraftOrchestrator:
             )
             log_step("uc5_v2.turn.replayed", committed_revision=previous.revision_after)
             return await self._persist(previous, message, client_id, attachments)
+        from app.features.project_drafts.preview import confirmation_command
+
+        code = confirmation_command(message)
+        if code or unicodedata.normalize("NFC", message).strip() == "XUẤT PAYLOAD":
+            from app.features.project_drafts.review import command
+
+            if self.confirmation_context_supplied:
+                raise DraftConflict("Gửi lệnh xác nhận/xuất payload riêng, không kèm context")
+            return await command(
+                self, before, message, client_id, digest, attachments, run_id, code
+            )
         cleaned, _ = clean(
             message, source="project draft message", is_file=False, known_email=self.user.email
         )
@@ -328,6 +375,9 @@ class ProjectDraftOrchestrator:
             self.session_id, active_choices(before)
         )
         offer_status = await self.repo.optional_offer_status(self.session_id)
+        from app.features.project_drafts.review import review_repo
+
+        view_offer_status = await review_repo(self).view_offer_status(before)
         # Release the read transaction before provider I/O; CAS revalidates the
         # authoritative revision on commit. No unrelated writes belong here.
         await self.db.rollback()
@@ -353,6 +403,11 @@ class ProjectDraftOrchestrator:
         await self.db.rollback()
         payload = {
             "state": {
+                "stage": before.stage,
+                "description_version": before.description_candidate.version
+                if before.description_candidate
+                else None,
+                "preview_version": before.active_preview.version if before.active_preview else None,
                 "revision": before.revision,
                 "slots": {
                     key: {
@@ -381,6 +436,7 @@ class ProjectDraftOrchestrator:
                 ],
             },
             "optional_offer_status": offer_status,
+            "review_offer_status": view_offer_status,
             "business_date": {
                 "today": self.date_policy.today().isoformat(),
                 "zone": "Asia/Ho_Chi_Minh",
@@ -466,7 +522,12 @@ class ProjectDraftOrchestrator:
             mode=output.mode,
         )
         reply, questions = render_reply(
-            state, changes, presentation, await self.repo.asked_fields(self.session_id)
+            state,
+            changes,
+            presentation | {"mode": "preview"}
+            if output.view_requested and not model_error
+            else presentation,
+            await self.repo.asked_fields(self.session_id),
         )
         trace_event("final.prepared", status="prepared_not_committed", text=reply)
         trace_event(
@@ -496,6 +557,7 @@ class ProjectDraftOrchestrator:
                 "evidence_policy": "llm_intent_not_exact_quote",
                 "source_text_digest": hashlib.sha256(cleaned.encode()).hexdigest(),
                 "cleaned_message": cleaned,
+                **({"m4_operation": "export", "m4_version": 1} if output.mode == "export" else {}),
             },
         )
         if trace:
@@ -514,6 +576,10 @@ class ProjectDraftOrchestrator:
             changes_ref="persisted.changes",
             new_state_revision=receipt.revision_before != receipt.revision_after,
         )
+        if not model_error and receipt.outcome_metadata.get("run_id") == run_id:
+            from app.features.project_drafts.review import complete
+
+            receipt = await complete(self, receipt, output, cleaned, reply, run_id)
         authoritative = await self.service.get_state(self.session_id)
         if authoritative.revision != receipt.revision_after:
             raise DraftConflict(

@@ -72,9 +72,18 @@ class Proposal(Contract):
 
 
 class Understanding(Contract):
-    mode: Literal["collect", "select", "clarify", "advice", "explain", "progress", "preview"] = (
-        "collect"
-    )
+    mode: Literal[
+        "collect",
+        "select",
+        "clarify",
+        "advice",
+        "explain",
+        "progress",
+        "preview",
+        "rewrite",
+        "reject_preview",
+        "export",
+    ] = "collect"
     facts: list[ExtractedFact] = Field(default_factory=list, max_length=12)
     proposal: Proposal | None = None
     advice: str = Field(default="", max_length=2000)
@@ -82,5 +91,13 @@ class Understanding(Contract):
     selection: Selection | None = None
     optional_requested: bool = False
     optional_deferred: bool = False
+    view_requested: bool = False
+    view_deferred: bool = False
 
     _advice = field_validator("advice")(advisory_text)
+
+    @model_validator(mode="after")
+    def view_intent(self):
+        if self.view_deferred and (self.view_requested or self.mode in {"preview", "rewrite"}):
+            raise ValueError("View request and deferral are mutually exclusive")
+        return self

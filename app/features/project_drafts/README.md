@@ -1,4 +1,4 @@
-# UC5 V2 M3 — checkpoint guided chat và ngày theo D1
+# UC5 V2 — guided chat, ngày D1 và review M4
 
 Source nối UC5 V2 tới một understanding Agent (`PromptedOutput`, model đang cấu
 hình, không business tools/nested skills). Backend kiểm catalogue/types/owner/revision, áp dụng
@@ -58,7 +58,7 @@ M2 migration prerequisites vẫn giữ nguyên; M3 không thêm bảng/cột/mig
   ELIGIBLE có flag hoặc DRAFT đã bound vào M3. General/UC2/UC4 không tự tạo Draft.
   Tắt enrollment không tắt reader/handler của session đã bound.
 - D1 đã chốt 2026-11-28: business day theo `Asia/Ho_Chi_Minh`, clock injectable;
-  date grammar/partial precision theo phần dưới. M4 description/preview/confirmation/export chưa có. Không Core
+  date grammar/partial precision theo phần dưới. M4 description/preview/confirmation/export-data có ở phần cuối. Không Core
   Project/Job, READY/CONFIRMED producer. Attachments/context chưa là nguồn facts của
   understanding M3: manual checkpoint ưu tiên text-only.
 
@@ -99,7 +99,7 @@ Lead cần phối hợp trước khi bật enrollment, start app hoặc áp migr
 
 Suggestion JSON có ba optional keys mới; không downgrade binary về M2 trên State
 đã có dữ liệu M3 mà chưa review compatibility. Giữ guards/reader và DB; không tự
-drop/convert dữ liệu. Auditor/Lead quyết định bước tiếp theo; chưa tự chuyển M4/M5.
+drop/convert dữ liệu. Auditor/Lead quyết định rollout; không tự chuyển M5/eval.
 
 ## Date policy D1 — giờ Việt Nam, không là deployment timezone Core
 
@@ -276,8 +276,8 @@ gửi request ID mới để thấy hành vi mới; same-ID replay cố ý giữ
 Rejected update dùng “Chưa cập nhật …; giá trị đã có vẫn giữ nguyên” khi slot SET;
 missing_required chỉ theo State thật. Collect ưu tiên required trừ optional_requested
 của current intent; không tự ép ngày optional. Giữ advice, blocks, pending dates,
-partial delivery và receipt replay. Chưa có description/preview producer; view chỉ
-nói đúng chưa có bản mô tả, không tạo READY/CONFIRMED.
+partial delivery và receipt replay. M4 producer chỉ chạy khi user muốn xem/viết lại;
+chưa đủ required thì view trả tiến độ thật, không tạo READY/CONFIRMED.
 
 Không DDL hoặc backfill. AcceptanceReceipt thêm selected_suggestion_ids optional,
 unique1..3; resolver multi emit2..3, singular suggestion_id vẫn pointer member đầu.
@@ -295,3 +295,80 @@ chat/value trong default logs; không trace platform hoặc HTTP diagnostic togg
 Tests FunctionModel/SQLite kiểm plumbing/business guards, không chứng minh GLM thật
 hiểu mọi intent, không provider cache/quality/cost measurement. Không eval/live,
 restart app hoặc đọc/sửa lại DB manual trong patch.
+
+## M4 — mời xem, description, immutable Preview, xác nhận và payload
+
+Đủ năm required groups chỉ ghi facts và mời nhẹ xem bản nháp tổng hợp, không tự
+gọi composition, tạo Preview hay READY. Lời mời giữ metadata receipt theo input
+hash, phân biệt pending/delivered/deferred; không tăng fact revision. Same-ID
+retry giữ response, không phát lại model; hoãn xem không SKIP optional/đổi facts.
+Một hash đã mời không bị hỏi lại mỗi tin; facts thay đổi tạo context mới.
+
+Understanding hiện có thêm mode rewrite/reject_preview/export và hai cờ
+view_requested/view_deferred. LLM hiểu yêu cầu tự nhiên (bản tổng hợp/xem lại dự
+án/đồng ý xem sau lời mời), không keyword gate. Progress thông thường trả dữ kiện;
+nếu context xin toàn bản nháp thì mode preview hoặc view_requested. Progress có
+Preview current có thể hiển thị lại snapshot. Đồng ý XEM không là approval cuối.
+Facts+view có thể cùng lượt: commit facts rồi composition trên persisted State.
+
+Description Agent nhỏ dùng cùng configured model/settings, không tools/nested
+skills. Input chỉ các SET slots/raw qualifiers/provenance, omission statuses và
+style request nếu rewrite, không đưa unaccepted proposals vào facts. Một logical
+run tối đa hai SDK model requests (retry1/request_limit2); cùng lượt có thể có
+understanding + composition, mỗi run bounded riêng. Progress/advice/replay/confirm/
+export current không compose lại. Candidate nonblank <=5000 Java UTF16 units,
+source revision/hash/run/included fields. Backend không chứng minh toàn bộ ngữ
+nghĩa văn sinh; Employer cần đọc mô tả đầy đủ trước xác nhận. Dữ kiện literal cũ
+không được tự chữa; yêu cầu làm rõ nếu nội dung cũ không đúng ý.
+
+Facts commit độc lập trước model. Receipt review_phase=GENERATING được commit
+trước call và giải phóng read transaction. Sau crash/failure, retry không tự gọi
+provider lại; giữ facts và đề nghị user yêu cầu viết lại. Không hứa distributed
+exactly-once provider call; HTTP session lock hiện có + CAS ngăn stale candidate
+được gắn vào State đã sửa. Không retry/auto-repair nhiều vòng.
+
+Preview dùng bảng immutable đã có, snapshot đầy đủ body_json, omission map,
+accepted facts/provenance/qualifiers, candidate lineage và policy_version1; SHA256
+canonical content không gồm bookkeeping stage/confirmation. Preview CAS r→r+1,
+confirm r+1→r+2; export so confirmed_at_revision với current r+2. Preview chỉ có
+display proof sau ChatMessage complete được save/hash/owner/run kiểm và receipt
+link commit; DELIVERED không là browser-read ack. Delivery failure giữ snapshot
+nhưng chưa cho confirm; retry khôi phục link, không gọi model lại.
+
+Final approval chỉ bằng nguyên câu `XÁC NHẬN BẢN NHÁP <16 ký tự base32>` do backend
+hiện dưới full Preview. Không file/context hoặc quoted/hypothetical/substring,
+model boolean/generic đồng ý. Owner/current revision/hash/code/display/clock đều
+phải hợp lệ. Edit/rewrite/reject invalidate code/confirmation, snapshots lịch sử
+không bị sửa. Retry xác nhận hiện tại idempotent. Replay một M4 response cũ sau
+revision mới có nhãn lịch sử + current stage, không rewrite ChatMessage gốc hoặc
+resurrect approval; export receipt cũ phải revalidate current confirmation.
+
+`XUẤT PAYLOAD` là đường chat deterministic; natural export đi qua Understanding.
+`ProjectDraftService.export_confirmed_payload()` trả data envelope chứa exact
+request_body_json và draft/preview/hash metadata riêng. Body allowlist title,
+description, period; optional SET-valid startPrice, dueDate, experienceLevel,
+startDate, endDate. Không employerId/status/currency/IDs/jobs hoặc internal groups.
+Decimal dùng JSON number chính xác, không float/string; LocalDateTime không offset.
+UNSET/UNKNOWN/SKIPPED/pending omit và được nêu trong Preview; không ép optional,
+không tự 00:00. D1 today recheck ở Preview/confirm/export; deadline quá hạn làm
+review hết hiệu lực, không tự sửa ngày hay snapshot. Due được sau end.
+
+Không DDL/table/migration mới. JSON additive: DescriptionCandidate.included_fields,
+PreviewRef.confirmation_code, ConfirmationRef.confirmed_at (optional khi đọc bản
+cũ; producer mới luôn ghi). Receipt metadata M4/view offer additive. Reader mới
+đọc JSON cũ; binary extra=forbid cũ không đọc các keys mới: **không downgrade binary
+trên session M4**. Rollback giữ compatible readers/DB/history và phối hợp Lead,
+không xóa/backfill/chuyển dữ liệu Owner để quay version.
+
+Trace local/test tiếp nối run/seq và logical_run=composition/understanding, SDK
+attempt timings/official output, description validation, Preview commit/link,
+confirmation/invalidation/export và delivery failure. Nội dung chỉ trong owned
+detail API; public GET/SSE log feed giữ safe metadata. Detail volatile có retention
+32 runs/process, 256 events/256KiB mỗi run; receipts/changes/Preview/ChatMessages
+durable, thiếu trace lịch sử không được khôi phục bằng suy đoán. Transport retries
+ẩn trong SDK/HTTP chưa tách đo; usage thiếu là unknown, chưa đo cost/live quality.
+
+Owner chỉ tự refresh/restart theo Lead sau Auditor review; patch không thực thi
+rollout/enrollment/server/DB migration. Gửi yêu cầu mới/new clientMessageId để xem
+hành vi mới; retry ID cũ cố ý là replay. Đây chỉ payload, **không gọi Core/tạo
+Project/Job**, chưa eval set/runner/rubric/grader/pilot/live/M5.

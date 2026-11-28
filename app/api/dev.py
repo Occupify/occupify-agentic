@@ -61,7 +61,12 @@ async def uc5_trace(
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_session),
 ):
-    from app.db.models import ProjectDraft, ProjectDraftChange, ProjectDraftTurnReceipt
+    from app.db.models import (
+        ProjectDraft,
+        ProjectDraftChange,
+        ProjectDraftPreview,
+        ProjectDraftTurnReceipt,
+    )
     from app.features.project_drafts.trace import owned_runs, retention, sanitize
 
     await _trace_owner(sessionId, user, db)  # BEFORE content/store or durable trace reads.
@@ -87,10 +92,12 @@ async def uc5_trace(
         )
         if receipt:
             changes = await db.scalars(
-                select(ProjectDraftChange).where(
+                select(ProjectDraftChange)
+                .where(
                     ProjectDraftChange.draft_id == receipt.draft_id,
                     ProjectDraftChange.receipt_id == receipt.id,
                 )
+                .order_by(ProjectDraftChange.revision)
             )
             persisted.update(
                 status=receipt.execution_status,
@@ -102,6 +109,21 @@ async def uc5_trace(
                 render_hash=receipt.render_hash,
                 browser_read_ack=False,
             )
+            version = (
+                receipt.outcome_metadata.get("preview_version")
+                or receipt.outcome_metadata.get("confirmed_preview_version")
+                or receipt.outcome_metadata.get("export_preview_version")
+            )
+            if version:
+                preview = await db.get(ProjectDraftPreview, (receipt.draft_id, version))
+                if preview:
+                    persisted["preview"] = {
+                        "version": preview.version,
+                        "content_hash": preview.content_hash,
+                        "source_revision": preview.source_revision,
+                        "bound_revision": preview.bound_revision,
+                        "snapshot": preview.snapshot,
+                    }
             if receipt.revision_before != receipt.revision_after and not persisted["changes"]:
                 trace["capture_status"] = "partial"
                 persisted["history_status"] = "missing"

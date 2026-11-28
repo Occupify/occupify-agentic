@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
@@ -59,7 +60,7 @@ from app.features.chat.schemas import (
     TokenUsage,
 )
 from app.features.project_drafts.orchestrator import DraftChatResult, ProjectDraftOrchestrator
-from app.features.project_drafts.routing import SessionWorkflowResolver, WorkflowKind
+from app.features.project_drafts.routing import DraftConflict, SessionWorkflowResolver, WorkflowKind
 from app.features.project_drafts.trace import new_trace, trace_scope
 from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.memory.service import MemoryService
@@ -98,6 +99,58 @@ class ChatService:
 
     async def _workflow_kind(self, user: CurrentUser, session_id: str) -> WorkflowKind:
         return await SessionWorkflowResolver(self.db, user.user_id).resolve(session_id)
+
+    async def _guard_review_extras(
+        self,
+        user: CurrentUser,
+        message: str,
+        context: str | None,
+        files: Sequence[UploadFile] | None,
+        session_id: str | None,
+    ) -> None:
+        if not session_id or not (context and context.strip() or files):
+            return
+        from app.features.project_drafts.preview import confirmation_command
+
+        if (
+            not confirmation_command(message)
+            and unicodedata.normalize("NFC", message).strip() != "XUẤT PAYLOAD"
+        ):
+            return
+        kind = await self._workflow_kind(user, session_id)
+        if kind not in {WorkflowKind.DRAFT, WorkflowKind.ELIGIBLE}:
+            return
+        if user.role not in {"USER", "ROLE_USER"}:
+            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
+        error = DraftConflict("Gửi lệnh xác nhận/xuất payload riêng, không kèm file hoặc context")
+        trace = None
+        try:
+            trace = new_trace(user.user_id, session_id)
+            if trace:
+                trace.emit("input.received", received=message)
+                trace.emit(
+                    "routing.resolved", source="server_resolver", workflow="project_draft_v2"
+                )
+                trace.finish(
+                    "failed",
+                    phase="review_command_input",
+                    error_type=type(error).__name__,
+                    error_code=error.error_code,
+                )
+                trace.publish()
+        except Exception:
+            if trace:
+                trace.status, trace.capture_status = "failed", "partial"
+            try:
+                with log_context(session_id=session_id, run_id=trace.run_id if trace else None):
+                    log_step(
+                        "uc5_v2.trace.capture_failed",
+                        phase="review_command_input",
+                        capture_status="partial",
+                    )
+            except Exception:
+                pass  # The observer cannot replace the owned command's original rejection.
+        raise error
 
     async def _cache_request_digest(
         self,
@@ -309,6 +362,7 @@ class ChatService:
         client_message_id: str | None = None,
         input_digest: str | None = None,
         persisted_attachments: list | None = None,
+        context_supplied: bool = False,
     ) -> tuple[str, str] | DraftChatResult | None:
         # UC2 and general chat share the existing agent and its tool selection.
         if route.decision.intent == ChatIntent.AMBIGUOUS:
@@ -334,6 +388,7 @@ class ChatService:
                         input_digest=input_digest,
                         attachments=persisted_attachments,
                         trace=self._draft_trace,
+                        confirmation_context_supplied=context_supplied,
                     )
                 except BaseException as exc:
                     if self._draft_trace and self._draft_trace.status == "running":
@@ -563,6 +618,7 @@ class ChatService:
         client_message_id: str | None = None,
         files: Sequence[UploadFile] | None = None,
     ) -> ChatReplyData:
+        await self._guard_review_extras(user, message, context, files, session_id)
         digest = await self._cache_request_digest(
             user, message, context, files, session_id, client_message_id
         )
@@ -626,6 +682,7 @@ class ChatService:
                 client_message_id=client_message_id,
                 input_digest=digest,
                 persisted_attachments=persisted_attachments,
+                context_supplied=bool(context and context.strip()),
             )
             if isinstance(direct_reply, DraftChatResult):
                 return ChatReplyData(
@@ -757,6 +814,7 @@ class ChatService:
         files: Sequence[UploadFile] | None = None,
     ) -> AsyncIterator[str]:
         try:
+            await self._guard_review_extras(user, message, context, files, session_id)
             digest = await self._cache_request_digest(
                 user, message, context, files, session_id, client_message_id
             )
@@ -831,6 +889,7 @@ class ChatService:
                 client_message_id=client_message_id,
                 input_digest=digest,
                 persisted_attachments=persisted_attachments,
+                context_supplied=bool(context and context.strip()),
             )
             if isinstance(direct_reply, DraftChatResult):
                 yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': direct_reply.message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"

@@ -200,6 +200,9 @@ class DescriptionCandidate(Contract):
     input_revision: int = Field(ge=1)
     input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     run_id: str
+    included_fields: tuple[FieldId, ...] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @field_validator("text")
     @classmethod
@@ -214,6 +217,9 @@ class PreviewRef(Contract):
     bound_revision: int = Field(ge=1)
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     display_message_id: str | None = None
+    confirmation_code: str | None = Field(
+        default=None, pattern=r"^[A-Z2-7]{16}$", exclude_if=lambda v: v is None
+    )
 
 
 class ConfirmationRef(Contract):
@@ -223,6 +229,7 @@ class ConfirmationRef(Contract):
     confirmed_at_revision: int = Field(ge=2)
     actor_id: str
     receipt_id: str
+    confirmed_at: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class DraftState(Contract):

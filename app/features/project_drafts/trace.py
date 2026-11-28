@@ -225,7 +225,7 @@ def observer(fn):
 
 
 @observer
-def compact_persisted(*, delivered=False):
+def compact_persisted(*, delivered=False, final_text=None):
     """After verified persistence, retain refs instead of duplicate changes/final text."""
     trace = _current.get()
     if trace.original_run_id:
@@ -234,7 +234,11 @@ def compact_persisted(*, delivered=False):
         if event["event"] == "state.planned":
             event["payload"].pop("changes", None)
             event["payload"]["changes_ref"] = "persisted.changes"
-        if delivered and event["event"] == "final.prepared":
+        if (
+            delivered
+            and event["event"] in {"final.prepared", "review.response.prepared"}
+            and (final_text is None or event["payload"].get("text") == final_text)
+        ):
             event["payload"].pop("text", None)
             event["payload"]["text_ref"] = "persisted.message"
     trace.size = sum(len(json.dumps(e, ensure_ascii=False).encode()) for e in trace.events)

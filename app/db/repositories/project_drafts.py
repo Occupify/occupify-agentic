@@ -191,12 +191,20 @@ class ProjectDraftRepository:
             initial_goal="Project Draft",
             update=TaskStateUpdate(
                 stage=state.stage,
-                pending_steps=["Complete required facts"]
+                pending_steps=["Export confirmed payload"]
+                if state.stage == "CONFIRMED_DRAFT"
+                else ["Review Preview"]
+                if state.stage == "READY_FOR_REVIEW"
+                else ["Complete required facts"]
                 if state.missing_required
                 else ["Prepare description"],
-                next_action="Collect facts"
+                next_action="Export payload"
+                if state.stage == "CONFIRMED_DRAFT"
+                else "Review Preview"
+                if state.stage == "READY_FOR_REVIEW"
+                else "Collect facts"
                 if state.missing_required
-                else "Description unavailable in M2",
+                else "Prepare description",
             ),
             commit=False,
         )
@@ -601,6 +609,7 @@ class ProjectDraftRepository:
     async def deliver_conversation(self, session_id: str, receipt_id: str, message_id: str) -> None:
         import hashlib
 
+        linked_preview = None
         try:
             state = await self.get(session_id)
             receipt = await self.db.get(ProjectDraftTurnReceipt, receipt_id, populate_existing=True)
@@ -624,11 +633,45 @@ class ProjectDraftRepository:
             if expected is None and receipt.render_hash != actual_hash:
                 raise DraftConflict()
             batch = receipt.outcome_metadata.get("batch_id")
+            preview_version = receipt.outcome_metadata.get("preview_version")
+            data = state.model_dump(mode="json")
+            bind = False
             if batch and state.revision == receipt.revision_after:
-                data = state.model_dump(mode="json")
                 for option in data["suggestions"]:
                     if option.get("choice_batch_id") == batch:
                         option["display_message_id"] = message.id
+                bind = True
+            if preview_version and state.revision == receipt.revision_after:
+                from app.db.models import ProjectDraftPreview
+                from app.features.project_drafts.preview import digest, render_preview
+
+                preview = await self.db.get(
+                    ProjectDraftPreview, (state.draft_id, preview_version), populate_existing=True
+                )
+                active = state.active_preview
+                if (
+                    not preview
+                    or not active
+                    or active.version != preview_version
+                    or preview.content_hash != active.content_hash
+                    or digest(preview.snapshot["content"]) != active.content_hash
+                ):
+                    raise DraftConflict("Preview delivery identity mismatch")
+                text = render_preview(
+                    preview.snapshot["content"],
+                    preview.version,
+                    preview.bound_revision,
+                    preview.content_hash,
+                    active.confirmation_code,
+                )
+                if receipt.outcome_metadata.get(
+                    "preview_hash"
+                ) != active.content_hash or not message.display_text.endswith(text):
+                    raise DraftConflict("Preview delivery content mismatch")
+                data["active_preview"]["display_message_id"] = message.id
+                bind = True
+                linked_preview = preview_version
+            if bind:
                 updated = DraftState.model_validate(data)
                 cas = await self.db.execute(
                     update(ProjectDraft)
@@ -654,3 +697,11 @@ class ProjectDraftRepository:
         except BaseException:
             await self.db.rollback()
             raise
+        if linked_preview is not None:
+            trace_event(
+                "preview.display_linked",
+                status="committed",
+                preview_version=linked_preview,
+                message_id=message_id,
+                browser_read_ack=False,
+            )
