@@ -10,7 +10,9 @@ from pydantic_ai.usage import UsageLimits
 from app.agents.budget import RunBudget
 from app.agents.deps import AgentDeps
 from app.agents.role_policy import AgentRole, authorize_tool
+from app.core.config import get_settings
 from app.core.logging import bind_context, log_step
+from app.core.pricing import calculate_token_cost
 from app.core.security import CurrentUser
 from app.features.job_match.multi_agent.explainer_agent import ExplainerAgent
 from app.features.job_match.multi_agent.matching_agent import MatchingAgent
@@ -63,6 +65,7 @@ class CoordinatorDeps:
     matching_agent: MatchingAgent
     ranking_agent: RankingAgent
     explainer_agent: ExplainerAgent
+    on_stage: Any = None
     matching_output: MatchingAgentOutput | None = None
     ranking_output: RankingAgentOutput | None = None
     explainer_output: ExplainerAgentOutput | None = None
@@ -88,7 +91,9 @@ def aggregate_parallel_results(
                 item.model_copy(
                     update={
                         "double_check_passed": item.double_check_passed and exp.double_check_passed,
-                        "matched_requirements": exp.matched_requirements or item.matched_requirements,
+                        "matched_requirements": exp.matched_requirements
+                        or item.matched_requirements,
+                        "requirements": exp.requirements or item.requirements,
                         "explanation": exp.explanation or item.explanation,
                     }
                 )
@@ -134,6 +139,7 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
             budget=ctx.deps.budget,
             options=ctx.deps.options,
             parent_run_id=ctx.deps.run_id,
+            on_stage=ctx.deps.on_stage,
         )
         ctx.deps.matching_output = out
         return {
@@ -160,11 +166,14 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
             trace_id=ctx.deps.trace_id,
             target_agent="ranker",
         )
+        if ctx.deps.on_stage:
+            ctx.deps.on_stage("s5_rerank")
         out = await ctx.deps.ranking_agent.run(
             matching_output=ctx.deps.matching_output,
             criteria=ctx.deps.criteria,
             brief=eff_brief,
             parent_run_id=ctx.deps.run_id,
+            options=ctx.deps.options,
         )
         ctx.deps.ranking_output = aggregate_parallel_results(out, ctx.deps.explainer_output)
         return {
@@ -189,11 +198,14 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
             trace_id=ctx.deps.trace_id,
             target_agent="explainer",
         )
+        if ctx.deps.on_stage:
+            ctx.deps.on_stage("s9_assessment")
         out = await ctx.deps.explainer_agent.run(
             matching_output=ctx.deps.matching_output,
             brief=eff_brief,
             parent_run_id=ctx.deps.run_id,
             run_llm_assessment=ctx.deps.run_llm_assessment,
+            criteria=ctx.deps.criteria,
         )
         ctx.deps.explainer_output = out
         if ctx.deps.ranking_output is not None:
@@ -227,20 +239,26 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
             lang=eff_brief.lang,
         )
 
+        if ctx.deps.on_stage:
+            ctx.deps.on_stage("s5_rerank")
         ranking_out, explainer_out = await asyncio.gather(
             ctx.deps.ranking_agent.run(
                 matching_output=ctx.deps.matching_output,
                 criteria=ctx.deps.criteria,
                 brief=eff_brief,
                 parent_run_id=ctx.deps.run_id,
+                options=ctx.deps.options,
             ),
             ctx.deps.explainer_agent.run(
                 matching_output=ctx.deps.matching_output,
                 brief=eff_brief,
                 parent_run_id=ctx.deps.run_id,
                 run_llm_assessment=ctx.deps.run_llm_assessment,
+                criteria=ctx.deps.criteria,
             ),
         )
+        if ctx.deps.on_stage:
+            ctx.deps.on_stage("s9_assessment")
 
         authorize_tool(AgentRole.COORDINATOR, "aggregate_recommendations")
         aggregated = aggregate_parallel_results(ranking_out, explainer_out)
@@ -309,10 +327,13 @@ class CoordinatorAgent:
         deps: AgentDeps | None = None,
         options: PipelineOptions | None = None,
         run_llm_assessment: bool = True,
+        on_stage: Any = None,
     ) -> CoordinatorResult:
         run_id = str(uuid.uuid4())
         trace_id = (getattr(deps, "trace_id", None) if deps else None) or run_id
         user_id = user.user_id if user else "anonymous"
+        if on_stage:
+            on_stage("s0_extract_text")
 
         session_id = getattr(deps, "session_id", None) if deps else None
         bind_context(
@@ -366,6 +387,7 @@ class CoordinatorAgent:
             matching_agent=self.matching_agent,
             ranking_agent=self.ranking_agent,
             explainer_agent=self.explainer_agent,
+            on_stage=on_stage,
         )
 
         # 2. Execute the LLM-backed Orchestrator Agent
@@ -406,6 +428,7 @@ class CoordinatorAgent:
             ranked_n=len(ranking_out.ranked_items),
             tokens_in=run_result.tokens_in,
             tokens_out=run_result.tokens_out,
+            cost_usd=run_result.cost_usd,
         )
         return CoordinatorResult(
             run_id=run_id,
@@ -424,39 +447,77 @@ class CoordinatorAgent:
         extra_tokens_in: int = 0,
         extra_tokens_out: int = 0,
     ) -> RunResult:
-        items_dicts = [
-            {
-                "rank": it.rank,
-                "project_id": it.project_id,
-                "projectId": it.project_id,
-                "project_title": it.project_title,
+        # Group ranked jobs by project_id preserving highest-scoring project order (pipeline.py parity)
+        grouped_projects: dict[str, dict[str, Any]] = {}
+        project_order: list[str] = []
+
+        for it in ranking.ranked_items:
+            raw_job = dict(it.raw_job)
+            structured_reqs = (
+                list(it.requirements)
+                if it.requirements
+                else [
+                    {"text": str(r), "status": "unclear", "evidence": ""}
+                    for r in (raw_job.get("requirements") or [])
+                    if str(r).strip()
+                ]
+            )
+            job_entry = {
+                **raw_job,
                 "job_id": it.job_id,
+                "jobId": it.job_id,
                 "title": it.title,
                 "match_score": it.match_score,
+                "matchScore": it.match_score,
                 "fits": it.fits,
-                "classification": it.classification.value,
-                "explanation": it.explanation,
-                "matched_skills": it.matched_requirements,
+                "summary": it.explanation,
+                "matched_skills": list(it.matched_skills),
+                "matchedSkills": list(it.matched_skills),
                 "missing_skills": it.missing_skills,
-                "jobs": [
-                    {
-                        **it.raw_job,
-                        "job_id": it.job_id,
-                        "jobId": it.job_id,
-                        "title": it.title,
-                        "match_score": it.match_score,
-                        "fits": it.fits,
-                        "summary": it.explanation,
-                        "missing_skills": it.missing_skills,
-                    }
-                ],
+                "missingSkills": it.missing_skills,
+                "requirements": structured_reqs,
             }
-            for it in ranking.ranked_items
-        ]
+            if it.project_id not in grouped_projects:
+                project_order.append(it.project_id)
+                grouped_projects[it.project_id] = {
+                    "rank": len(project_order),
+                    "project_id": it.project_id,
+                    "projectId": it.project_id,
+                    "project_title": it.project_title,
+                    "projectTitle": it.project_title,
+                    "job_id": it.job_id,
+                    "title": it.title,
+                    "match_score": it.match_score,
+                    "matchScore": it.match_score,
+                    "fits": it.fits,
+                    "classification": it.classification.value,
+                    "explanation": it.explanation,
+                    "matched_skills": it.matched_requirements,
+                    "missing_skills": it.missing_skills,
+                    "jobs": [job_entry],
+                }
+            else:
+                grouped_projects[it.project_id]["jobs"].append(job_entry)
+                if it.match_score > grouped_projects[it.project_id]["match_score"]:
+                    grouped_projects[it.project_id]["match_score"] = it.match_score
+                    grouped_projects[it.project_id]["matchScore"] = it.match_score
+
+        items_dicts = [grouped_projects[pid] for pid in project_order]
         outcome = RunOutcome.OK if items_dicts else RunOutcome.NO_MATCH
         top_missing = list(
             dict.fromkeys(s for it in ranking.ranked_items for s in it.missing_skills)
         )[:5]
+        total_tokens_in = (
+            (matching.tokens_in if matching else 0) + ranking.tokens_in + extra_tokens_in
+        )
+        total_tokens_out = (
+            (matching.tokens_out if matching else 0) + ranking.tokens_out + extra_tokens_out
+        )
+        cost_info = calculate_token_cost(
+            model=get_settings().GLM_MODEL,
+            tokens_in=total_tokens_in,
+            tokens_out=total_tokens_out,
+        )
         return RunResult(
             status=RunStatus.SUCCEEDED,
             outcome=outcome,
@@ -470,8 +531,7 @@ class CoordinatorAgent:
                 if matching and hasattr(matching.profile, "model_dump")
                 else None
             ),
-            tokens_in=(matching.tokens_in if matching else 0) + ranking.tokens_in + extra_tokens_in,
-            tokens_out=(matching.tokens_out if matching else 0)
-            + ranking.tokens_out
-            + extra_tokens_out,
+            tokens_in=total_tokens_in,
+            tokens_out=total_tokens_out,
+            cost_usd=cost_info["cost_usd"],
         )

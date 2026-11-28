@@ -546,3 +546,85 @@ async def test_stream_suppresses_post_tool_deltas_when_job_match_block_ready(tes
     assert "Here are the best matches:" in joined
     assert "1. Real Job (83%)" in joined
     assert "Top 10 Invented (95%)" not in joined
+
+
+def test_render_job_match_markdown_uses_unique_sequential_job_numbers_within_same_project():
+    items = [
+        {
+            "rank": 1,
+            "projectId": "p1",
+            "projectTitle": "Hospital Booking Backend",
+            "match_score": 84,
+            "jobs": [
+                {
+                    "jobId": "j1",
+                    "title": "Backend Developer",
+                    "match_score": 84,
+                    "matched_skills": ["Java", "Spring Boot"],
+                    "summary": "Great fit",
+                },
+                {
+                    "jobId": "j2",
+                    "title": "DevOps Engineer",
+                    "match_score": 55,
+                    "matched_skills": ["Docker"],
+                    "summary": "Partial fit",
+                },
+            ],
+        },
+        {
+            "rank": 2,
+            "projectId": "p2",
+            "projectTitle": "Analytics Portal",
+            "match_score": 50,
+            "jobs": [
+                {
+                    "jobId": "j3",
+                    "title": "Data Engineer",
+                    "match_score": 50,
+                    "matched_skills": ["SQL"],
+                    "summary": "Okay fit",
+                }
+            ],
+        },
+    ]
+
+    md = render_job_match_markdown(items, {}, [], "OK", lang="vi")
+    assert "#### 1. Backend Developer — Hospital Booking Backend (Độ phù hợp: 84%)" in md
+    assert "#### 2. DevOps Engineer — Hospital Booking Backend (Độ phù hợp: 55%)" in md
+    assert "#### 3. Data Engineer — Analytics Portal (Độ phù hợp: 50%)" in md
+
+
+def test_render_job_match_markdown_does_not_leak_required_skills_when_matched_empty():
+    items = [
+        {
+            "rank": 1,
+            "projectId": "p1",
+            "projectTitle": "Hospital Booking Backend",
+            "match_score": 55,
+            "jobs": [
+                {
+                    "jobId": "j1",
+                    "title": "Backend Developer (Java Spring Boot)",
+                    "match_score": 55,
+                    "skills": ["Java", "Spring Boot", "PostgreSQL"],
+                    "matched_skills": ["PostgreSQL"],
+                    "summary": "Missing Java/Spring Boot",
+                },
+                {
+                    "jobId": "j2",
+                    "title": "Data Analyst",
+                    "match_score": 48,
+                    "skills": ["PowerBI", "DAX"],
+                    "matched_skills": [],
+                    "summary": "No matched skills",
+                },
+            ],
+        }
+    ]
+
+    md = render_job_match_markdown(items, {}, [], "OK", lang="vi")
+    assert "- **Kỹ năng phù hợp:** PostgreSQL" in md
+    assert "Java, Spring Boot" not in md
+    assert "- **Kỹ năng phù hợp:** Đang cập nhật" in md
+    assert "PowerBI" not in md

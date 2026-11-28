@@ -30,7 +30,7 @@ Job Matching Guidelines:
    - If the tool result has outcome "NO_MATCH" and criteria were applied, inform the user that no jobs matched their specific filter criteria and suggest widening them.
    - If the tool result has outcome "NEED_CV", inform the user to upload or attach their CV (PDF).
    - If the tool result has outcome "INTERNAL_ERROR", "RUN_TIMEOUT", "INDEX_UNAVAILABLE", "MODELS_LOADING", "NOT_A_CV", or "INSUFFICIENT_PROFILE", do NOT invent, fabricate, or list any jobs — simply apologize briefly and let the system notice inform the user.
-   - When the user asks about a job rank `#N` (e.g., "job 11") that is outside the returned range `1..itemCount`, explicitly state that only `itemCount` jobs were returned and NEVER substitute another rank (such as `#10`) as `#N`.
+   - When the user asks about a job rank `#N` (e.g., "job 11") that is outside the returned range `1..itemCount`, explicitly state that only `itemCount` jobs were returned, NEVER substitute another rank (such as `#10`) as `#N`, and NEVER list, recap, or invent job titles, match percentages, or project names from memory — only state the valid range `#1..#itemCount` and ask which rank to inspect.
    - When the user asks to inspect, compare, or explain why one ranked job is better than another (e.g., "tại sao job 1 ngon hơn job 9?", "so sánh job 1 và job 3") and the referenced ranks are within `1..itemCount`, IMMEDIATELY call `get_project_detail(project_id=...)` for those exact `projectId`s from the previous `match_jobs_for_cv` result (do NOT ask permission first), then provide a grounded comparison.
 
 Memory, Progress & Consulting State Harness (K4):

@@ -8,6 +8,7 @@ from app.agents.role_policy import AgentRole, authorize_skill, authorize_tool
 from app.core.config import get_settings
 from app.core.logging import log_step
 from app.core.security import CurrentUser
+from app.features.job_match.freshness import check_projects_freshness_concurrent
 from app.features.job_match.index.sync import ensure_project_in_db
 from app.features.job_match.multi_agent.schemas import (
     ClassifiedJobMatch,
@@ -52,6 +53,7 @@ class MatchingAgent:
         budget: RunBudget | None = None,
         options: PipelineOptions | None = None,
         parent_run_id: str | None = None,
+        on_stage: Any = None,
     ) -> MatchingAgentOutput:
         budget = budget or RunBudget()
         options = options or PipelineOptions()
@@ -62,6 +64,8 @@ class MatchingAgent:
         log_step("multi_agent.matcher.start", parent_run_id=parent_run_id)
 
         # 1. Extract Candidate Profile (authorized skill)
+        if on_stage:
+            on_stage("s1_profile")
         authorize_skill(self.role, "extract-candidate-profile")
         profile, _outcome, p_warnings = await extract_profile(
             cleaned_cv=cv_text,
@@ -84,7 +88,10 @@ class MatchingAgent:
         )
 
         # 2. Retrieve Candidate Jobs (DB-first by project_id via ensure_project_in_db, or hybrid catalog)
+        if on_stage:
+            on_stage("s4_retrieve")
         projects_jobs: dict[str, list[dict[str, Any]]] = {}
+        pool_job_ids: list[str] = []
         if project_id and self.db_session is not None:
             authorize_tool(self.role, "ensure_project_in_db")
             rows = await ensure_project_in_db(
@@ -94,9 +101,10 @@ class MatchingAgent:
             )
             for r in rows:
                 projects_jobs.setdefault(r.project_id, []).append(self._index_row_to_job(r))
+                pool_job_ids.append(r.job_id)
         else:
             authorize_tool(self.role, "retrieve_candidate_jobs")
-            projects_jobs, ret_warnings = await self._retrieve_from_catalog(
+            projects_jobs, pool_job_ids, ret_warnings = await self._retrieve_from_catalog(
                 profile=profile,
                 criteria=criteria,
                 options=options,
@@ -108,9 +116,43 @@ class MatchingAgent:
             "multi_agent.matcher.retrieve",
             parent_run_id=parent_run_id,
             projects_n=len(projects_jobs),
+            pool_jobs_n=len(pool_job_ids),
         )
 
+        # 2b. Concurrent freshness check across all retrieved projects before match-skills & L3 fan-out
+        if self.core_rpc is not None and projects_jobs:
+            if on_stage:
+                on_stage("s8_freshness")
+            before_projects = len(projects_jobs)
+            fresh_inputs = [
+                {"project_id": pid, "jobs": jobs} for pid, jobs in projects_jobs.items()
+            ]
+            (
+                verified_projects,
+                fresh_warnings,
+                _is_partial,
+            ) = await check_projects_freshness_concurrent(
+                projects=fresh_inputs,
+                rpc=self.core_rpc,
+                concurrency=8,
+            )
+            for fw in fresh_warnings:
+                if not any(w.get("code") == fw for w in warnings):
+                    warnings.append({"code": fw, "message": fw})
+            projects_jobs = {
+                vp["project_id"]: vp["jobs"] for vp in verified_projects if vp.get("jobs")
+            }
+            log_step(
+                "multi_agent.matcher.freshness",
+                parent_run_id=parent_run_id,
+                before_projects=before_projects,
+                after_projects=len(projects_jobs),
+                after_jobs=sum(len(j) for j in projects_jobs.values()),
+            )
+
         # 3. Match skills and classify full retrieved pool concurrently (exact pipeline.py parity)
+        if on_stage:
+            on_stage("s5b_skill_match")
         authorize_skill(self.role, "match-skills")
         authorize_tool(self.role, "classify_cv_jd_match")
 
@@ -181,6 +223,7 @@ class MatchingAgent:
         return MatchingAgentOutput(
             profile=profile,
             classified_matches=classified,
+            pool_job_ids=pool_job_ids,
             warnings=warnings,
             stop_reason=stop_reason,
             tokens_in=budget.usage.input_tokens or 0,
@@ -193,9 +236,10 @@ class MatchingAgent:
         criteria: MatchCriteria,
         options: PipelineOptions,
         budget: RunBudget,
-    ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, str]]]:
+    ) -> tuple[dict[str, list[dict[str, Any]]], list[str], list[dict[str, str]]]:
         warnings: list[dict[str, str]] = []
         projects_jobs: dict[str, list[dict[str, Any]]] = {}
+        pool_job_ids: list[str] = []
         loop_detector = LoopDetector(window_size=6)
 
         store_usable = self.store is not None and (
@@ -209,7 +253,7 @@ class MatchingAgent:
                     "message": "Local job_index is unavailable; ensure `make migrate-jobs` has been run.",
                 }
             )
-            return projects_jobs, warnings
+            return projects_jobs, pool_job_ids, warnings
 
         q0, queries, lexical = build_queries(profile)
         skill_names = [s if isinstance(s, str) else s.name for s in (profile.skills or [])]
@@ -225,15 +269,19 @@ class MatchingAgent:
 
         dense_lists, lex_hits = await self.store.hybrid_search(
             dense_queries=dense_queries,
-            lexical=lexical,
+            lexical=lexical if options.lexical else "",
             criteria=criteria,
             top=options.list_size,
         )
-        fused = rrf_fuse(dense_lists + [lex_hits], k=60)[: options.pool_size]
-        rows = await self.store.get_rows([h.job_id for h in fused])
+        fused_inputs = list(dense_lists)
+        if options.lexical:
+            fused_inputs.append(lex_hits)
+        fused = rrf_fuse(fused_inputs, k=60)[: options.pool_size]
+        pool_job_ids = [h.job_id for h in fused]
+        rows = await self.store.get_rows(pool_job_ids)
         for r in rows:
             projects_jobs.setdefault(r.project_id, []).append(self._index_row_to_job(r))
-        return projects_jobs, warnings
+        return projects_jobs, pool_job_ids, warnings
 
     @staticmethod
     def _index_row_to_job(r: IndexRow) -> dict[str, Any]:

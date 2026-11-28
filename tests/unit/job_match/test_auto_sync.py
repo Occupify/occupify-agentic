@@ -96,7 +96,9 @@ async def test_ensure_project_in_db_cache_miss_triggers_producer_and_upserts():
     }
 
     with (
-        patch("app.features.job_match.index.sync.publish_event", new_callable=AsyncMock) as mock_pub,
+        patch(
+            "app.features.job_match.index.sync.publish_event", new_callable=AsyncMock
+        ) as mock_pub,
         patch(
             "app.features.job_match.index.sync.sync_single_project", new_callable=AsyncMock
         ) as mock_sync,
