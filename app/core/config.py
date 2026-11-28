@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     JOB_MATCH_MAX_INPUT_TOKENS: int = 2000000
     JOB_MATCH_MAX_OUTPUT_TOKENS: int = 300000
     JOB_MATCH_LLM_CONCURRENCY: int = 4
+    JOB_MATCH_MULTI_AGENT: bool = True
 
     def model_post_init(self, __context: Any) -> None:
         assert self.JOB_MATCH_TOOL_TIMEOUT_S <= 240, "JOB_MATCH_TOOL_TIMEOUT_S must be <= 240"

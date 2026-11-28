@@ -6,7 +6,7 @@
   let currentSessionId = null;
   let isStreaming = false;
   let isLogPaused = false;
-  let logScope = "session"; // 'all' | 'session'
+  let logScope = "all"; // 'all' | 'session'
   let logEntries = [];
   const MAX_LOG_ROWS = 500;
   let eventSource = null;
@@ -65,6 +65,7 @@
   const stateBlockersEl = document.getElementById("state-blockers");
   const stateMemoryCountEl = document.getElementById("state-memory-count");
   const stateMemoryItemsEl = document.getElementById("state-memory-items");
+  const clearMemoryBtn = document.getElementById("clear-memory-btn");
 
   async function refreshStateAndMemory(sessionId) {
     const targetSession = sessionId || "new";
@@ -96,10 +97,35 @@
         } else {
           stateMemoryItemsEl.innerHTML = "";
           mem.forEach(it => {
-            const pill = document.createElement("span");
+            const pill = document.createElement("div");
             pill.className = `memory-pill ${it.is_confirmed ? "confirmed" : "inferred"}`;
             pill.title = `Source: ${it.source} | Confidence: ${it.confidence}`;
-            pill.textContent = `[${it.category}] ${it.key}: ${typeof it.value === "object" ? JSON.stringify(it.value) : it.value} (${it.is_confirmed ? "✓" : "?"})`;
+
+            const textSpan = document.createElement("span");
+            textSpan.className = "memory-pill-text";
+            textSpan.textContent = `[${it.category}] ${it.key}: ${typeof it.value === "object" ? JSON.stringify(it.value) : it.value} (${it.is_confirmed ? "✓" : "?"})`;
+
+            const removeBtn = document.createElement("button");
+            removeBtn.type = "button";
+            removeBtn.className = "memory-pill-remove";
+            removeBtn.innerHTML = "&times;";
+            removeBtn.title = `Xóa fact [${it.category}] ${it.key}`;
+            removeBtn.addEventListener("click", async (e) => {
+              e.stopPropagation();
+              if (!confirm(`Xóa ghi nhớ [${it.category}] ${it.key}?`)) return;
+              try {
+                const delRes = await fetch(`/ai/chat/memory?category=${encodeURIComponent(it.category)}&key=${encodeURIComponent(it.key)}`, {
+                  method: "DELETE",
+                  headers: getHeaders(),
+                });
+                if (delRes.ok) {
+                  await refreshStateAndMemory(sessionId);
+                }
+              } catch (_) {}
+            });
+
+            pill.appendChild(textSpan);
+            pill.appendChild(removeBtn);
             stateMemoryItemsEl.appendChild(pill);
           });
         }
@@ -1115,6 +1141,29 @@
       resetTokenStats();
       renderAllLogsAndTraces();
     });
+
+    // Clear active user memory & checkpoints
+    if (clearMemoryBtn) {
+      clearMemoryBtn.addEventListener("click", async function () {
+        if (!confirm("Bạn có chắc chắn muốn xóa toàn bộ memory facts và checkpoints của user này không?")) {
+          return;
+        }
+        try {
+          const res = await fetch("/ai/chat/memory", {
+            method: "DELETE",
+            headers: getHeaders(),
+          });
+          if (res.ok) {
+            await refreshStateAndMemory(currentSessionId);
+          } else {
+            alert("Không thể xóa user memory. Vui lòng thử lại.");
+          }
+        } catch (err) {
+          console.error("Failed to clear memory:", err);
+          alert("Lỗi kết nối khi xóa user memory.");
+        }
+      });
+    }
   }
 
   async function fetchRecentLogs() {
@@ -1216,6 +1265,9 @@
       ev.startsWith("state.") ||
       ev.startsWith("memory.") ||
       ev.startsWith("job_match.") ||
+      ev.startsWith("multi_agent.") ||
+      ev.startsWith("job_sync.") ||
+      ev.startsWith("role_policy.") ||
       ev.startsWith("tool.")
     ) {
       return true;
@@ -1260,6 +1312,85 @@
     } else if (ev.startsWith("memory.")) {
       badgeText = "MEMORY";
       titleText = ev === "memory.recorded" ? "Recorded new user memory" : "Loaded active memory";
+    } else if (ev.startsWith("multi_agent.coordinator.")) {
+      el.classList.add("trace-coordinator");
+      badgeText = "COORDINATOR";
+      const action = ev.replace("multi_agent.coordinator.", "");
+      if (action === "start") {
+        titleText = "Orchestrator started";
+        subText = entry.trace_id ? `trace: ${String(entry.trace_id).slice(0, 8)} · lang: ${entry.lang || "vi"}` : "";
+      } else if (action === "allocate") {
+        titleText = `Allocated → ${entry.target_agent || "subagent"}`;
+      } else if (action === "parallel_fanout") {
+        const targets = Array.isArray(entry.targets) ? entry.targets.join(" || ") : "ranker || explainer";
+        titleText = `Parallel fan-out → ${targets}`;
+        if (entry.lang) subText = `shared brief lang: ${entry.lang}`;
+      } else if (action === "aggregated") {
+        titleText = `Aggregated ${entry.ranked_n ?? 0} ranked items`;
+        if (entry.rejected_hallucinations) subText = `rejected hallucinations: ${entry.rejected_hallucinations}`;
+      } else if (action === "end") {
+        titleText = `Orchestrator finished (${entry.ranked_n ?? 0} ranked)`;
+        if (entry.tokens_in || entry.tokens_out) {
+          subText = `Tokens: ${entry.tokens_in ?? 0} in / ${entry.tokens_out ?? 0} out`;
+        } else if (entry.outcome) {
+          subText = `Outcome: ${entry.outcome}`;
+        }
+      } else {
+        titleText = `Coordinator: ${action}`;
+      }
+    } else if (ev.startsWith("multi_agent.matcher.")) {
+      el.classList.add("trace-matcher");
+      badgeText = "MATCHER";
+      const action = ev.replace("multi_agent.matcher.", "");
+      if (action === "profile") {
+        titleText = `Extracted profile (${entry.skills_n ?? 0} skills)`;
+      } else if (action === "retrieve") {
+        titleText = `Retrieved ${entry.projects_n ?? 0} candidate projects`;
+      } else if (action === "classify") {
+        titleText = `Classified ${entry.classified_n ?? 0} jobs`;
+      } else if (action === "end") {
+        titleText = `Matcher done (${entry.stop_reason || "ok"})`;
+      } else {
+        titleText = `Matcher: ${action}`;
+      }
+    } else if (ev.startsWith("multi_agent.ranker.")) {
+      el.classList.add("trace-ranker");
+      badgeText = "RANKER";
+      const action = ev.replace("multi_agent.ranker.", "");
+      if (action === "rerank") {
+        titleText = `Reranked ${entry.filtered_n ?? 0} jobs`;
+        subText = `cross-encoder: ${entry.reranker_available ? "active" : "degraded"}`;
+      } else if (action === "end") {
+        titleText = `Ranker finished (${entry.ranked_n ?? 0} ranked)`;
+      } else {
+        titleText = `Ranker: ${action}`;
+      }
+    } else if (ev.startsWith("multi_agent.explainer.")) {
+      el.classList.add("trace-explainer");
+      badgeText = "EXPLAINER";
+      const action = ev.replace("multi_agent.explainer.", "");
+      if (action === "end") {
+        titleText = `Explainer finished (${entry.explained_n ?? 0} explained)`;
+        if (entry.rejected_hallucinations) {
+          subText = `rejected hallucinations: ${entry.rejected_hallucinations}`;
+        }
+      } else {
+        titleText = `Explainer: ${action}`;
+      }
+    } else if (ev.startsWith("job_sync.")) {
+      el.classList.add("trace-sync");
+      badgeText = "SYNC";
+      const action = ev.replace("job_sync.", "").replace(/_/g, " ");
+      titleText = `Job Sync: ${action}`;
+      const parts = [];
+      if (entry.project_id) parts.push(`project: ${String(entry.project_id).slice(0, 8)}`);
+      if (typeof entry.jobs_n === "number") parts.push(`jobs: ${entry.jobs_n}`);
+      if (entry.routing_key) parts.push(`route: ${entry.routing_key}`);
+      subText = parts.join(" · ");
+    } else if (ev.startsWith("role_policy.")) {
+      el.classList.add("trace-policy");
+      badgeText = "POLICY";
+      titleText = `Role denied: ${entry.role || "?"} → ${entry.target_name || "?"}`;
     } else if (ev.startsWith("job_match.") || ev.startsWith("tool.")) {
       badgeText = "TOOL";
       titleText = `Tool: ${ev}`;

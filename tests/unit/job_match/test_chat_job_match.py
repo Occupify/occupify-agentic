@@ -494,3 +494,137 @@ def test_outcome_renderings():
 
     vi_internal = render_job_match_markdown([], {}, [], "INTERNAL_ERROR", lang="vi")
     assert "Đã xảy ra lỗi" in vi_internal
+
+
+@pytest.mark.asyncio
+async def test_hide_after_job_match_completed_prevents_repeat_tool_call():
+    from pydantic_ai import ToolDefinition
+
+    from app.features.chat.agent import _hide_after_job_match_completed
+
+    user = CurrentUser(user_id="u1", role="ROLE_USER")
+    tool_def = ToolDefinition(name="match_jobs_for_cv", description="Match jobs")
+
+    ctx = MagicMock()
+    ctx.deps = AgentDeps(user=user, job_match_memo=None)
+    assert await _hide_after_job_match_completed(ctx, tool_def) is tool_def
+
+    ctx.deps.job_match_memo = {"outcome": "OK", "itemCount": 3}
+    assert await _hide_after_job_match_completed(ctx, tool_def) is None
+
+
+@pytest.mark.asyncio
+async def test_stream_suppresses_post_tool_deltas_when_job_match_block_ready(test_db):
+    service = ChatService(test_db)
+    user = CurrentUser(user_id="u-suppress", role="ROLE_USER", email="u-suppress@test.com")
+
+    from app.agents.runner import AgentStreamDelta, AgentStreamDone, AgentStreamMeta
+
+    async def fake_stream_agent(agent, prompt, deps, use_case, history):
+        yield AgentStreamMeta(run_id="run-sup", model="test-model", trace_id="trace-sup")
+        yield AgentStreamDelta(content="Here are the best matches:")
+        deps.job_match_block = "\n### 🎯 Matching Jobs\n1. Real Job (83%)"
+        # Simulated hallucinated post-tool output from LLM after match_jobs_for_cv returned
+        yield AgentStreamDelta(content="\n## Top 10 Invented (95%)")
+        yield AgentStreamDone(
+            run_id="run-sup",
+            output="Here are the best matches:\n## Top 10 Invented (95%)",
+            model="test-model",
+            tokens_in=50,
+            tokens_out=20,
+            user_model_messages=[],
+            assistant_model_messages=[],
+            latency_ms=100,
+        )
+
+    with patch("app.features.chat.service.stream_agent", side_effect=fake_stream_agent):
+        events = []
+        async for chunk in service.stream_chat_turn(user=user, message="Find jobs"):
+            events.append(chunk)
+
+    joined = "".join(events)
+    assert "Here are the best matches:" in joined
+    assert "1. Real Job (83%)" in joined
+    assert "Top 10 Invented (95%)" not in joined
+
+
+def test_render_job_match_markdown_uses_unique_sequential_job_numbers_within_same_project():
+    items = [
+        {
+            "rank": 1,
+            "projectId": "p1",
+            "projectTitle": "Hospital Booking Backend",
+            "match_score": 84,
+            "jobs": [
+                {
+                    "jobId": "j1",
+                    "title": "Backend Developer",
+                    "match_score": 84,
+                    "matched_skills": ["Java", "Spring Boot"],
+                    "summary": "Great fit",
+                },
+                {
+                    "jobId": "j2",
+                    "title": "DevOps Engineer",
+                    "match_score": 55,
+                    "matched_skills": ["Docker"],
+                    "summary": "Partial fit",
+                },
+            ],
+        },
+        {
+            "rank": 2,
+            "projectId": "p2",
+            "projectTitle": "Analytics Portal",
+            "match_score": 50,
+            "jobs": [
+                {
+                    "jobId": "j3",
+                    "title": "Data Engineer",
+                    "match_score": 50,
+                    "matched_skills": ["SQL"],
+                    "summary": "Okay fit",
+                }
+            ],
+        },
+    ]
+
+    md = render_job_match_markdown(items, {}, [], "OK", lang="vi")
+    assert "#### 1. Backend Developer — Hospital Booking Backend (Độ phù hợp: 84%)" in md
+    assert "#### 2. DevOps Engineer — Hospital Booking Backend (Độ phù hợp: 55%)" in md
+    assert "#### 3. Data Engineer — Analytics Portal (Độ phù hợp: 50%)" in md
+
+
+def test_render_job_match_markdown_does_not_leak_required_skills_when_matched_empty():
+    items = [
+        {
+            "rank": 1,
+            "projectId": "p1",
+            "projectTitle": "Hospital Booking Backend",
+            "match_score": 55,
+            "jobs": [
+                {
+                    "jobId": "j1",
+                    "title": "Backend Developer (Java Spring Boot)",
+                    "match_score": 55,
+                    "skills": ["Java", "Spring Boot", "PostgreSQL"],
+                    "matched_skills": ["PostgreSQL"],
+                    "summary": "Missing Java/Spring Boot",
+                },
+                {
+                    "jobId": "j2",
+                    "title": "Data Analyst",
+                    "match_score": 48,
+                    "skills": ["PowerBI", "DAX"],
+                    "matched_skills": [],
+                    "summary": "No matched skills",
+                },
+            ],
+        }
+    ]
+
+    md = render_job_match_markdown(items, {}, [], "OK", lang="vi")
+    assert "- **Kỹ năng phù hợp:** PostgreSQL" in md
+    assert "Java, Spring Boot" not in md
+    assert "- **Kỹ năng phù hợp:** Đang cập nhật" in md
+    assert "PowerBI" not in md

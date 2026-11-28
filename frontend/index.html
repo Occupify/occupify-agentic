@@ -126,8 +126,8 @@
           </div>
           <div class="log-controls">
             <div class="filter-group">
-              <label><input type="radio" name="log-scope" id="log-filter-session" value="session" checked> Chat</label>
-              <label><input type="radio" name="log-scope" id="log-filter-all" value="all"> All</label>
+              <label><input type="radio" name="log-scope" id="log-filter-session" value="session"> Chat</label>
+              <label><input type="radio" name="log-scope" id="log-filter-all" value="all" checked> All</label>
             </div>
             <button type="button" id="log-pause-btn" class="btn btn-xs" title="Pause live updates">Pause</button>
             <button type="button" id="log-clear-btn" class="btn btn-xs btn-outline" title="Clear log entries">Clear</button>
@@ -166,6 +166,7 @@
             <div class="state-memory-box">
               <div class="state-memory-title">
                 <span>Active User Memory (<span id="state-memory-count">0</span>)</span>
+                <button type="button" id="clear-memory-btn" class="btn btn-xs btn-outline-danger" title="Xóa toàn bộ memory facts & checkpoints của người dùng">Clear All</button>
               </div>
               <div id="state-memory-items" class="state-memory-items">
                 <span class="empty-hint">No facts stored for this user yet</span>

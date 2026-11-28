@@ -17,7 +17,9 @@ from app.features.job_match.index.store import (
 )
 from app.features.job_match.ports import IndexRow
 from app.features.job_match.sanitize import DOC_TEXT_VERSION, sanitize_project
+from app.messaging.broker import publish_event
 from app.messaging.core_client import get_core_rpc
+from app.messaging.topology import PROJECT_SYNC_REQUEST_ROUTING_KEY
 from app.ml import get_embedder
 
 logger = logging.getLogger(__name__)
@@ -62,7 +64,7 @@ async def sync_single_project(
             embedder = get_embedder()
 
         texts = [r.doc_text for r in recruiting_rows]
-        vectors = embedder.embed(texts)
+        vectors = await asyncio.to_thread(embedder.embed, texts)
 
         upserted = await upsert_jobs(session, recruiting_rows, vectors)
         log_step("job_sync.project_upserted", project_id=proj_id, jobs_n=upserted)
@@ -130,7 +132,7 @@ async def sync_all_jobs_in_background(
     for i in range(0, len(all_recruiting_rows), batch_size):
         batch = all_recruiting_rows[i : i + batch_size]
         texts = [r.doc_text for r in batch]
-        vectors = embedder.embed(texts)
+        vectors = await asyncio.to_thread(embedder.embed, texts)
 
         async with session_maker() as session:
             await upsert_jobs(session, batch, vectors)
@@ -170,3 +172,80 @@ async def sync_all_jobs_in_background(
     logger.info("Background sync complete: %d jobs synced in %d ms", total_synced, elapsed_ms)
     log_step("index.sync_complete", jobs_n=total_synced, ms=elapsed_ms)
     return total_synced
+
+
+def _row_to_index_row(row: JobIndexRow) -> IndexRow:
+    return IndexRow(
+        job_id=row.job_id,
+        project_id=row.project_id,
+        project_title=row.project_title,
+        project_description=row.project_description,
+        job_title=row.job_title,
+        job_description=row.job_description,
+        skills=list(row.skills or []),
+        requirements=list(row.requirements or []),
+        salary_type=row.salary_type,
+        budget_min=row.budget_min,
+        budget_max=row.budget_max,
+        experience_level=row.experience_level,
+        period=row.period,
+        hours_per_day=row.hours_per_day,
+        project_status=row.project_status,
+        job_status=row.job_status,
+        doc_text=row.doc_text,
+    )
+
+
+async def ensure_project_in_db(
+    session: Any,
+    project_id: str,
+    core_rpc: Any = None,
+    embedder: Any = None,
+) -> list[IndexRow]:
+    """
+    DB-first cache-aside lookup for a specific project_id.
+    1. Checks local PostgreSQL job_index first (avoids distributed RPC to Core).
+    2. On DB cache miss, publishes sync request event via RabbitMQ producer,
+       fetches latest project & jobs via core.project.get RPC, upserts into DB,
+       and returns the synced IndexRow list.
+    """
+    stmt = select(JobIndexRow).where(JobIndexRow.project_id == project_id)
+    res = await session.execute(stmt)
+    existing = list(res.scalars().all())
+    if existing:
+        log_step("job_sync.cache_hit", project_id=project_id, jobs_n=len(existing))
+        return [_row_to_index_row(r) for r in existing]
+
+    log_step("job_sync.cache_miss", project_id=project_id)
+    await publish_event(
+        PROJECT_SYNC_REQUEST_ROUTING_KEY,
+        {"projectId": project_id, "reason": "cache_miss"},
+    )
+
+    if core_rpc is None:
+        core_rpc = get_core_rpc()
+    try:
+        reply = await core_rpc.call("core.project.get", {"projectId": project_id})
+    except Exception as exc:
+        log_step(
+            "job_sync.producer_error",
+            project_id=project_id,
+            error_type=type(exc).__name__,
+        )
+        return []
+
+    if not reply or not reply.get("ok"):
+        log_step("job_sync.producer_not_found", project_id=project_id)
+        return []
+
+    outer = reply.get("data") or {}
+    project_data = outer.get("data") if isinstance(outer.get("data"), dict) else outer
+    if not project_data or not isinstance(project_data, dict):
+        return []
+
+    upserted = await sync_single_project(project_data, embedder=embedder)
+    log_step("job_sync.producer_synced", project_id=project_id, jobs_n=upserted)
+
+    res_after = await session.execute(stmt)
+    rows_after = list(res_after.scalars().all())
+    return [_row_to_index_row(r) for r in rows_after]

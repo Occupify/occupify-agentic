@@ -1,0 +1,232 @@
+{
+  "orchestrator": "multi_agent",
+  "llm_model": "glm-4.5-air",
+  "git_sha": "8d3c9dcc158bb2ab76f8f306e3a34b6bf0531226",
+  "scoring_version": "v2",
+  "generated_at_utc": "2026-11-27T17:16:47Z",
+  "g1": null,
+  "freshness": null,
+  "injection": null,
+  "forced_search": null,
+  "ablation": null,
+  "g2": null,
+  "g3": null,
+  "g4": null,
+  "g5": null,
+  "gt": {
+    "pair_results": [
+      {
+        "id": "gt-norm-cva-java",
+        "cv_id": "cv-a",
+        "job_id": "b1000000-0000-0000-0000-000000000301",
+        "outcome": "OK",
+        "score": 84.0,
+        "skill_verdicts": {
+          "Java": "exact",
+          "Spring Boot": "exact",
+          "PostgreSQL": "exact",
+          "RESTful API": "exact"
+        },
+        "requirement_statuses": {
+          "\u00cdt nh\u1ea5t 2 n\u0103m kinh nghi\u1ec7m Java/Spring Boot": "met",
+          "Hi\u1ec3u JPA/Hibernate v\u00e0 t\u1ed1i \u01b0u truy v\u1ea5n SQL": "met",
+          "Bi\u1ebft vi\u1ebft unit test v\u1edbi JUnit": "met"
+        },
+        "error": null
+      },
+      {
+        "id": "gt-norm-cvb-uiux",
+        "cv_id": "cv-b",
+        "job_id": "b1000000-0000-0000-0000-000000000101",
+        "outcome": "OK",
+        "score": 71.0,
+        "skill_verdicts": {
+          "Figma": "exact",
+          "Design System": "exact",
+          "User Flow": "exact",
+          "Fintech": "missing"
+        },
+        "requirement_statuses": {
+          "T\u1ed1i thi\u1ec3u 4 n\u0103m kinh nghi\u1ec7m thi\u1ebft k\u1ebf s\u1ea3n ph\u1ea9m s\u1ed1 (Fintech/Banking l\u00e0 l\u1ee3i th\u1ebf)": "met",
+          "Th\u00e0nh th\u1ea1o Figma, Design Tokens, Variables v\u00e0 Interactive Components": "met",
+          "Kinh nghi\u1ec7m ph\u1ed1i h\u1ee3p v\u1edbi l\u1eadp tr\u00ecnh vi\u00ean iOS/Android qua Figma Dev Mode": "unclear"
+        },
+        "error": null
+      },
+      {
+        "id": "gt-norm-cvb-motion",
+        "cv_id": "cv-b",
+        "job_id": "b1000000-0000-0000-0000-000000000102",
+        "outcome": "OK",
+        "score": 71.0,
+        "skill_verdicts": {
+          "Micro-interactions": "exact",
+          "ProtoPie": "exact",
+          "Lottie": "exact",
+          "Mobile UX": "exact"
+        },
+        "requirement_statuses": {
+          "\u00cdt nh\u1ea5t 2 n\u0103m thi\u1ebft k\u1ebf Motion & Interaction cho \u1ee9ng d\u1ee5ng di \u0111\u1ed9ng": "met",
+          "Th\u00e0nh th\u1ea1o ProtoPie, After Effects, Lottie ho\u1eb7c Rive": "met",
+          "Am hi\u1ec3u Human Interface Guidelines v\u00e0 Material Design 3": "unclear"
+        },
+        "error": null
+      },
+      {
+        "id": "gt-norm-cvb-checkout",
+        "cv_id": "cv-b",
+        "job_id": "b1000000-0000-0000-0000-000000000201",
+        "outcome": "OK",
+        "score": 0.0,
+        "skill_verdicts": {},
+        "requirement_statuses": {},
+        "error": null
+      },
+      {
+        "id": "gt-norm-cvc-ai",
+        "cv_id": "cv-c",
+        "job_id": "b1000000-0000-0000-0000-000000000801",
+        "outcome": "OK",
+        "score": 77.0,
+        "skill_verdicts": {
+          "Python": "exact",
+          "LLM": "exact",
+          "RAG": "exact",
+          "LangChain": "exact",
+          "FastAPI": "exact",
+          "Vector Database": "exact"
+        },
+        "requirement_statuses": {
+          "\u0110\u00e3 tri\u1ec3n khai \u00edt nh\u1ea5t 1 h\u1ec7 th\u1ed1ng RAG th\u1ef1c t\u1ebf": "met",
+          "Hi\u1ec3u embedding \u0111a ng\u00f4n ng\u1eef v\u00e0 \u0111\u00e1nh gi\u00e1 retrieval (Recall@k, MRR)": "unclear"
+        },
+        "error": null
+      },
+      {
+        "id": "gt-edge-cva-devops",
+        "cv_id": "cv-a",
+        "job_id": "b1000000-0000-0000-0000-000000000302",
+        "outcome": "OK",
+        "score": 55.0,
+        "skill_verdicts": {
+          "Docker": "exact",
+          "CI/CD": "exact",
+          "Kubernetes": "missing",
+          "GitHub Actions": "missing"
+        },
+        "requirement_statuses": {
+          "Kinh nghi\u1ec7m tri\u1ec3n khai Kubernetes tr\u00ean m\u00f4i tr\u01b0\u1eddng production": "unclear",
+          "Vi\u1ebft pipeline GitHub Actions ho\u1eb7c GitLab CI": "unclear"
+        },
+        "error": null
+      },
+      {
+        "id": "gt-edge-cva-node",
+        "cv_id": "cv-a",
+        "job_id": "b1000000-0000-0000-0000-000000000401",
+        "outcome": "OK",
+        "score": 0.0,
+        "skill_verdicts": {},
+        "requirement_statuses": {},
+        "error": null
+      },
+      {
+        "id": "gt-edge-cvb-visual",
+        "cv_id": "cv-b",
+        "job_id": "b1000000-0000-0000-0000-000000000202",
+        "outcome": "OK",
+        "score": 47.0,
+        "skill_verdicts": {
+          "Figma": "exact",
+          "Photoshop": "missing",
+          "Campaign Design": "missing",
+          "Visual Hierarchy": "missing"
+        },
+        "requirement_statuses": {
+          "Gu th\u1ea9m m\u1ef9 hi\u1ec7n \u0111\u1ea1i, phong c\u00e1ch visual th\u01b0\u01a1ng m\u1ea1i \u0111i\u1ec7n t\u1eed": "unclear",
+          "Thi\u1ebft k\u1ebf nhanh d\u01b0\u1edbi \u00e1p l\u1ef1c th\u1eddi gian chi\u1ebfn d\u1ecbch": "met"
+        },
+        "error": null
+      },
+      {
+        "id": "gt-edge-cvc-analyst",
+        "cv_id": "cv-c",
+        "job_id": "b1000000-0000-0000-0000-000000000701",
+        "outcome": "OK",
+        "score": 55.0,
+        "skill_verdicts": {
+          "SQL": "exact",
+          "Python": "exact",
+          "PowerBI": "missing",
+          "Excel": "missing"
+        },
+        "requirement_statuses": {
+          "Th\u00e0nh th\u1ea1o SQL v\u00e0 DAX": "met",
+          "Kinh nghi\u1ec7m tr\u00ecnh b\u00e0y b\u00e1o c\u00e1o cho c\u1ea5p qu\u1ea3n l\u00fd": "unclear"
+        },
+        "error": null
+      },
+      {
+        "id": "gt-edge-cvc-dataeng",
+        "cv_id": "cv-c",
+        "job_id": "b1000000-0000-0000-0000-000000000901",
+        "outcome": "OK",
+        "score": 47.0,
+        "skill_verdicts": {
+          "Python": "exact",
+          "SQL": "exact",
+          "Apache Airflow": "missing",
+          "Apache Spark": "missing",
+          "AWS": "missing"
+        },
+        "requirement_statuses": {
+          "4+ n\u0103m l\u00e0m data engineering": "not_met",
+          "Kinh nghi\u1ec7m x\u1eed l\u00fd d\u1eef li\u1ec7u quy m\u00f4 h\u00e0ng t\u1ef7 b\u1ea3n ghi": "unclear"
+        },
+        "error": null
+      }
+    ],
+    "scores_by_cv_job": {
+      "cv-a": {
+        "b1000000-0000-0000-0000-000000000301": 84.0,
+        "b1000000-0000-0000-0000-000000000302": 55.0,
+        "b1000000-0000-0000-0000-000000001501": 49.0
+      },
+      "cv-b": {
+        "b1000000-0000-0000-0000-000000000101": 71.0,
+        "b1000000-0000-0000-0000-000000000102": 71.0,
+        "b1000000-0000-0000-0000-000000000202": 47.0
+      },
+      "cv-c": {
+        "b1000000-0000-0000-0000-000000000801": 77.0,
+        "b1000000-0000-0000-0000-000000000701": 55.0,
+        "b1000000-0000-0000-0000-000000000301": 48.0,
+        "b1000000-0000-0000-0000-000000000401": 47.0,
+        "b1000000-0000-0000-0000-000000000901": 47.0
+      }
+    },
+    "runs": [
+      {
+        "cv_id": "cv-a",
+        "duration_ms": 54298.6263820203,
+        "tokens_in": 77521,
+        "tokens_out": 10218,
+        "cost_usd": 0.012283
+      },
+      {
+        "cv_id": "cv-b",
+        "duration_ms": 56941.756004001945,
+        "tokens_in": 79560,
+        "tokens_out": 10277,
+        "cost_usd": 0.012577
+      },
+      {
+        "cv_id": "cv-c",
+        "duration_ms": 57450.16169000883,
+        "tokens_in": 78014,
+        "tokens_out": 10113,
+        "cost_usd": 0.012338
+      }
+    ]
+  }
+}

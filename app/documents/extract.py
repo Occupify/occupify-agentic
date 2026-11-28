@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import sys
+import threading
 import time
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +19,8 @@ from app.core.logging import log_step
 from app.documents.cv_parser import parse_cv
 
 _ocr_model = None
+# PDFium (pypdfium2) is not thread-safe; serialize all C-extension calls across threads.
+_PDFIUM_LOCK = threading.Lock()
 
 
 def get_ocr_model():
@@ -54,15 +57,16 @@ def validate_pdf_bytes(content: bytes, filename: str = "document.pdf") -> int:
     if not content.startswith(b"%PDF"):
         raise FileInvalidError(filename, "not a PDF (invalid file header)")
 
-    try:
-        doc = pdfium.PdfDocument(BytesIO(content))
-    except Exception as e:
-        raise FileInvalidError(filename, f"cannot parse PDF: {e!s}")
+    with _PDFIUM_LOCK:
+        try:
+            doc = pdfium.PdfDocument(BytesIO(content))
+        except Exception as e:
+            raise FileInvalidError(filename, f"cannot parse PDF: {e!s}")
 
-    try:
-        page_count = len(doc)
-    except Exception:
-        raise FileInvalidError(filename, "password-protected or encrypted")
+        try:
+            page_count = len(doc)
+        except Exception:
+            raise FileInvalidError(filename, "password-protected or encrypted")
 
     if page_count > settings.PDF_MAX_PAGES:
         raise FileInvalidError(
@@ -107,14 +111,15 @@ def extract_cv(
 
 def _extract_pdfium_text(content: bytes) -> tuple[str, int]:
     """Fallback text extractor using pypdfium2."""
-    doc = pdfium.PdfDocument(BytesIO(content))
-    page_count = len(doc)
-    pages_text: list[str] = []
-    for page in doc:
-        text_page = page.get_textpage()
-        text = text_page.get_text_range()
-        if text and text.strip():
-            pages_text.append(text.strip())
+    with _PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(BytesIO(content))
+        page_count = len(doc)
+        pages_text: list[str] = []
+        for page in doc:
+            text_page = page.get_textpage()
+            text = text_page.get_text_range()
+            if text and text.strip():
+                pages_text.append(text.strip())
     return "\n\n".join(pages_text), page_count
 
 
