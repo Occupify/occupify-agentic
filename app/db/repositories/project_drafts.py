@@ -362,6 +362,40 @@ class ProjectDraftRepository:
             raise DraftConflict("Existing chat identity has no authoritative Draft receipt")
         return receipt
 
+    async def optional_offer_status(self, session_id: str) -> str:
+        """Delivery proof across revisions, or a pending reservation; never a read ack."""
+        import hashlib
+
+        state = await self.get(session_id)  # Owner/version checks before receipt/message reads.
+        rows = await self.db.scalars(
+            select(ProjectDraftTurnReceipt).where(
+                ProjectDraftTurnReceipt.draft_id == state.draft_id
+            )
+        )
+        status = "none"
+        for row in rows:
+            if row.outcome_metadata.get("optional_offer_version") != 1:
+                continue
+            if row.execution_status != "DELIVERED":
+                status = "pending"
+                continue
+            message = await self.db.scalar(
+                select(ChatMessage).where(
+                    ChatMessage.id == row.message_id,
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.user_id == self.user_id,
+                    ChatMessage.role == "assistant",
+                    ChatMessage.status == "complete",
+                )
+            )
+            if (
+                not message
+                or hashlib.sha256(message.display_text.encode()).hexdigest() != row.render_hash
+            ):
+                raise DraftConflict("Optional invitation delivery proof is inconsistent")
+            return "delivered"
+        return status
+
     async def asked_fields(self, session_id: str) -> set[str]:
         state = await self.get(session_id)
         rows = await self.db.scalars(

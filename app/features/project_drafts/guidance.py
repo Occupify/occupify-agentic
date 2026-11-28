@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from app.features.project_drafts.schemas import FieldId
+from app.features.project_drafts.schemas import REQUIRED, DraftState, FieldId
 
 
 @dataclass(frozen=True)
@@ -73,3 +73,40 @@ RELATED_QUESTION_GROUPS = {
 def question_help(field_id: FieldId) -> str:
     guide = FIELD_GUIDANCE[FieldId(field_id)]
     return f"{guide.explanation} {guide.writing_hint}"
+
+
+OPTIONAL_GROUPS = (
+    (FieldId.START_PRICE,),
+    (FieldId.START_DATE, FieldId.END_DATE),
+    (FieldId.AUDIENCE, FieldId.EXCLUSIONS),
+    (FieldId.EXPERIENCE,),
+    (FieldId.DUE_DATE,),
+)
+
+
+def optional_offer_fields(
+    state: DraftState, changes: list[dict], presentation: dict, status: str
+) -> list[FieldId]:
+    """One soft offer, without changing business slots or readiness."""
+    if (
+        status != "none"
+        or state.missing_required
+        or presentation.get("mode") not in {"collect", "progress"}
+    ):
+        return []
+    if presentation.get("batch_id") or any(
+        s.status == "PROPOSED" and s.input_revision == state.revision for s in state.suggestions
+    ):
+        return []
+    if any("issue" in c for c in changes) or any(s.pending_date for s in state.slots.values()):
+        return []
+    focused = presentation.get("question_focus", [])
+    supplied = [e["field_id"] for e in presentation.get("source_evidence", [])]
+    changed = [c["field_id"] for c in changes if "field_id" in c]
+    if any(f not in REQUIRED for f in [*focused, *supplied, *changed]):
+        return []  # Handle a specific optional request before any generic offer.
+    for group in OPTIONAL_GROUPS:
+        available = [f for f in group if state.slots[f].status == "UNSET"]
+        if available:
+            return available
+    return []

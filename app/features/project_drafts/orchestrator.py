@@ -35,7 +35,7 @@ from app.features.project_drafts.conversation import (
     render_reply,
 )
 from app.features.project_drafts.dates import DatePolicy
-from app.features.project_drafts.guidance import FIELD_GUIDANCE
+from app.features.project_drafts.guidance import FIELD_GUIDANCE, optional_offer_fields
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
 from app.features.project_drafts.service import ProjectDraftService
 from app.features.project_drafts.understanding import Understanding, folded
@@ -216,17 +216,30 @@ class ProjectDraftOrchestrator:
         display_ok = await self.repo.choice_display_verified(
             self.session_id, active_choices(before)
         )
+        offer_status = await self.repo.optional_offer_status(self.session_id)
         # Release the read transaction before provider I/O; CAS revalidates the
         # authoritative revision on commit. No unrelated writes belong here.
         await self.db.rollback()
         tokens_in = tokens_out = 0
         model_error = False
+        optional_deferred = False
         if folded(cleaned) in {"tien do", "xem tien do", "progress", "xem ban nhap", "xem preview"}:
             output = Understanding(
                 mode="preview"
                 if "preview" in folded(cleaned) or "ban nhap" in folded(cleaned)
                 else "progress"
             )
+        elif (
+            offer_status == "delivered"
+            and not active_choices(before)
+            and folded(cleaned)
+            in {"de sau", "bo qua phan bo sung", "chua can bo sung", "khong can bo sung them"}
+        ):
+            output = Understanding(
+                mode="advice",
+                advice="Bạn có thể bổ sung sau; các mục chưa trả lời được giữ nguyên.",
+            )
+            optional_deferred = True
         elif not tail.strip() and decision.kind != "none":
             output = Understanding()
         else:
@@ -255,6 +268,7 @@ class ProjectDraftOrchestrator:
                     ],
                 },
                 "selection_handled_by_backend": decision.kind != "none",
+                "optional_offer_status": offer_status,
                 "business_date": {
                     "today": self.date_policy.today().isoformat(),
                     "zone": "Asia/Ho_Chi_Minh",
@@ -299,6 +313,11 @@ class ProjectDraftOrchestrator:
                 "mode": "advice",
                 "warning": "Chưa nhận được kết quả hợp lệ để cập nhật; các dữ kiện trước được giữ nguyên.",
             }
+        offered_fields = optional_offer_fields(state, changes, presentation, offer_status)
+        if offered_fields:
+            presentation |= {"optional_offer_version": 1, "optional_offer_fields": offered_fields}
+        if optional_deferred:
+            presentation["optional_deferred"] = True
         reply, questions = render_reply(
             state, changes, presentation, await self.repo.asked_fields(self.session_id)
         )

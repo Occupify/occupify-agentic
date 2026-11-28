@@ -6,9 +6,15 @@ from dataclasses import dataclass
 
 from app.features.project_drafts.dates import RANGE, DatePolicy
 from app.features.project_drafts.domain import DraftWorkflow
-from app.features.project_drafts.guidance import RELATED_QUESTION_GROUPS, question_help
+from app.features.project_drafts.guidance import (
+    FIELD_GUIDANCE,
+    OPTIONAL_GROUPS,
+    RELATED_QUESTION_GROUPS,
+    question_help,
+)
 from app.features.project_drafts.schemas import (
     DATE_FIELDS,
+    REQUIRED,
     AcceptanceReceipt,
     CandidateIssue,
     DateRelation,
@@ -361,6 +367,17 @@ def plan_turn(
     )
 
 
+def _reply_blocks(exchange: list[str], progress: list[str], steps: list[str]) -> str:
+    blocks = []
+    if exchange:
+        blocks.append("Trao đổi\n" + "\n".join(exchange))
+    if progress:
+        blocks.append("Tiến độ bản nháp\n" + "\n".join("• " + line for line in progress))
+    if steps:
+        blocks.append("Bước tiếp theo\n" + "\n".join(steps))
+    return "\n\n────────────────────\n\n".join(blocks)
+
+
 def render_reply(
     state: DraftState, changes: list[dict], presentation: dict, asked: set[str]
 ) -> tuple[str, list[str]]:
@@ -379,13 +396,9 @@ def render_reply(
         if date_changes
         else "Các dữ kiện đã có được giữ nguyên trong lượt này."
     ]
+    exchange, steps = [], []
     if presentation.get("advice"):
-        advice_lines = ["Tư vấn tham khảo:", presentation["advice"]]
-        lines = (
-            advice_lines + lines
-            if presentation.get("mode") in {"advice", "explain"}
-            else lines + advice_lines
-        )
+        exchange += ["Tư vấn tham khảo:", presentation["advice"]]
     elif presentation.get("mode") in {"advice", "explain"}:
         focus = presentation.get("question_focus") or []
         fallback = (
@@ -393,7 +406,7 @@ def render_reply(
             if focus
             else "Bạn có thể nêu nhóm thông tin muốn tìm hiểu để mình giải thích hoặc đưa ví dụ phù hợp."
         )
-        lines = [fallback] + lines
+        exchange.append(fallback)
     if presentation.get("warning"):
         lines.append(presentation["warning"])
     for change in changes:
@@ -434,15 +447,22 @@ def render_reply(
             pending = slot.pending_date
             if pending.reason == "DATE_TIME_REQUIRED":
                 lines.append(
-                    f"Đã giữ phần ngày {LABELS[field]}: {pending.day}; chưa có giờ, chưa ghi thành ngày giờ đầy đủ. Nếu muốn dùng mốc này, hãy bổ sung giờ Việt Nam; ngày vẫn là tùy chọn."
+                    f"Đã giữ phần ngày {LABELS[field]}: {pending.day}; chưa có giờ, chưa ghi thành ngày giờ đầy đủ."
                 )
+                hint = "Nếu muốn dùng các mốc ngày đang chờ, có thể gửi lại ngày cùng giờ Việt Nam; đây là thông tin tùy chọn."
+                if hint not in steps:
+                    steps.append(hint)
             elif pending.reason == "DATE_ANCHOR_REQUIRED":
                 lines.append(
-                    "Đã giữ quan hệ hạn bàn giao; còn thiếu ngày kết thúc rõ ràng để tính. Bạn có thể bổ sung hoặc bỏ qua mốc tùy chọn này."
+                    "Đã giữ quan hệ hạn bàn giao; còn thiếu ngày kết thúc rõ ràng để tính."
                 )
+                steps.append("Bạn có thể bổ sung ngày kết thúc hoặc bỏ qua mốc tùy chọn này.")
             else:
                 lines.append(
-                    "Ngày kết thúc đã đổi; hạn bàn giao dẫn xuất cũ không còn được dùng. Đã giữ quan hệ gốc, hãy áp dụng lại quan hệ nếu vẫn muốn dùng."
+                    "Ngày kết thúc đã đổi; hạn bàn giao dẫn xuất cũ không còn được dùng. Đã giữ quan hệ gốc."
+                )
+                steps.append(
+                    "Hãy áp dụng lại quan hệ hạn bàn giao nếu vẫn muốn dùng mốc tùy chọn này."
                 )
         elif slot.status == "SET" and slot.date_relation:
             lines.append(
@@ -450,48 +470,71 @@ def render_reply(
             )
     if presentation.get("batch_id"):
         options = [s for s in state.suggestions if s.choice_batch_id == presentation["batch_id"]]
-        lines.append(question_help(options[0].field_id))
-        lines.append(f"Đề xuất cho {LABELS[options[0].field_id]} (chưa chọn):")
-        lines.extend(
+        exchange.append(question_help(options[0].field_id))
+        exchange.append(f"Đề xuất cho {LABELS[options[0].field_id]} (chưa chọn):")
+        exchange.extend(
             f"{s.label}. {s.value}" + (f" — {s.rationale}" if s.rationale else "") for s in options
         )
         labels = "/".join(s.label for s in options)
-        lines.append(
+        steps.append(
             f"Bạn có thể chọn {labels}, gửi nội dung chỉnh sửa, hoặc nói Không chọn phương án nào."
         )
     lines.append(
         "Còn thiếu: " + ", ".join(LABELS[f] for f in state.missing_required) + "."
         if state.missing_required
-        else "Đã có các nhóm bắt buộc; phần mô tả/xem trước chưa được triển khai ở mốc này."
+        else "Đã có các nhóm thông tin bắt buộc."
     )
     questions = []
     if presentation.get("mode") == "collect" and not presentation.get("batch_id"):
         focus = presentation.get("question_focus") or []
-        available = [
-            f for f in dict.fromkeys(focus) if f in state.missing_required and f not in asked
+        optional_focus = [
+            f for f in focus if f not in REQUIRED and state.slots[f].status in {"UNSET", "UNKNOWN"}
         ]
-        if not available:
+        available = [
+            f
+            for f in dict.fromkeys(focus)
+            if (
+                f in state.missing_required
+                or (f in optional_focus and state.slots[f].status in {"UNSET", "UNKNOWN"})
+            )
+            and f not in asked
+        ]
+        if not available and not optional_focus:
             available = [f for f in state.missing_required if f not in asked][:1]
         questions = available[:1]
-        if len(available) > 1 and frozenset(available[:2]) in RELATED_QUESTION_GROUPS:
+        optional_pairs = {frozenset(group) for group in OPTIONAL_GROUPS if len(group) == 2}
+        if len(available) > 1 and frozenset(available[:2]) in (
+            RELATED_QUESTION_GROUPS | optional_pairs
+        ):
             questions.append(available[1])
         for field in questions:
-            lines.append(question_help(field))
-            lines.append(
+            exchange.append(question_help(field))
+            steps.append(
                 f"Bạn muốn {LABELS[field].lower()} cụ thể như thế nào? Có thể tự viết hoặc nhờ gợi ý."
+                + (" Không bắt buộc; có thể bổ sung sau." if field not in REQUIRED else "")
             )
-    if presentation.get("mode") == "preview":
-        lines.append(
-            "Chưa có description/Preview hợp lệ để hiển thị hoặc xác nhận; chức năng này thuộc M4."
+    offered = presentation.get("optional_offer_fields", [])
+    if offered:
+        steps.extend(FIELD_GUIDANCE[f].explanation for f in offered)
+        steps.append(
+            "Nếu muốn, bạn có thể bổ sung "
+            + ", ".join(LABELS[f].lower() for f in offered)
+            + ". Đây là thông tin không bắt buộc; có thể bỏ qua hoặc bổ sung sau."
         )
+    if presentation.get("mode") == "preview":
+        lines.append("Chưa có bản mô tả tổng hợp để xem trước hoặc xác nhận.")
     if presentation.get("mode") in {"progress", "preview"}:
         lines.extend(
             f"{LABELS[f]}: phần ngày {slot.pending_date.day or 'chưa đủ anchor'}, đang chờ làm rõ"
             if slot.pending_date
             else f"{LABELS[f]}: «{slot.value}»"
             if slot.status == "SET"
-            else f"{LABELS[f]}: {slot.status}"
+            else f"{LABELS[f]}: "
+            + {"UNSET": "Chưa cung cấp", "UNKNOWN": "Chưa quyết định", "SKIPPED": "Đã bỏ qua"}[
+                slot.status
+            ]
             for f, slot in state.slots.items()
+            if not slot.pending_date and not slot.date_relation
         )
     lines.append("Chưa xác nhận bản nháp; chưa tạo Project/Job trên Core.")
-    return "\n".join(lines), questions
+    return _reply_blocks(exchange, lines, steps), questions

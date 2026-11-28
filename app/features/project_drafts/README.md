@@ -174,3 +174,31 @@ chứng minh inputs, proposal separation, persisted choice và rendering; chưa 
 minh GLM thật giữ đúng nghĩa. Các lỗi period/money/UI đã chẩn đoán vẫn chưa sửa.
 Không migration/rollout/restart/eval/live trong patch; Owner tự thử sau review và
 restart theo phối hợp Lead, dùng request ID mới để nhận response theo source mới.
+
+## Optional invitation và bố cục plaintext
+
+Khi required đã đủ và không có proposal/câu hỏi/pending-date/rejected input cần
+xử lý trước, backend có thể mời bổ sung một optional hoặc một cặp liên quan, rõ
+không bắt buộc/có thể bỏ qua hoặc để sau. Ưu tiên ngân sách, rồi các nhóm còn UNSET.
+Đây là **một generic offer cho Draft**, không chuỗi hỏi mọi optional và không gate
+readiness. Specific optional focus/input và advice/explain được xử lý trước.
+Không sửa UNSET/UNKNOWN/SKIPPED hoặc tăng fact revision chỉ vì mời.
+
+Receipt metadata `optional_offer_version=1` + `optional_offer_fields` giữ offer.
+COMMITTED là pending reservation (không gọi đã hiển thị), tránh phát thêm offer khi
+recovery; DELIVERED phải có owned complete ChatMessage/hash proof. Đây chỉ là ready
+for delivery, không client-read ack. Check xuyên revisions, không last-N hoặc
+asked_fields current-revision; cùng ID retry/replay giữ exact text. Không table/DDL.
+Một offer pending chưa retry có thể giữ reservation; không ảnh hưởng business
+readiness. Dùng session busy guard hiện có cho API; không thêm offer transaction
+engine. Sau verified offer và không active proposal, exact “để sau/bỏ qua phần bổ
+sung/chưa cần bổ sung/không cần bổ sung thêm” trả safe acknowledgement không model,
+không massSKIP/accept. Các cách nói khác giữ understanding hiện có.
+
+Renderer V2 dùng các block không rỗng: Trao đổi, Tiến độ bản nháp (bullets), Bước
+tiếp theo. Dòng trống + divider plaintext, options/labels giữ nguyên. Frontend
+textContent/pre-wrap hỗ trợ sẵn; không API/frontend/global CSS change. No JSON hoặc
+M3/M4 labels mới cho Employer. State planned chỉ được phát sau existing commit/
+readback/chat-save/link, partial failure không leak success delta. Response lịch
+sử replay nguyên văn; không reformat/rewrite DB. Multi-select cả3 vẫn chưa sửa;
+diagnosis/design riêng, không autorepair literal Deliverables cũ.

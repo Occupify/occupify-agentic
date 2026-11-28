@@ -191,7 +191,7 @@ def test_explain_answers_before_status_and_does_not_add_unrelated_questions():
         set(),
     )
     assert not questions and "Bạn muốn" not in reply
-    assert reply.startswith("Tư vấn tham khảo:\n" + advice)
+    assert reply.startswith("Trao đổi\nTư vấn tham khảo:\n" + advice)
     assert reply.index(advice) < reply.index("Còn thiếu")
 
 
