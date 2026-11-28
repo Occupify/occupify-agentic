@@ -193,25 +193,59 @@ class ChatService:
             decision = IntentDecision(intent=ChatIntent.UC5)
             result = RoutingResult(decision)
         else:
-            rows = await self.chat_repo.get_recent_messages(session_id, user.user_id)
-            recent = []
-            for row in rows:
-                if row.role not in {"user", "assistant"}:
-                    continue
-                text, _ = clean(
-                    row.display_text,
-                    source="routing history",
-                    is_file=False,
-                    known_email=user.email,
-                )
-                recent.append(
-                    RecentMessage(
-                        role=row.role, text=text[:1000], has_attachments=bool(row.attachments)
+            try:
+                rows = await self.chat_repo.get_recent_messages(session_id, user.user_id)
+                recent = []
+                for row in rows:
+                    if row.role not in {"user", "assistant"}:
+                        continue
+                    text, _ = clean(
+                        row.display_text,
+                        source="routing history",
+                        is_file=False,
+                        known_email=user.email,
                     )
+                    recent.append(
+                        RecentMessage(
+                            role=row.role, text=text[:1000], has_attachments=bool(row.attachments)
+                        )
+                    )
+                latest, _ = clean(
+                    message, source="routing message", is_file=False, known_email=user.email
                 )
-            latest, _ = clean(
-                message, source="routing message", is_file=False, known_email=user.email
-            )
+            except BaseException as exc:
+                if trace:
+                    try:
+                        trace.emit(
+                            "routing.failed",
+                            status="failed",
+                            phase="routing_prepare",
+                            error_type=type(exc).__name__,
+                        )
+                        trace.finish(
+                            "failed", phase="routing_prepare", error_type=type(exc).__name__
+                        )
+                        trace.publish()
+                    except Exception:
+                        trace.status = "failed"
+                        trace.capture_status = "partial"
+                    if trace.capture_status != "complete" or not trace.published:
+                        # Even a broken observer must not replace the preparation error.
+                        try:
+                            with log_context(
+                                run_id=trace.run_id,
+                                correlation_id=trace.run_id,
+                                session_id=session_id,
+                                user_id=None,
+                            ):
+                                log_step(
+                                    "uc5_v2.trace.capture_failed",
+                                    capture_status="partial",
+                                    phase="routing_prepare",
+                                )
+                        except Exception:
+                            pass
+                raise  # Preparation keeps its original exception/status, not classifier 502.
             try:
                 with trace_scope(trace):
                     result = await classify_intent(
