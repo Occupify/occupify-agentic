@@ -156,33 +156,39 @@ def render_job_match_markdown(
         else "### 🎯 Best Matching Job Opportunities for Your Profile\n"
     )
 
+    job_num = 0
     for idx, item in enumerate(items, start=1):
         if isinstance(item, dict):
-            rank = item.get("rank", idx)
             score = item.get("matchScore") or item.get("match_score") or item.get("score", 0.0)
             proj_title = item.get("projectTitle") or item.get("project_title", "Dự án")
             jobs = item.get("jobs", [])
             if jobs:
                 for j in jobs:
+                    job_num += 1
                     j_title = j.get("title") or j.get("job_title", "Vị trí tuyển dụng")
                     j_score = j.get("matchScore") or j.get("match_score", score)
                     pct = int(round(j_score * 100)) if j_score <= 1.0 else int(round(j_score))
                     salary = _format_salary(j)
-                    skills = (
-                        j.get("matchedSkills") or j.get("matched_skills") or j.get("skills", [])
-                    )
-                    skills_str = _format_skills(skills)
+                    if "matchedSkills" in j:
+                        skills = j.get("matchedSkills") or []
+                    elif "matched_skills" in j:
+                        skills = j.get("matched_skills") or []
+                    else:
+                        skills = j.get("skills") or []
+                    skills_str = _format_skills(skills) or ("Không có" if is_vi else "None")
                     assessment = j.get("summary") or j.get("assessment", "")
 
                     if is_vi:
-                        lines.append(f"#### {rank}. {j_title} — {proj_title} (Độ phù hợp: {pct}%)")
+                        lines.append(
+                            f"#### {job_num}. {j_title} — {proj_title} (Độ phù hợp: {pct}%)"
+                        )
                         if salary:
                             lines.append(f"- **Ngân sách / Lương:** {salary}")
                         lines.append(f"- **Kỹ năng phù hợp:** {skills_str}")
                         if assessment:
                             lines.append(f"- **Đánh giá:** {assessment}")
                     else:
-                        lines.append(f"#### {rank}. {j_title} — {proj_title} (Match: {pct}%)")
+                        lines.append(f"#### {job_num}. {j_title} — {proj_title} (Match: {pct}%)")
                         if salary:
                             lines.append(f"- **Budget / Salary:** {salary}")
                         lines.append(f"- **Matched Skills:** {skills_str}")
@@ -190,6 +196,7 @@ def render_job_match_markdown(
                             lines.append(f"- **Assessment:** {assessment}")
                     lines.append("")
             else:
+                job_num += 1
                 pct = int(round(score * 100)) if score <= 1.0 else int(round(score))
                 job_title = item.get("job_title") or item.get("title", "Vị trí tuyển dụng")
                 salary = _format_salary(item)
@@ -198,14 +205,14 @@ def render_job_match_markdown(
                 assessment = item.get("assessment", "")
 
                 if is_vi:
-                    lines.append(f"#### {rank}. {job_title} — {proj_title} (Độ phù hợp: {pct}%)")
+                    lines.append(f"#### {job_num}. {job_title} — {proj_title} (Độ phù hợp: {pct}%)")
                     if salary:
                         lines.append(f"- **Ngân sách / Lương:** {salary}")
                     lines.append(f"- **Kỹ năng phù hợp:** {skills_str}")
                     if assessment:
                         lines.append(f"- **Đánh giá:** {assessment}")
                 else:
-                    lines.append(f"#### {rank}. {job_title} — {proj_title} (Match: {pct}%)")
+                    lines.append(f"#### {job_num}. {job_title} — {proj_title} (Match: {pct}%)")
                     if salary:
                         lines.append(f"- **Budget / Salary:** {salary}")
                     lines.append(f"- **Matched Skills:** {skills_str}")
@@ -213,7 +220,7 @@ def render_job_match_markdown(
                         lines.append(f"- **Assessment:** {assessment}")
                 lines.append("")
         else:
-            rank = getattr(item, "rank", idx)
+            job_num += 1
             score = getattr(item, "score", 0.0) or getattr(item, "match_score", 0.0)
             pct = int(round(score * 100)) if score <= 1.0 else int(round(score))
             job_title = getattr(item, "job_title", "Vị trí tuyển dụng")
@@ -224,14 +231,14 @@ def render_job_match_markdown(
             assessment = getattr(item, "assessment", "")
 
             if is_vi:
-                lines.append(f"#### {rank}. {job_title} — {proj_title} (Độ phù hợp: {pct}%)")
+                lines.append(f"#### {job_num}. {job_title} — {proj_title} (Độ phù hợp: {pct}%)")
                 if salary:
                     lines.append(f"- **Ngân sách / Lương:** {salary}")
                 lines.append(f"- **Kỹ năng phù hợp:** {skills_str}")
                 if assessment:
                     lines.append(f"- **Đánh giá:** {assessment}")
             else:
-                lines.append(f"#### {rank}. {job_title} — {proj_title} (Match: {pct}%)")
+                lines.append(f"#### {job_num}. {job_title} — {proj_title} (Match: {pct}%)")
                 if salary:
                     lines.append(f"- **Budget / Salary:** {salary}")
                 lines.append(f"- **Matched Skills:** {skills_str}")
@@ -282,8 +289,10 @@ async def match_jobs_for_cv(
     """Matches candidate CV against open recruiting jobs using the hybrid matching pipeline.
 
     Call this tool whenever the user asks to find, match, or recommend jobs for their CV or profile.
-    Write one short preamble line BEFORE calling this tool. Do NOT re-list or score jobs in your text;
-    the formatted list of matching opportunities will be appended automatically.
+    Write one short preamble line BEFORE calling this tool. The full formatted list with verified
+    scores, salaries, and assessments is appended automatically after your reply.
+    After this tool returns, reply in at most 1-2 brief sentences; NEVER re-list jobs, project IDs,
+    or match percentages.
     """
     # 1. Idempotent per-turn memo
     if ctx.deps.job_match_memo is not None:
@@ -377,15 +386,47 @@ async def match_jobs_for_cv(
 
     try:
         async with asyncio.timeout(settings.JOB_MATCH_TOOL_TIMEOUT_S):
-            run_res = await run_pipeline(
-                state=state,
-                cv_text=cv_obj,
-                user=ctx.deps.user,
-                criteria=criteria,
-                core_rpc=ctx.deps.rpc or get_core_rpc(),
-                options=PipelineOptions(),
-                on_stage=on_stage,
-            )
+            if getattr(settings, "JOB_MATCH_MULTI_AGENT", False):
+                from app.features.job_match.index.store import PgJobIndex
+                from app.features.job_match.multi_agent import (
+                    CoordinatorAgent,
+                    CoordinatorTaskInput,
+                )
+                from app.ml import get_embedder
+
+                store = (
+                    PgJobIndex(session=ctx.deps.db, embedder=get_embedder(), is_empty=False)
+                    if ctx.deps.db is not None
+                    else None
+                )
+                coordinator = CoordinatorAgent(
+                    store=store,
+                    db_session=ctx.deps.db,
+                    core_rpc=ctx.deps.rpc or get_core_rpc(),
+                )
+                coord_res = await coordinator.execute(
+                    task=CoordinatorTaskInput(
+                        cv_text=cv_obj.text if hasattr(cv_obj, "text") else str(cv_obj),
+                        criteria=criteria,
+                        lang=lang,
+                    ),
+                    user=ctx.deps.user,
+                    deps=ctx.deps,
+                    options=PipelineOptions(),
+                    on_stage=on_stage,
+                )
+                run_res = coord_res.run_result
+                state.run_id = coord_res.run_id
+            else:
+                run_res = await run_pipeline(
+                    state=state,
+                    cv_text=cv_obj,
+                    user=ctx.deps.user,
+                    criteria=criteria,
+                    core_rpc=ctx.deps.rpc or get_core_rpc(),
+                    options=PipelineOptions(),
+                    on_stage=on_stage,
+                )
 
         # 7. Telemetry & token accounting
         tokens_in = getattr(run_res, "tokens_in", 0) or 0
@@ -424,15 +465,24 @@ async def match_jobs_for_cv(
         ctx.deps.job_match_block = block
 
         # 9. Return model summary (IDs only, no titles, scores, or CV text)
-        item_summaries = [
-            {
-                "rank": it.get("rank", idx) if isinstance(it, dict) else getattr(it, "rank", idx),
-                "projectId": it.get("projectId") or it.get("project_id", "")
-                if isinstance(it, dict)
-                else (getattr(it, "project_id", None) or getattr(it, "projectId", "")),
-            }
-            for idx, it in enumerate(run_res.items, start=1)
-        ]
+        # Number sequentially per rendered job so rank 1..itemCount matches rendered Markdown 1-to-1
+        item_summaries: list[dict[str, Any]] = []
+        summary_rank = 0
+        for it in run_res.items:
+            if isinstance(it, dict):
+                pid = it.get("projectId") or it.get("project_id", "")
+                jobs = it.get("jobs") or []
+                if jobs:
+                    for _j in jobs:
+                        summary_rank += 1
+                        item_summaries.append({"rank": summary_rank, "projectId": pid})
+                else:
+                    summary_rank += 1
+                    item_summaries.append({"rank": summary_rank, "projectId": pid})
+            else:
+                summary_rank += 1
+                pid = getattr(it, "project_id", None) or getattr(it, "projectId", "")
+                item_summaries.append({"rank": summary_rank, "projectId": pid})
         raw_missing = (
             getattr(run_res, "top_missing_skills", None)
             or getattr(run_res, "missing_skills", None)
@@ -447,7 +497,7 @@ async def match_jobs_for_cv(
 
         summary = {
             "outcome": outcome_str,
-            "itemCount": len(run_res.items),
+            "itemCount": len(item_summaries),
             "warnings": warnings_list,
             "topMissingSkills": missing_skills,
             "criteriaApplied": criteria_applied,

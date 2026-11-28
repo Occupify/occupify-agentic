@@ -1,7 +1,7 @@
 import uuid
 from typing import Any
 
-from pydantic_ai import RunContext
+from pydantic_ai import ModelRetry, RunContext
 
 from app.agents.deps import AgentDeps
 from app.features.projects.schemas import ProjectFilterParams, ProjectGetParams
@@ -22,10 +22,14 @@ async def search_filter_projects(
     params: ProjectFilterParams,
 ) -> dict[str, Any] | str:
     """
-    Search and filter projects on Occupify. Returns a paginated list of projects with their complete details and roles (jobs and skills).
+    Generic keyword/filter browsing of open projects on Occupify ONLY.
+    Do NOT use this tool if the user attached a CV/PDF or asks to match, find, or recommend jobs for their CV or profile — call `match_jobs_for_cv` instead.
     By default (without filters), returns the first page of projects (up to `size`, default 20) with their complete details and roles, along with paging metadata.
-    Each item in the list has the same structure as `get_project_detail` (including jobs, required skills, and employer).
     """
+    if getattr(ctx.deps, "turn_documents", None):
+        raise ModelRetry(
+            "A CV/document is attached in this turn. Call `match_jobs_for_cv` instead of `search_filter_projects`."
+        )
     if (
         params.min_price is not None
         and params.max_price is not None
@@ -75,6 +79,37 @@ async def get_project_detail(
         return f"Validation error: '{params.project_id}' is not a valid UUID format (expected standard UUID string e.g. '123e4567-e89b-12d3-a456-426614174000')."
 
     rpc = getattr(ctx.deps, "rpc", None) or get_core_rpc()
+    db = getattr(ctx.deps, "db", None)
+    if db is not None:
+        from app.features.job_match.index.sync import ensure_project_in_db
+
+        rows = await ensure_project_in_db(session=db, project_id=clean_id, core_rpc=rpc)
+        if rows:
+            first = rows[0]
+            return {
+                "id": first.project_id,
+                "title": first.project_title,
+                "description": first.project_description,
+                "status": first.project_status,
+                "experienceLevel": first.experience_level,
+                "period": first.period,
+                "hoursPerDay": first.hours_per_day,
+                "jobs": [
+                    {
+                        "id": r.job_id,
+                        "title": r.job_title,
+                        "description": r.job_description,
+                        "skills": list(r.skills),
+                        "requirements": list(r.requirements),
+                        "salaryType": r.salary_type,
+                        "budgetMin": float(r.budget_min) if r.budget_min is not None else None,
+                        "budgetMax": float(r.budget_max) if r.budget_max is not None else None,
+                        "status": r.job_status,
+                    }
+                    for r in rows
+                ],
+            }
+
     response = await rpc.call("core.project.get", {"projectId": clean_id})
 
     if not response.get("ok"):

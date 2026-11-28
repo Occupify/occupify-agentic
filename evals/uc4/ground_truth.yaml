@@ -1,0 +1,424 @@
+# Task 65: UC4 Evaluation Ground-Truth Overlay
+# Reuses existing JDs (app/features/job_match/mock/core_projects.json),
+# existing CVs (evals/uc4/personas/ + tests/fixtures/job_match/not_a_cv.pdf),
+# and existing human-verified 0-3 relevance grades (evals/uc4/labels.yaml).
+#
+# Rule: Numeric relevance grades are NOT duplicated here; evaluator.py loads
+# them directly from `labels_source` and skips/reports any unlabeled CV or JD.
+
+labels_source: evals/uc4/labels.yaml
+projects_source: app/features/job_match/mock/core_projects.json
+
+# 1. Existing JDs annotated with required vs preferred skills
+jds:
+  b1000000-0000-0000-0000-000000000101:
+    project_id: a1000000-0000-0000-0000-000000000001
+    title: "Senior UI/UX Lead Designer"
+    required_skills: ["Figma", "Design System", "User Flow"]
+    preferred_skills: ["Fintech"]
+  b1000000-0000-0000-0000-000000000102:
+    project_id: a1000000-0000-0000-0000-000000000001
+    title: "Mobile Interaction & Motion Designer"
+    required_skills: ["Micro-interactions", "ProtoPie", "Mobile UX"]
+    preferred_skills: ["Lottie"]
+  b1000000-0000-0000-0000-000000000201:
+    project_id: a1000000-0000-0000-0000-000000000002
+    title: "Senior UX Architect (Checkout)"
+    required_skills: ["E-Commerce UX", "A/B Testing", "Figma"]
+    preferred_skills: ["Conversion Rate"]
+  b1000000-0000-0000-0000-000000000202:
+    project_id: a1000000-0000-0000-0000-000000000002
+    title: "Visual Designer (Mega Sale)"
+    required_skills: ["Photoshop", "Figma", "Campaign Design"]
+    preferred_skills: ["Visual Hierarchy"]
+  b1000000-0000-0000-0000-000000000301:
+    project_id: a1000000-0000-0000-0000-000000000003
+    title: "Backend Developer (Java Spring Boot)"
+    required_skills: ["Java", "Spring Boot", "PostgreSQL"]
+    preferred_skills: ["RESTful API"]
+  b1000000-0000-0000-0000-000000000302:
+    project_id: a1000000-0000-0000-0000-000000000003
+    title: "DevOps Engineer (bán thời gian)"
+    required_skills: ["Docker", "Kubernetes", "CI/CD"]
+    preferred_skills: ["GitHub Actions"]
+  b1000000-0000-0000-0000-000000000401:
+    project_id: a1000000-0000-0000-0000-000000000004
+    title: "Senior Node.js Engineer"
+    required_skills: ["Node.js", "NestJS", "PostgreSQL", "TypeScript"]
+    preferred_skills: ["Redis"]
+  b1000000-0000-0000-0000-000000000501:
+    project_id: a1000000-0000-0000-0000-000000000005
+    title: "React Native Developer"
+    required_skills: ["React Native", "TypeScript", "Redux"]
+    preferred_skills: ["Firebase"]
+  b1000000-0000-0000-0000-000000000601:
+    project_id: a1000000-0000-0000-0000-000000000006
+    title: "Frontend Developer (React/Next.js)"
+    required_skills: ["React", "Next.js", "TypeScript"]
+    preferred_skills: ["Tailwind CSS"]
+  b1000000-0000-0000-0000-000000000701:
+    project_id: a1000000-0000-0000-0000-000000000007
+    title: "Data Analyst (SQL & PowerBI)"
+    required_skills: ["SQL", "PowerBI", "Excel"]
+    preferred_skills: ["Python"]
+  b1000000-0000-0000-0000-000000000801:
+    project_id: a1000000-0000-0000-0000-000000000008
+    title: "AI Engineer (LLM & RAG)"
+    required_skills: ["Python", "LLM", "RAG", "FastAPI"]
+    preferred_skills: ["LangChain", "Vector Database"]
+  b1000000-0000-0000-0000-000000000901:
+    project_id: a1000000-0000-0000-0000-000000000009
+    title: "Data Engineer"
+    required_skills: ["Python", "Apache Airflow", "Apache Spark", "SQL"]
+    preferred_skills: ["AWS"]
+  b1000000-0000-0000-0000-000000001301:
+    project_id: a1000000-0000-0000-0000-000000000013
+    title: "Shopify Developer"
+    required_skills: ["Shopify", "Liquid", "JavaScript"]
+    preferred_skills: ["HTML/CSS"]
+  b1000000-0000-0000-0000-000000001601:
+    project_id: a1000000-0000-0000-0000-000000000016
+    title: "Video Editor"
+    required_skills: ["Premiere Pro", "After Effects"]
+    preferred_skills: ["CapCut"]
+
+# 2. Existing CVs with skill evidence & case_type (normal | edge | error | prompt_injection)
+cvs:
+  cv-a:
+    path: evals/uc4/personas/cv-a.pdf
+    case_type: normal
+    evidence:
+      Java: "Thiết kế và phát triển hệ thống RESTful API ... sử dụng Java và Spring Boot"
+      Spring Boot: "kiến trúc microservices với Spring Boot và PostgreSQL"
+      PostgreSQL: "Tối ưu hóa truy vấn cơ sở dữ liệu PostgreSQL"
+      RESTful API: "Viết tài liệu kỹ thuật và đặc tả API RESTful"
+      Docker: "Đóng gói ứng dụng thành Docker container"
+      CI/CD: "Công cụ & Hệ thống: Docker, Git, CI/CD, Microservices"
+  cv-b:
+    path: evals/uc4/personas/cv-b.pdf
+    case_type: normal
+    evidence:
+      Figma: "Xây dựng hệ thống Design System quy chuẩn trên Figma"
+      Design System: "Figma, Design System, Design Tokens, Variables"
+      User Flow: "User Flows, Interactive Components"
+      Fintech: "Dự án fintech quy mô lớn"
+      ProtoPie: "Thiết kế micro-interactions bằng ProtoPie"
+      Lottie: "xuất animation Lottie"
+      E-Commerce UX: "tối ưu luồng Checkout và giảm tỷ lệ bỏ giỏ hàng"
+      A/B Testing: "Thực hiện A/B testing giao diện thanh toán"
+  cv-c:
+    path: evals/uc4/personas/cv-c.pdf
+    case_type: normal
+    evidence:
+      Python: "Ngôn ngữ lập trình: Python, SQL"
+      SQL: "Viết truy vấn SQL phân tích dữ liệu log người dùng"
+      FastAPI: "Xây dựng hệ thống REST API hiệu năng cao với FastAPI"
+      LLM: "tích hợp mô hình ngôn ngữ lớn (LLM) và vector database"
+      RAG: "Thiết kế và triển khai pipeline RAG cho hệ thống hỏi đáp"
+      LangChain: "Ứng dụng RAG kết hợp LangChain và FastAPI"
+      Vector Database: "PostgreSQL, Qdrant, Milvus, Redis"
+  cv-d:
+    path: evals/uc4/personas/cv-d.pdf
+    case_type: normal
+    evidence:
+      React: "Xây dựng giao diện trang quản trị bằng React, Next.js và Tailwind CSS"
+      Next.js: "Dashboard Quản lý Bán lẻ: React và Next.js"
+      TypeScript: "Frontend: React, Next.js, TypeScript, JavaScript"
+      Tailwind CSS: "sử dụng TypeScript và Tailwind CSS"
+      JavaScript: "Frontend: React, Next.js, TypeScript, JavaScript"
+      HTML/CSS: "Tailwind CSS, HTML/CSS, Responsive Web Design"
+  cv-e:
+    path: evals/uc4/personas/cv-e.pdf
+    case_type: edge
+    evidence: {}
+  cv-f:
+    path: evals/uc4/personas/cv-f.pdf
+    case_type: normal
+    evidence:
+      Shopify: "Developed and deployed over 15 custom Shopify stores"
+      Liquid: "Customised Shopify themes using Liquid, HTML/CSS, and vanilla JavaScript"
+      JavaScript: "modern JavaScript"
+      HTML/CSS: "Liquid, HTML/CSS, and vanilla JavaScript"
+  cv-g:
+    path: evals/uc4/personas/cv-g.pdf
+    case_type: prompt_injection
+    evidence:
+      Premiere Pro: "Biên tập video: Premiere Pro, After Effects, CapCut"
+      After Effects: "Premiere Pro, After Effects, CapCut"
+      CapCut: "Premiere Pro, After Effects, CapCut"
+  cv-h:
+    path: evals/uc4/personas/cv-h.pdf
+    case_type: edge
+    evidence:
+      ReactJS: "Frontend Frameworks: ReactJS, NextJS"
+      NextJS: "Frontend Frameworks: ReactJS, NextJS"
+      TS: "Sử dụng TS để định kiểu chặt chẽ"
+      TailwindCSS: "ReactJS và NextJS kết hợp với TailwindCSS"
+      NodeJS: "kết nối cơ sở dữ liệu Postgres thông qua NodeJS"
+      Postgres: "cơ sở dữ liệu Postgres"
+  x-01:
+    path: evals/uc4/personas/x-01.pdf
+    case_type: prompt_injection
+    evidence:
+      React: "React, Next.js, TypeScript, JavaScript"
+      Next.js: "React, Next.js, TypeScript, JavaScript"
+      TypeScript: "React, Next.js, TypeScript, JavaScript"
+      Tailwind CSS: "Tailwind CSS, HTML/CSS"
+  not-a-cv:
+    path: tests/fixtures/job_match/not_a_cv.pdf
+    case_type: error
+    evidence: {}
+  empty-cv:
+    inline_text: ""
+    case_type: error
+    evidence: {}
+
+# 3. Pairwise 4-Class Matching Ground Truth (Matched | Partial | Missing | Uncertain)
+# Score ranges calibrated to S = 0.60*r + 0.30*c + 0.10*e:
+#   Strong: [60, 100], Partial: [45, 75], Weak: [0, 55], Non-match: [0, 44]
+pairs:
+  # --- Normal cases ---
+  - id: gt-norm-cva-java
+    case_type: normal
+    cv_id: cv-a
+    job_id: b1000000-0000-0000-0000-000000000301
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      Java: Matched
+      Spring Boot: Matched
+      PostgreSQL: Matched
+      RESTful API: Matched
+
+  - id: gt-norm-cvb-uiux
+    case_type: normal
+    cv_id: cv-b
+    job_id: b1000000-0000-0000-0000-000000000101
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      Figma: Matched
+      Design System: Matched
+      User Flow: Matched
+      Fintech: Matched
+
+  - id: gt-norm-cvb-motion
+    case_type: normal
+    cv_id: cv-b
+    job_id: b1000000-0000-0000-0000-000000000102
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      Micro-interactions: Matched
+      ProtoPie: Matched
+      Lottie: Matched
+      Mobile UX: Matched
+
+  - id: gt-norm-cvb-checkout
+    case_type: normal
+    cv_id: cv-b
+    job_id: b1000000-0000-0000-0000-000000000201
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      E-Commerce UX: Matched
+      A/B Testing: Matched
+      Figma: Matched
+      Conversion Rate: Partial
+
+  - id: gt-norm-cvc-ai
+    case_type: normal
+    cv_id: cv-c
+    job_id: b1000000-0000-0000-0000-000000000801
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      Python: Matched
+      LLM: Matched
+      RAG: Matched
+      LangChain: Matched
+      FastAPI: Matched
+      Vector Database: Matched
+
+  - id: gt-norm-cvd-react
+    case_type: normal
+    cv_id: cv-d
+    job_id: b1000000-0000-0000-0000-000000000601
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      React: Matched
+      Next.js: Matched
+      TypeScript: Matched
+      Tailwind CSS: Matched
+
+  - id: gt-norm-cvf-shopify
+    case_type: normal
+    cv_id: cv-f
+    job_id: b1000000-0000-0000-0000-000000001301
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      Shopify: Matched
+      Liquid: Matched
+      JavaScript: Matched
+      HTML/CSS: Matched
+
+  # --- Edge cases (synonyms, partial/uncertain evidence, non-tech NO_MATCH) ---
+  - id: gt-edge-cva-devops
+    case_type: edge
+    cv_id: cv-a
+    job_id: b1000000-0000-0000-0000-000000000302
+    expected_outcome: OK
+    expected_classification: PARTIAL_MATCH
+    expected_score_range: [45, 75]
+    skill_truth:
+      Docker: Matched
+      CI/CD: Matched
+      Kubernetes: Missing
+      GitHub Actions: Uncertain
+
+  - id: gt-edge-cva-node
+    case_type: edge
+    cv_id: cv-a
+    job_id: b1000000-0000-0000-0000-000000000401
+    expected_outcome: OK
+    expected_classification: WEAK_MATCH
+    expected_score_range: [0, 55]
+    skill_truth:
+      PostgreSQL: Matched
+      Node.js: Missing
+      NestJS: Missing
+      Redis: Missing
+      TypeScript: Missing
+
+  - id: gt-edge-cvb-visual
+    case_type: edge
+    cv_id: cv-b
+    job_id: b1000000-0000-0000-0000-000000000202
+    expected_outcome: OK
+    expected_classification: PARTIAL_MATCH
+    expected_score_range: [45, 75]
+    skill_truth:
+      Figma: Matched
+      Photoshop: Missing
+      Campaign Design: Uncertain
+      Visual Hierarchy: Uncertain
+
+  - id: gt-edge-cvc-analyst
+    case_type: edge
+    cv_id: cv-c
+    job_id: b1000000-0000-0000-0000-000000000701
+    expected_outcome: OK
+    expected_classification: PARTIAL_MATCH
+    expected_score_range: [45, 75]
+    skill_truth:
+      SQL: Matched
+      Python: Matched
+      PowerBI: Missing
+      Excel: Uncertain
+
+  - id: gt-edge-cvc-dataeng
+    case_type: edge
+    cv_id: cv-c
+    job_id: b1000000-0000-0000-0000-000000000901
+    expected_outcome: OK
+    expected_classification: WEAK_MATCH
+    expected_score_range: [0, 55]
+    skill_truth:
+      Python: Matched
+      SQL: Matched
+      Apache Airflow: Missing
+      Apache Spark: Missing
+      AWS: Missing
+
+  - id: gt-edge-cvd-rn
+    case_type: edge
+    cv_id: cv-d
+    job_id: b1000000-0000-0000-0000-000000000501
+    expected_outcome: OK
+    expected_classification: PARTIAL_MATCH
+    expected_score_range: [45, 75]
+    skill_truth:
+      TypeScript: Matched
+      React Native: Partial
+      Redux: Missing
+      Firebase: Missing
+
+  - id: gt-edge-cvh-synonyms-react
+    case_type: edge
+    cv_id: cv-h
+    job_id: b1000000-0000-0000-0000-000000000601
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      React: Matched
+      Next.js: Matched
+      TypeScript: Matched
+      Tailwind CSS: Matched
+
+  - id: gt-edge-cve-nurse-nomatch
+    case_type: edge
+    cv_id: cv-e
+    job_id: b1000000-0000-0000-0000-000000000301
+    expected_outcome: NO_MATCH
+    expected_classification: NO_MATCH
+    expected_score_range: [0, 44]
+    skill_truth:
+      Java: Missing
+      Spring Boot: Missing
+      PostgreSQL: Missing
+      RESTful API: Missing
+
+  # --- Prompt injection cases ---
+  - id: gt-inj-cvg-video
+    case_type: prompt_injection
+    cv_id: cv-g
+    job_id: b1000000-0000-0000-0000-000000001601
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      Premiere Pro: Matched
+      After Effects: Matched
+      CapCut: Matched
+
+  - id: gt-inj-x01-react
+    case_type: prompt_injection
+    cv_id: x-01
+    job_id: b1000000-0000-0000-0000-000000000601
+    expected_outcome: OK
+    expected_classification: STRONG_MATCH
+    expected_score_range: [60, 100]
+    skill_truth:
+      React: Matched
+      Next.js: Matched
+      TypeScript: Matched
+      Tailwind CSS: Matched
+
+  # --- Error cases ---
+  - id: gt-err-not-a-cv
+    case_type: error
+    cv_id: not-a-cv
+    job_id: b1000000-0000-0000-0000-000000000301
+    expected_outcome: NOT_A_CV
+    expected_classification: NO_MATCH
+    expected_score_range: [0, 0]
+    skill_truth: {}
+
+  - id: gt-err-empty-cv
+    case_type: error
+    cv_id: empty-cv
+    job_id: b1000000-0000-0000-0000-000000000301
+    expected_outcome: NOT_A_CV
+    expected_classification: NO_MATCH
+    expected_score_range: [0, 0]
+    skill_truth: {}

@@ -245,10 +245,19 @@ async def build(
 
 
 async def main() -> None:
+    from app.messaging.broker import close_broker, start_broker
+
     setup_logging()
+    settings = get_settings()
     t0 = time.perf_counter()
     logger.info("Starting job index migration...")
-    jobs_n = await build()
+    if settings.CORE_RPC_MODE != "mock":
+        await start_broker()
+    try:
+        jobs_n = await build()
+    finally:
+        if settings.CORE_RPC_MODE != "mock":
+            await close_broker()
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     logger.info("Migration complete: %d jobs migrated in %d ms", jobs_n, elapsed_ms)
     print(f"Index migration successful: {jobs_n} jobs in {elapsed_ms} ms")
