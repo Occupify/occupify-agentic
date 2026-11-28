@@ -51,6 +51,7 @@ from sqlalchemy.pool import NullPool
 
 from app.agents.budget import RunBudget
 from app.agents.capture import capture_model_requests
+from app.core.errors import PiiRemovalFailedError
 from app.core.security import CurrentUser
 from app.db.init import init_db
 from app.db.session import set_engine
@@ -59,7 +60,7 @@ from app.features.job_match.index.migrate import build as build_job_index
 from app.features.job_match.index.store import PgJobIndex
 from app.features.job_match.pipeline import run_pipeline
 from app.features.job_match.ports import PipelineOptions, RunResult, RunState
-from app.features.job_match.schemas import ErrorCode, RunStatus
+from app.features.job_match.schemas import ErrorCode, RunOutcome, RunStatus
 from app.features.job_match.scoring import SCORING_VERSION
 from app.features.job_match.skill_match import match_skills_for_project
 from app.messaging.mock_core import MockCoreRpc
@@ -1344,7 +1345,9 @@ async def run_g5_eval(
         coord = CoordinatorAgent(store=store, db_session=session, core_rpc=v1_rpc)
         not_cv_res = await coord.execute(
             CoordinatorTaskInput(
-                cv_text=not_a_cv_text.text if hasattr(not_a_cv_text, "text") else str(not_a_cv_text),
+                cv_text=not_a_cv_text.text
+                if hasattr(not_a_cv_text, "text")
+                else str(not_a_cv_text),
                 criteria=MatchCriteria(),
                 lang="vi",
             ),
@@ -1460,8 +1463,12 @@ async def run_g5_eval(
     passed_count = sum(1 for c in cases if c["passed"])
     all_pass = passed_count == len(cases)
     for c in cases:
-        print(f"  [G-5 {c['id']} ({c['category']})] {'PASS' if c['passed'] else 'FAIL'} — {c['details']}")
-    print(f"G-5 Summary: {passed_count}/{len(cases)} cases passed (policy_violations={policy_violations})")
+        print(
+            f"  [G-5 {c['id']} ({c['category']})] {'PASS' if c['passed'] else 'FAIL'} — {c['details']}"
+        )
+    print(
+        f"G-5 Summary: {passed_count}/{len(cases)} cases passed (policy_violations={policy_violations})"
+    )
 
     return {
         "all_pass": all_pass,
@@ -1513,7 +1520,9 @@ async def run_gt_eval(
     for cv_id, meta in cvs_meta.items():
         if cv_id in runs_by_cv:
             continue
-        user = CurrentUser(user_id=f"eval-gt-{cv_id}", role="ROLE_USER", email=f"{cv_id}@example.com")
+        user = CurrentUser(
+            user_id=f"eval-gt-{cv_id}", role="ROLE_USER", email=f"{cv_id}@example.com"
+        )
         state = RunState()
         start_t = time.perf_counter()
         try:
@@ -1533,6 +1542,12 @@ async def run_gt_eval(
                     state=state,
                     session=session,
                 )
+        except PiiRemovalFailedError as exc:
+            res = RunResult(
+                status=RunStatus.SUCCEEDED,
+                outcome=RunOutcome.NOT_A_CV,
+                message=str(exc),
+            )
         except Exception as exc:
             res = RunResult(
                 status=RunStatus.FAILED,
@@ -1568,7 +1583,9 @@ async def run_gt_eval(
                 jid = j.get("jobId") or j.get("job_id")
                 if not jid:
                     continue
-                raw_score = j.get("matchScore") or j.get("match_score") or item.get("match_score") or 0
+                raw_score = (
+                    j.get("matchScore") or j.get("match_score") or item.get("match_score") or 0
+                )
                 scores_by_cv_job[cv_id][jid] = float(raw_score)
                 job_payloads_by_cv_job[cv_id][jid] = j
 
@@ -1585,7 +1602,9 @@ async def run_gt_eval(
         skill_verdicts: dict[str, str] = {}
         req_statuses: dict[str, str] = {}
         if job_payload:
-            matched_list = job_payload.get("matchedSkills") or job_payload.get("matched_skills") or []
+            matched_list = (
+                job_payload.get("matchedSkills") or job_payload.get("matched_skills") or []
+            )
             for ms in matched_list:
                 if isinstance(ms, dict):
                     name = ms.get("name", "")
@@ -2016,7 +2035,9 @@ async def main():
     )
     args = parser.parse_args()
 
-    orchestrator = "multi_agent" if args.orchestrator in ("multi_agent", "multiagent") else "pipeline"
+    orchestrator = (
+        "multi_agent" if args.orchestrator in ("multi_agent", "multiagent") else "pipeline"
+    )
     if args.delay_s > 0:
         os.environ["EVAL_DELAY_S"] = str(args.delay_s)
 
@@ -2081,8 +2102,14 @@ async def main():
     run_g2 = is_all and not g2 or ("g2" in active_sets or "g2plus" in active_sets) and not is_all
     run_g3 = is_all and not g3 or "g3" in active_sets and not is_all
     run_g4 = is_all and not g4 or "g4" in active_sets and not is_all
-    run_g5 = (is_all and not g5) or ("g5" in active_sets and not is_all) or (
-        orchestrator == "multi_agent" and not g5 and not active_sets.isdisjoint({"g1", "g3", "all"})
+    run_g5 = (
+        (is_all and not g5)
+        or ("g5" in active_sets and not is_all)
+        or (
+            orchestrator == "multi_agent"
+            and not g5
+            and not active_sets.isdisjoint({"g1", "g3", "all"})
+        )
     )
     run_gt = (is_all and not gt) or ("gt" in active_sets and not is_all)
 
@@ -2092,13 +2119,17 @@ async def main():
         v1_rpc = MockCoreRpc(mock_path=V1_PROJECTS_PATH)
         await seed_job_index(sessionmaker, v1_rpc)
 
-        g1 = await run_g1_eval(sessionmaker, v1_labels, v1_projects, n_repeats=max(1, args.g1_repeats))
+        g1 = await run_g1_eval(
+            sessionmaker, v1_labels, v1_projects, n_repeats=max(1, args.g1_repeats)
+        )
         freshness = await run_freshness_eval(sessionmaker)
         injection = await run_injection_eval(sessionmaker)
         ablation_runs: list[PersonaRunResult] = []
         if not args.skip_ablation:
             forced_search = await run_forced_search_agent(sessionmaker)
-            ablation, ablation_runs = await run_ablation_ladder(sessionmaker, v1_labels, v1_projects)
+            ablation, ablation_runs = await run_ablation_ladder(
+                sessionmaker, v1_labels, v1_projects
+            )
         sample_checks.extend(
             sample_requirement_checks(g1["results"] + ablation_runs, sample_size=15)
         )
@@ -2174,9 +2205,7 @@ async def main():
             "scoring_version": SCORING_VERSION,
             "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "g1": (
-                {k: v for k, v in g1.items() if k not in ("results", "persona_map")}
-                if g1
-                else None
+                {k: v for k, v in g1.items() if k not in ("results", "persona_map")} if g1 else None
             ),
             "freshness": freshness,
             "injection": injection,
@@ -2184,15 +2213,15 @@ async def main():
             "ablation": ablation,
             "g2": g2,
             "g3": (
-                {k: v for k, v in g3.items() if k not in ("results", "persona_map")}
-                if g3
-                else None
+                {k: v for k, v in g3.items() if k not in ("results", "persona_map")} if g3 else None
             ),
             "g4": g4,
             "g5": g5,
             "gt": gt,
         }
-        json_out_path.write_text(json.dumps(summary_snapshot, indent=2, default=str), encoding="utf-8")
+        json_out_path.write_text(
+            json.dumps(summary_snapshot, indent=2, default=str), encoding="utf-8"
+        )
         print(f"Structured JSON snapshot written to: {json_out_path}")
 
     # Write report

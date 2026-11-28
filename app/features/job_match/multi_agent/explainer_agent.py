@@ -6,6 +6,7 @@ from app.agents.role_policy import AgentRole, authorize_skill, authorize_tool
 from app.core.config import get_settings
 from app.core.logging import log_step
 from app.features.job_match.assessment import assess_single_project
+from app.features.job_match.criteria import matches as criteria_matches
 from app.features.job_match.multi_agent.schemas import (
     ClassifiedJobMatch,
     ExplainerAgentOutput,
@@ -13,6 +14,7 @@ from app.features.job_match.multi_agent.schemas import (
     MatchingAgentOutput,
     OrchestratorBrief,
 )
+from app.features.job_match.ports import MatchCriteria
 from app.features.job_match.validators import clean_output_pii
 
 logger = logging.getLogger(__name__)
@@ -34,12 +36,22 @@ class ExplainerAgent:
         brief: OrchestratorBrief | None = None,
         parent_run_id: str | None = None,
         run_llm_assessment: bool = True,
+        criteria: MatchCriteria | None = None,
     ) -> ExplainerAgentOutput:
         brief = brief or OrchestratorBrief()
+        candidates = (
+            [
+                m
+                for m in matching_output.classified_matches
+                if criteria_matches(criteria, dict(m.raw_job))
+            ]
+            if criteria is not None
+            else list(matching_output.classified_matches)
+        )
         log_step(
             "multi_agent.explainer.start",
             parent_run_id=parent_run_id,
-            candidates_n=len(matching_output.classified_matches),
+            candidates_n=len(candidates),
             lang=brief.lang,
         )
 
@@ -55,7 +67,7 @@ class ExplainerAgent:
 
         # Group by project and assess top projects (by skill coverage) in parallel under concurrency cap
         by_project: dict[str, list[ClassifiedJobMatch]] = {}
-        for m in matching_output.classified_matches:
+        for m in candidates:
             by_project.setdefault(m.project_id, []).append(m)
 
         top_projects = sorted(

@@ -87,7 +87,16 @@ async def check_projects_freshness_concurrent(
 
     async def _bounded_check(item: dict[str, Any]):
         async with sem:
-            return await _check_single_project_freshness(item, rpc)
+            try:
+                return await _check_single_project_freshness(item, rpc)
+            except Exception as exc:
+                pid = item.get("project_id") or item.get("projectId") or item.get("id")
+                logger.warning(
+                    "Unexpected freshness error for project %s: %s", pid, type(exc).__name__
+                )
+                item_copy = dict(item)
+                item_copy["verified"] = False
+                return item_copy, "JOBS_UNVERIFIED", True
 
     results = await asyncio.gather(*(_bounded_check(it) for it in deduped))
 

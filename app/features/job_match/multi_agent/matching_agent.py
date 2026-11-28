@@ -127,12 +127,14 @@ class MatchingAgent:
             fresh_inputs = [
                 {"project_id": pid, "jobs": jobs} for pid, jobs in projects_jobs.items()
             ]
-            verified_projects, fresh_warnings, _is_partial = (
-                await check_projects_freshness_concurrent(
-                    projects=fresh_inputs,
-                    rpc=self.core_rpc,
-                    concurrency=8,
-                )
+            (
+                verified_projects,
+                fresh_warnings,
+                _is_partial,
+            ) = await check_projects_freshness_concurrent(
+                projects=fresh_inputs,
+                rpc=self.core_rpc,
+                concurrency=8,
             )
             for fw in fresh_warnings:
                 if not any(w.get("code") == fw for w in warnings):

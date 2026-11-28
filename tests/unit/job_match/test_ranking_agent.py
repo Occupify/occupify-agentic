@@ -46,9 +46,7 @@ async def test_ranking_and_explainer_parallel_aggregation():
 
     brief = OrchestratorBrief(lang="vi")
     rank_out = await RankingAgent().run(matching_out, criteria=MatchCriteria(), brief=brief)
-    exp_out = await ExplainerAgent().run(
-        matching_out, brief=brief, run_llm_assessment=False
-    )
+    exp_out = await ExplainerAgent().run(matching_out, brief=brief, run_llm_assessment=False)
     aggregated = aggregate_parallel_results(rank_out, exp_out)
 
     assert len(aggregated.ranked_items) == 2
@@ -150,7 +148,9 @@ def test_score_reranker_uses_score_batch_with_pairs():
     fake_reranker.score_batch.assert_called_once()
     pairs = fake_reranker.score_batch.call_args[0][0]
     assert len(pairs) == 2
-    assert all(isinstance(p, tuple) and len(p) == 2 and all(isinstance(x, str) for x in p) for p in pairs)
+    assert all(
+        isinstance(p, tuple) and len(p) == 2 and all(isinstance(x, str) for x in p) for p in pairs
+    )
 
 
 @pytest.mark.asyncio

@@ -91,7 +91,8 @@ def aggregate_parallel_results(
                 item.model_copy(
                     update={
                         "double_check_passed": item.double_check_passed and exp.double_check_passed,
-                        "matched_requirements": exp.matched_requirements or item.matched_requirements,
+                        "matched_requirements": exp.matched_requirements
+                        or item.matched_requirements,
                         "requirements": exp.requirements or item.requirements,
                         "explanation": exp.explanation or item.explanation,
                     }
@@ -204,6 +205,7 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
             brief=eff_brief,
             parent_run_id=ctx.deps.run_id,
             run_llm_assessment=ctx.deps.run_llm_assessment,
+            criteria=ctx.deps.criteria,
         )
         ctx.deps.explainer_output = out
         if ctx.deps.ranking_output is not None:
@@ -252,6 +254,7 @@ def build_coordinator_agent(model: Any = None) -> Agent[CoordinatorDeps, Coordin
                 brief=eff_brief,
                 parent_run_id=ctx.deps.run_id,
                 run_llm_assessment=ctx.deps.run_llm_assessment,
+                criteria=ctx.deps.criteria,
             ),
         )
         if ctx.deps.on_stage:
@@ -450,11 +453,15 @@ class CoordinatorAgent:
 
         for it in ranking.ranked_items:
             raw_job = dict(it.raw_job)
-            structured_reqs = list(it.requirements) if it.requirements else [
-                {"text": str(r), "status": "unclear", "evidence": ""}
-                for r in (raw_job.get("requirements") or [])
-                if str(r).strip()
-            ]
+            structured_reqs = (
+                list(it.requirements)
+                if it.requirements
+                else [
+                    {"text": str(r), "status": "unclear", "evidence": ""}
+                    for r in (raw_job.get("requirements") or [])
+                    if str(r).strip()
+                ]
+            )
             job_entry = {
                 **raw_job,
                 "job_id": it.job_id,
@@ -500,7 +507,9 @@ class CoordinatorAgent:
         top_missing = list(
             dict.fromkeys(s for it in ranking.ranked_items for s in it.missing_skills)
         )[:5]
-        total_tokens_in = (matching.tokens_in if matching else 0) + ranking.tokens_in + extra_tokens_in
+        total_tokens_in = (
+            (matching.tokens_in if matching else 0) + ranking.tokens_in + extra_tokens_in
+        )
         total_tokens_out = (
             (matching.tokens_out if matching else 0) + ranking.tokens_out + extra_tokens_out
         )

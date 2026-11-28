@@ -179,7 +179,9 @@ def render_job_match_markdown(
                     assessment = j.get("summary") or j.get("assessment", "")
 
                     if is_vi:
-                        lines.append(f"#### {job_num}. {j_title} — {proj_title} (Độ phù hợp: {pct}%)")
+                        lines.append(
+                            f"#### {job_num}. {j_title} — {proj_title} (Độ phù hợp: {pct}%)"
+                        )
                         if salary:
                             lines.append(f"- **Ngân sách / Lương:** {salary}")
                         lines.append(f"- **Kỹ năng phù hợp:** {skills_str}")

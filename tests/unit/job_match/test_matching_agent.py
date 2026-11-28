@@ -113,7 +113,10 @@ async def test_matching_agent_concurrent_freshness_drops_closed_and_filled():
             if pid == "p_closed":
                 return {
                     "ok": True,
-                    "data": {"status": "CLOSED", "jobs": [{"id": "j_closed", "status": "RECRUITING"}]},
+                    "data": {
+                        "status": "CLOSED",
+                        "jobs": [{"id": "j_closed", "status": "RECRUITING"}],
+                    },
                 }
             return {
                 "ok": True,

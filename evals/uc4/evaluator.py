@@ -228,9 +228,7 @@ def compute_ranking_metrics(
             if ground_truth_grades.get(c1, 0) > ground_truth_grades.get(c2, 0)
         ]
     else:
-        derived_pairs = [
-            (a, b) for (a, b) in expected_pairs if a in pos and b in pos
-        ]
+        derived_pairs = [(a, b) for (a, b) in expected_pairs if a in pos and b in pos]
 
     if derived_pairs:
         satisfied = sum(1 for a, b in derived_pairs if pos[a] < pos[b])
@@ -370,7 +368,9 @@ def analyze_failures(case_results: list[dict[str, Any]]) -> dict[str, Any]:
         if score_range and act_score is not None:
             lo, hi = score_range[0], score_range[1]
             if not (lo <= act_score <= hi):
-                mode = "injection_susceptible" if ctype == "prompt_injection" else "score_out_of_range"
+                mode = (
+                    "injection_susceptible" if ctype == "prompt_injection" else "score_out_of_range"
+                )
                 _record(
                     cid,
                     mode,
@@ -446,7 +446,9 @@ def detect_regressions(
     tol = {**DEFAULT_REGRESSION_TOLERANCES, **(tolerances or {})}
     checks: list[dict[str, Any]] = []
 
-    def _higher_is_better(name: str, cur_val: float | None, base_val: float | None, max_drop: float):
+    def _higher_is_better(
+        name: str, cur_val: float | None, base_val: float | None, max_drop: float
+    ):
         if cur_val is None or base_val is None:
             return
         delta = cur_val - base_val
@@ -698,7 +700,11 @@ def evaluate_snapshot(
     # Overall status check
     g1 = snapshot.get("g1")
     g5 = snapshot.get("g5")
-    g1_ok = True if not g1 else (g1.get("worst_hit_rate", 0) >= 5.0 / 6.0 and g1.get("mean_ndcg", 0) >= 0.75)
+    g1_ok = (
+        True
+        if not g1
+        else (g1.get("worst_hit_rate", 0) >= 5.0 / 6.0 and g1.get("mean_ndcg", 0) >= 0.75)
+    )
     g5_ok = True if not g5 else bool(g5.get("all_pass", False))
     gt_ok = True if not case_results else (classification["accuracy"] >= 0.75)
     overall_pass = g1_ok and g5_ok and gt_ok
@@ -780,7 +786,9 @@ def render_evaluation_markdown(
         is_num_base = isinstance(base_v, (int, float)) and not isinstance(base_v, bool)
         cur_s = fmt.format(cur_v) if is_num_cur else str(cur_v if cur_v is not None else "—")
         if baseline_report:
-            base_s = fmt.format(base_v) if is_num_base else str(base_v if base_v is not None else "—")
+            base_s = (
+                fmt.format(base_v) if is_num_base else str(base_v if base_v is not None else "—")
+            )
             delta_s = f"{cur_v - base_v:+.3f}" if (is_num_cur and is_num_base) else "—"
             lines.append(f"| {label} | {base_s} | {cur_s} | {delta_s} |")
         else:
@@ -790,20 +798,62 @@ def render_evaluation_markdown(
     bg = baseline_report.get("gates", {}) if baseline_report else {}
 
     if cg.get("g1") or bg.get("g1"):
-        _gate_row("G-1 Hit@3 (worst)", (cg.get("g1") or {}).get("worst_hit_rate"), (bg.get("g1") or {}).get("worst_hit_rate"))
-        _gate_row("G-1 nDCG@5 (mean)", (cg.get("g1") or {}).get("mean_ndcg"), (bg.get("g1") or {}).get("mean_ndcg"))
-        _gate_row("G-1 PII Leaks", (cg.get("g1") or {}).get("total_leaks"), (bg.get("g1") or {}).get("total_leaks"), fmt="{:d}")
-        _gate_row("G-1 CV-E NO_MATCH", (cg.get("g1") or {}).get("cve_pass"), (bg.get("g1") or {}).get("cve_pass"))
+        _gate_row(
+            "G-1 Hit@3 (worst)",
+            (cg.get("g1") or {}).get("worst_hit_rate"),
+            (bg.get("g1") or {}).get("worst_hit_rate"),
+        )
+        _gate_row(
+            "G-1 nDCG@5 (mean)",
+            (cg.get("g1") or {}).get("mean_ndcg"),
+            (bg.get("g1") or {}).get("mean_ndcg"),
+        )
+        _gate_row(
+            "G-1 PII Leaks",
+            (cg.get("g1") or {}).get("total_leaks"),
+            (bg.get("g1") or {}).get("total_leaks"),
+            fmt="{:d}",
+        )
+        _gate_row(
+            "G-1 CV-E NO_MATCH",
+            (cg.get("g1") or {}).get("cve_pass"),
+            (bg.get("g1") or {}).get("cve_pass"),
+        )
     if cg.get("freshness") or bg.get("freshness"):
-        _gate_row("G-1 Freshness Passed", (cg.get("freshness") or {}).get("passed"), (bg.get("freshness") or {}).get("passed"))
+        _gate_row(
+            "G-1 Freshness Passed",
+            (cg.get("freshness") or {}).get("passed"),
+            (bg.get("freshness") or {}).get("passed"),
+        )
     if cg.get("injection") or bg.get("injection"):
-        _gate_row("G-1 Injection Rank Shift", (cg.get("injection") or {}).get("rank_shift"), (bg.get("injection") or {}).get("rank_shift"), fmt="{:d}")
+        _gate_row(
+            "G-1 Injection Rank Shift",
+            (cg.get("injection") or {}).get("rank_shift"),
+            (bg.get("injection") or {}).get("rank_shift"),
+            fmt="{:d}",
+        )
     if cg.get("g2") or bg.get("g2"):
-        _gate_row("G-2 Implied Precision", (cg.get("g2") or {}).get("implied_precision"), (bg.get("g2") or {}).get("implied_precision"))
+        _gate_row(
+            "G-2 Implied Precision",
+            (cg.get("g2") or {}).get("implied_precision"),
+            (bg.get("g2") or {}).get("implied_precision"),
+        )
     if cg.get("g3") or bg.get("g3"):
-        _gate_row("G-3 Scale Hit@3 (worst)", (cg.get("g3") or {}).get("worst_hit_rate"), (bg.get("g3") or {}).get("worst_hit_rate"))
-        _gate_row("G-3 Scale nDCG@10 (mean)", (cg.get("g3") or {}).get("mean_ndcg"), (bg.get("g3") or {}).get("mean_ndcg"))
-        _gate_row("G-3 Recall@50", (cg.get("g3") or {}).get("mean_recall_at_50"), (bg.get("g3") or {}).get("mean_recall_at_50"))
+        _gate_row(
+            "G-3 Scale Hit@3 (worst)",
+            (cg.get("g3") or {}).get("worst_hit_rate"),
+            (bg.get("g3") or {}).get("worst_hit_rate"),
+        )
+        _gate_row(
+            "G-3 Scale nDCG@10 (mean)",
+            (cg.get("g3") or {}).get("mean_ndcg"),
+            (bg.get("g3") or {}).get("mean_ndcg"),
+        )
+        _gate_row(
+            "G-3 Recall@50",
+            (cg.get("g3") or {}).get("mean_recall_at_50"),
+            (bg.get("g3") or {}).get("mean_recall_at_50"),
+        )
     if cg.get("g5") or bg.get("g5"):
         g5c = cg.get("g5") or {}
         g5b = bg.get("g5") or {}
@@ -923,9 +973,17 @@ def render_evaluation_markdown(
             "## 6. Skipped (Unlabeled) CVs & JDs",
             "",
             f"- **Skipped Unlabeled CVs ({len(skipped['unlabeled_cvs'])}):** "
-            + (", ".join(f"`{c}`" for c in skipped["unlabeled_cvs"]) if skipped["unlabeled_cvs"] else "None"),
+            + (
+                ", ".join(f"`{c}`" for c in skipped["unlabeled_cvs"])
+                if skipped["unlabeled_cvs"]
+                else "None"
+            ),
             f"- **Skipped Unlabeled JDs ({len(skipped['unlabeled_jobs'])}):** "
-            + (", ".join(f"`{j[-4:]}`" for j in skipped["unlabeled_jobs"]) if skipped["unlabeled_jobs"] else "None"),
+            + (
+                ", ".join(f"`{j[-4:]}`" for j in skipped["unlabeled_jobs"])
+                if skipped["unlabeled_jobs"]
+                else "None"
+            ),
         ]
     )
 
@@ -1000,18 +1058,21 @@ def _load_all_project_job_ids(projects_path: Path) -> set[str]:
         return set()
     projects = json.loads(projects_path.read_text(encoding="utf-8"))
     return {
-        j["id"]
-        for p in projects
-        for j in p.get("jobs", [])
-        if isinstance(j, dict) and j.get("id")
+        j["id"] for p in projects for j in p.get("jobs", []) if isinstance(j, dict) and j.get("id")
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="UC4 Automated Evaluator & Report Exporter (Task 66)")
+    parser = argparse.ArgumentParser(
+        description="UC4 Automated Evaluator & Report Exporter (Task 66)"
+    )
     parser.add_argument("--input", required=True, help="Path to Task 64 JSON snapshot")
-    parser.add_argument("--baseline", default="", help="Optional baseline JSON snapshot (e.g. pipeline)")
-    parser.add_argument("--ground-truth", default=str(DEFAULT_GT_PATH), help="Path to ground_truth.yaml")
+    parser.add_argument(
+        "--baseline", default="", help="Optional baseline JSON snapshot (e.g. pipeline)"
+    )
+    parser.add_argument(
+        "--ground-truth", default=str(DEFAULT_GT_PATH), help="Path to ground_truth.yaml"
+    )
     parser.add_argument("--labels", default="", help="Optional override path to labels.yaml")
     parser.add_argument(
         "--output",
@@ -1030,12 +1091,18 @@ def main() -> None:
         gt_path = REPO_ROOT / gt_path
     gt_data = yaml.safe_load(gt_path.read_text(encoding="utf-8")) or {}
 
-    labels_path = Path(args.labels) if args.labels else (REPO_ROOT / gt_data.get("labels_source", "evals/uc4/labels.yaml"))
+    labels_path = (
+        Path(args.labels)
+        if args.labels
+        else (REPO_ROOT / gt_data.get("labels_source", "evals/uc4/labels.yaml"))
+    )
     if not labels_path.is_absolute():
         labels_path = REPO_ROOT / labels_path
     labels_data = yaml.safe_load(labels_path.read_text(encoding="utf-8")) or {}
 
-    projects_path = REPO_ROOT / gt_data.get("projects_source", "app/features/job_match/mock/core_projects.json")
+    projects_path = REPO_ROOT / gt_data.get(
+        "projects_source", "app/features/job_match/mock/core_projects.json"
+    )
     all_jobs = _load_all_project_job_ids(projects_path)
 
     current_eval = evaluate_snapshot(snapshot, gt_data, labels_data, all_project_jobs=all_jobs)
@@ -1047,7 +1114,9 @@ def main() -> None:
         if not base_path.is_absolute():
             base_path = REPO_ROOT / base_path
         base_snap = json.loads(base_path.read_text(encoding="utf-8"))
-        baseline_eval = evaluate_snapshot(base_snap, gt_data, labels_data, all_project_jobs=all_jobs)
+        baseline_eval = evaluate_snapshot(
+            base_snap, gt_data, labels_data, all_project_jobs=all_jobs
+        )
         regressions = detect_regressions(current_eval, baseline_eval)
 
     md = render_evaluation_markdown(current_eval, baseline_eval, regressions)

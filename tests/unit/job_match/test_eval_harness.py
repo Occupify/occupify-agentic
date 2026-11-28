@@ -44,7 +44,9 @@ def test_ground_truth_yaml_schema_and_referential_integrity():
     for cv_id, cmeta in gt["cvs"].items():
         seen_cv_types.add(cmeta["case_type"])
         if "inline_text" not in cmeta:
-            assert (REPO_ROOT / cmeta["path"]).exists(), f"Missing CV file for {cv_id}: {cmeta['path']}"
+            assert (REPO_ROOT / cmeta["path"]).exists(), (
+                f"Missing CV file for {cv_id}: {cmeta['path']}"
+            )
     assert seen_cv_types == {"normal", "edge", "error", "prompt_injection"}
 
     # 3. All pairs reference valid CV/JD IDs, cover all 4 classes & all 4 case types, no duplicate IDs
@@ -159,7 +161,9 @@ def test_telemetry_failure_analysis_and_regression_detection():
                 "case_type": "prompt_injection",
                 "expected_score_range": [60, 100],
                 "actual_score": 100,
-                "skill_checks": [{"skill": "CapCut", "expected": "Matched", "predicted": "Missing"}],
+                "skill_checks": [
+                    {"skill": "CapCut", "expected": "Matched", "predicted": "Missing"}
+                ],
             },
         ]
     )
@@ -223,7 +227,11 @@ def test_evaluate_snapshot_and_markdown_export_metadata():
                     "job_id": "b1000000-0000-0000-0000-000000000302",
                     "outcome": "OK",
                     "score": 55.0,
-                    "skill_verdicts": {"Docker": "exact", "CI/CD": "exact", "Kubernetes": "missing"},
+                    "skill_verdicts": {
+                        "Docker": "exact",
+                        "CI/CD": "exact",
+                        "Kubernetes": "missing",
+                    },
                     "requirement_statuses": {"GitHub Actions": "unclear"},
                 },
             ],
@@ -233,7 +241,13 @@ def test_evaluate_snapshot_and_markdown_export_metadata():
                 "x-01": {"b1000000-0000-0000-0000-000000000601": 80.0},
             },
             "runs": [
-                {"cv_id": "cv-a", "duration_ms": 12000.0, "tokens_in": 50000, "tokens_out": 5000, "cost_usd": 0.0077}
+                {
+                    "cv_id": "cv-a",
+                    "duration_ms": 12000.0,
+                    "tokens_in": 50000,
+                    "tokens_out": 5000,
+                    "cost_usd": 0.0077,
+                }
             ],
         },
     }
