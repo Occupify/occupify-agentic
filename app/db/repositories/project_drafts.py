@@ -5,6 +5,7 @@ unrelated pending writes. Parent CAS serializes bootstrap; child CAS serializes
 facts/history/checkpoint/receipt. Never rebase a stale business decision.
 """
 
+import hashlib
 import re
 import uuid
 from dataclasses import dataclass
@@ -96,6 +97,66 @@ class ProjectDraftRepository:
         ):
             raise DraftConflict("Draft state identity/revision mismatch")
         return state
+
+    async def conversation_history(self, session_id: str) -> list[dict]:
+        """Full owned display transcript, never internal model/tool/retry payloads.
+
+        V2 persists the pair before it releases a reply. A COMMITTED receipt is
+        therefore not an assistant utterance yet. Keep its user input nonetheless.
+        No pagination or inference from prose, client IDs, timestamps or history.
+        """
+        state = await self.get(session_id)  # Owner/version/row consistency before transcript reads.
+        receipts = list(
+            (
+                await self.db.scalars(
+                    select(ProjectDraftTurnReceipt).where(
+                        ProjectDraftTurnReceipt.draft_id == state.draft_id
+                    )
+                )
+            ).all()
+        )
+        by_run, by_message = {}, {}
+        for receipt in receipts:
+            run_id = receipt.outcome_metadata.get("run_id")
+            if run_id:
+                if run_id in by_run:
+                    raise DraftConflict("Conversation delivery identity is inconsistent")
+                by_run[run_id] = receipt
+            if receipt.message_id:
+                if receipt.message_id in by_message:
+                    raise DraftConflict("Conversation message identity is inconsistent")
+                by_message[receipt.message_id] = receipt
+        rows = (
+            await self.db.scalars(
+                select(ChatMessage)
+                .where(ChatMessage.session_id == session_id, ChatMessage.user_id == self.user_id)
+                .order_by(ChatMessage.seq)
+            )
+        ).all()
+        entries = []
+        for row in rows:
+            status = row.status
+            receipt = by_message.get(row.id) or by_run.get(row.run_id)
+            if row.role == "assistant" and receipt:
+                if receipt.execution_status != "DELIVERED":
+                    status = "unreleased"
+                elif (
+                    receipt.message_id != row.id
+                    or receipt.outcome_metadata.get("run_id") != row.run_id
+                    or row.status != "complete"
+                    or receipt.render_hash != hashlib.sha256(row.display_text.encode()).hexdigest()
+                ):
+                    raise DraftConflict("Conversation delivery proof is inconsistent")
+            entries.append(
+                {
+                    "seq": row.seq,
+                    "role": row.role,
+                    "status": status,
+                    "text": row.display_text,
+                    "created_at": row.created_at,
+                }
+            )
+        return entries
 
     async def _receipt(self, draft_id: str, key: str) -> ProjectDraftTurnReceipt | None:
         return (

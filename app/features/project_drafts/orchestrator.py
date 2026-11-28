@@ -8,9 +8,10 @@ import json
 import time
 import unicodedata
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from pydantic_ai import capture_run_messages
+from pydantic_ai.exceptions import ModelContextWindowExceededError
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -35,7 +36,8 @@ from app.features.project_drafts.conversation import (
     render_reply,
 )
 from app.features.project_drafts.dates import DatePolicy
-from app.features.project_drafts.guidance import FIELD_GUIDANCE, optional_offer_fields
+from app.features.project_drafts.guidance import optional_offer_fields
+from app.features.project_drafts.history import prepare_history
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
 from app.features.project_drafts.service import ProjectDraftService
 from app.features.project_drafts.understanding import Understanding, folded
@@ -222,7 +224,14 @@ class ProjectDraftOrchestrator:
         await self.db.rollback()
         tokens_in = tokens_out = 0
         model_error = False
+        context_full = False
         optional_deferred = False
+        history_metadata = {
+            "history_policy_version": 1,
+            "history_used": False,
+            "history_messages": 0,
+            "history_status": [],
+        }
         if folded(cleaned) in {"tien do", "xem tien do", "progress", "xem ban nhap", "xem preview"}:
             output = Understanding(
                 mode="preview"
@@ -243,9 +252,17 @@ class ProjectDraftOrchestrator:
         elif not tail.strip() and decision.kind != "none":
             output = Understanding()
         else:
+            history = prepare_history(
+                await self.repo.conversation_history(self.session_id), self.user.email
+            )
+            history_metadata |= {
+                "history_used": True,
+                "history_messages": len(history.messages),
+                "history_status": history.status,
+            }
+            # All history reads are owner/version-bound; release before provider I/O.
+            await self.db.rollback()
             payload = {
-                "current_message": tail,
-                "field_guidance": {field: asdict(guide) for field, guide in FIELD_GUIDANCE.items()},
                 "state": {
                     "slots": {
                         key: {
@@ -273,12 +290,15 @@ class ProjectDraftOrchestrator:
                     "today": self.date_policy.today().isoformat(),
                     "zone": "Asia/Ho_Chi_Minh",
                 },
+                "history_status": history.status,
+                "current_message": tail,
             }
             log_step("uc5_v2.model.started", model=get_settings().GLM_MODEL, request_limit=2)
             with capture_run_messages() as captured:
                 try:
                     result = await draft_agent.run(
                         json.dumps(payload, ensure_ascii=False),
+                        message_history=history.messages,
                         model_settings=get_model_settings(),
                         usage_limits=UsageLimits(request_limit=2),
                     )
@@ -293,6 +313,7 @@ class ProjectDraftOrchestrator:
                     )
                 except Exception as exc:
                     output, model_error = Understanding(), True
+                    context_full = isinstance(exc, ModelContextWindowExceededError)
                     log_step(
                         "uc5_v2.model.failed", error_type=type(exc).__name__, usage_known=False
                     )
@@ -313,6 +334,11 @@ class ProjectDraftOrchestrator:
                 "mode": "advice",
                 "warning": "Chưa nhận được kết quả hợp lệ để cập nhật; các dữ kiện trước được giữ nguyên.",
             }
+            if context_full:
+                presentation["warning"] = (
+                    "Lịch sử hội thoại vượt giới hạn ngữ cảnh của model. Không cắt hay tóm tắt lịch sử; "
+                    "các dữ kiện trước vẫn được giữ. Bạn có thể mở phiên mới để tiếp tục."
+                )
         offered_fields = optional_offer_fields(state, changes, presentation, offer_status)
         if offered_fields:
             presentation |= {"optional_offer_version": 1, "optional_offer_fields": offered_fields}
@@ -329,6 +355,7 @@ class ProjectDraftOrchestrator:
             client_id,
             digest,
             presentation
+            | history_metadata
             | {
                 "pending_reply": reply,
                 "asked_fields": questions,

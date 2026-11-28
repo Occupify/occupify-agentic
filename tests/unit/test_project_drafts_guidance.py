@@ -119,8 +119,13 @@ async def test_same_understanding_request_contains_guidance_facts_and_raw_constr
             text, client_message_id="write", input_digest="c" * 64
         )
     payload = request_payload(calls[0][0])
-    assert payload["field_guidance"]["overview"]["explanation"]
-    assert "số tiền" in payload["field_guidance"]["period"]["explanation"].lower()
+    # Catalogue moved into stable instructions, still at the prepared model boundary.
+    assert "field_guidance" not in payload
+    catalogue = json.loads(
+        calls[0][1].instructions.split("field_guidance:\n", 1)[1].split("\n\n", 1)[0]
+    )
+    assert catalogue["overview"]["explanation"]
+    assert "số tiền" in catalogue["period"]["explanation"].lower()
     assert payload["state"]["slots"]["exclusions"]["raw_text"] == "Không bán hàng; không thanh toán"
     assert payload["state"]["slots"]["goal"]["value"] == "Tăng nhận diện, không bán hàng"
     assert payload["current_message"] == text

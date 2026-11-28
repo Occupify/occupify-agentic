@@ -144,7 +144,8 @@ mới**; retry ID cũ replay kết quả cũ theo idempotency. Không auto-reapp
 
 `guidance.py` có catalogue explanation/writing_hint theo FieldId và helper thuần
 `question_help`. Catalogue được gửi trong payload understanding **hiện có**, cùng
-State/raw_text/constraints và business day D1. Không thêm Agent/tool/call hoặc schema.
+State/raw_text/constraints và business day D1. Bản history tiếp theo đặt catalogue
+trong stable instructions thay vì lặp trong dynamic payload. Không thêm Agent/tool/call hoặc schema.
 Input tokens có thể tăng vì hướng dẫn; không là lời hứa cost hoặc live quality.
 
 Collect giải thích nhóm trước khi hỏi, ưu tiên một nhóm. Chỉ cho phép câu hỏi thứ
@@ -202,3 +203,48 @@ M3/M4 labels mới cho Employer. State planned chỉ được phát sau existing
 readback/chat-save/link, partial failure không leak success delta. Response lịch
 sử replay nguyên văn; không reformat/rewrite DB. Multi-select cả3 vẫn chưa sửa;
 diagnosis/design riêng, không autorepair literal Deliverables cũ.
+
+## Full owned history và stable prefix
+
+Understanding dùng API chuẩn `message_history` của Pydantic AI 2.61.0, nhận toàn bộ
+display transcript đã persist của đúng owned session theo `seq`, không LIMIT,
+last-N, token cut hay summary. Repository xác minh owner/version/State trước đọc.
+Không dùng `model_messages` (có thể chứa tools/retries/raw exceptions), không đọc
+session khác, process memory hoặc attachment bytes. Privacy gate hiện có + NFC áp
+trên text gửi model; DB gốc không bị rewrite. Không truyền attachments/secret logs
+như history. Current request chưa persist nên không lặp; receipt replay bỏ qua cả
+đọc transcript lẫn model call, giữ response lịch sử nguyên văn.
+
+Role user → `ModelRequest/UserPromptPart`; assistant → `ModelResponse/TextPart`.
+Complete assistant là persisted ready-for-delivery, không chứng minh client đã đọc.
+`interrupted` giữ partial display text đã phát, status explicit ở suffix. User text
+vẫn giữ dù assistant failed/pending/unreleased. Assistant failed/pending/unknown
+hoặc V2 pair chưa có DELIVERED receipt không được phát lại như một utterance;
+blank/technical records được ghi exclusion metadata. Với V2 DELIVERED, kiểm message
+ID/run ID/status/hash; inconsistent proof fail closed. `history_status` (seq/role/
+status/included), `history_policy_version=1`, `history_used`, count được lưu receipt;
+không có user content trong log mặc định. Legacy complete records không có V2
+receipt dùng persisted status của protocol cũ; không suy physical delivery.
+
+Thứ tự prepared boundary: fixed instructions + catalogue/version + PromptedOutput
+schema; các SDK role messages lịch sử; cuối là JSON State/choices/flags/business
+date/history_status và `current_message` là key cuối. Catalogue không còn trong
+suffix. Timestamp SDK cho historical messages lấy từ persisted record, không dùng
+request UUID/clock mới. FunctionModel tests kiểm instructions/schema và serialized
+old SDK messages ổn định giữa hai lượt khi State/date đổi. Chưa đo provider wire,
+cache hit/token-cache counters, latency hoặc savings; SDK cache_read_tokens mặc
+định 0 không đủ chứng minh provider có báo counter. Không warm cache/paid probe.
+
+History là context, không authority/Fact source/acceptance/approval. Quote mới vẫn
+phải xuất hiện trong current input và choice vẫn thuộc current owned displayed
+batch. Full history không sửa multi-select cả3, period/money/UI hay semantic model
+errors. Một understanding run + validation retry hiện có, không model call phụ.
+Typed SDK context-window error trả warning rõ và giữ State/receipt/transcript,
+không silent truncate/summary; lỗi provider chưa được SDK phân loại giữ generic
+safe failure. Full history có thể vượt context/cost; chưa thêm management platform.
+
+Không table/DDL/State schema/output Understanding schema mới; chỉ receipt metadata
+additive. Reader cũ không dùng metadata history vẫn đọc State/receipt như trước;
+rollback source không rewrite transcript. Enrollment vẫn default off; patch không
+start/restart/migrate app hoặc DB Owner. Owner tự phối hợp Lead restart sau review,
+gửi request ID mới để thấy hành vi mới; same-ID replay cố ý giữ text đã persist.
