@@ -185,6 +185,7 @@ async def test_end_day_edit_invalidates_derived_due_and_explicit_relation_reappl
         FACTS,
         [{"field_id": "end_date", "quote": "2/3/2027 lúc 15:00"}],
         [{"field_id": "due_date", "quote": "5 ngày sau ngày kết thúc"}],
+        [{"field_id": "due_date", "status": "SKIPPED"}],
     ]
 
     async def response(messages, info):
@@ -230,6 +231,6 @@ async def test_end_day_edit_invalidates_derived_due_and_explicit_relation_reappl
         )
         assert skipped.status_code == 200
         assert skipped.json()["data"]["state"]["slots"]["due_date"]["status"] == "SKIPPED"
-        assert len(calls) == 3
+        assert len(calls) == 4
         stored = await test_db.scalar(select(ProjectDraft))
         assert stored.state["slots"]["due_date"]["date_relation"] is None

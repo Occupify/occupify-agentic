@@ -26,14 +26,13 @@ def policy(instant="2026-11-28T17:30:00+00:00"):
 
 
 def turn(message, facts, state=None, instant="2026-11-28T17:30:00+00:00"):
-    from app.features.project_drafts.conversation import employer_decision, plan_turn, render_reply
+    from app.features.project_drafts.conversation import plan_turn, render_reply
     from app.features.project_drafts.understanding import Understanding
 
     after, changes, presentation = plan_turn(
         state or DraftState.new("draft", "session", "owner"),
         message,
         Understanding.model_validate({"facts": facts}),
-        employer_decision(message),
         "date-receipt",
         False,
         date_policy=policy(instant),
@@ -224,7 +223,9 @@ def test_valid_leap_datetime_and_optional_unknown_skip_keep_their_meanings():
         unknown.slots["start_date"].status == "UNKNOWN"
         and unknown.slots["start_date"].pending_date is None
     )
-    skipped, _ = turn("Bỏ qua ngày bắt đầu", [], unknown)
+    skipped, _ = turn(
+        "Bỏ qua ngày bắt đầu", [{"field_id": "start_date", "status": "SKIPPED"}], unknown
+    )
     assert skipped.slots["start_date"].status == "SKIPPED"
 
 
@@ -272,5 +273,5 @@ def test_model_invented_midnight_cannot_erase_verified_date_only_intent():
 def test_pending_and_skipped_dates_do_not_claim_the_turn_was_unchanged():
     state, reply = turn("1/1/2027", [{"field_id": "start_date", "quote": "1/1/2027"}])
     assert "được giữ nguyên trong lượt này" not in reply
-    _, reply = turn("Bỏ qua ngày bắt đầu", [], state)
+    _, reply = turn("Bỏ qua ngày bắt đầu", [{"field_id": "start_date", "status": "SKIPPED"}], state)
     assert "bỏ qua" in reply.lower() and "Ngày bắt đầu" in reply

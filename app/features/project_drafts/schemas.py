@@ -85,6 +85,21 @@ class AcceptanceReceipt(Contract):
     owner_id: str
     session_id: str
     input_revision: int = Field(ge=1)
+    selected_suggestion_ids: tuple[str, ...] | None = Field(
+        default=None, min_length=1, max_length=3, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("selected_suggestion_ids")
+    @classmethod
+    def unique_members(cls, value):
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("Accepted member IDs must be unique")
+        return value
+
+
+def compose_deliverables(values: list[str]) -> str:
+    """Canonical multi-choice value, in label order; no model composition."""
+    return "\n".join("• " + value for value in values)
 
 
 class PendingDate(Contract):
@@ -281,6 +296,46 @@ class DraftState(Contract):
                     raise ValueError("Source ownership/revision mismatch")
                 if slot.acceptance:
                     a = slot.acceptance
+                    if a.selected_suggestion_ids is not None:
+                        ids = a.selected_suggestion_ids
+                        members = [
+                            s for sid in ids for s in self.suggestions if s.suggestion_id == sid
+                        ]
+                        if (
+                            key != FieldId.DELIVERABLES
+                            or len(ids) < 2
+                            or len(members) != len(ids)
+                            or a.suggestion_id != ids[0]
+                            or a.owner_id != self.owner_id
+                            or a.session_id != self.session_id
+                            or a.input_receipt_id != slot.source.receipt_id
+                            or a.input_revision + 1 != slot.source.recorded_revision
+                            or not a.display_message_id
+                            or any(
+                                s.status != "ACCEPTED"
+                                or s.field_id != key
+                                or s.input_revision != a.input_revision
+                                or s.display_message_id != a.display_message_id
+                                or not s.choice_batch_id
+                                or not s.label
+                                for s in members
+                            )
+                            or len({s.choice_batch_id for s in members}) != 1
+                            or len({s.label for s in members}) != len(members)
+                            or [s.label for s in members] != sorted(s.label for s in members)
+                            or self.slots[key].value
+                            != compose_deliverables([str(s.value) for s in members])
+                            or any(
+                                (s.status == "ACCEPTED") != (s.suggestion_id in ids)
+                                or (s.suggestion_id not in ids and s.status != "REJECTED")
+                                for s in self.suggestions
+                                if s.choice_batch_id == members[0].choice_batch_id
+                            )
+                        ):
+                            raise ValueError(
+                                "Multi acceptance must bind all displayed selected members and composed value"
+                            )
+                        continue
                     match = next(
                         (s for s in self.suggestions if s.suggestion_id == a.suggestion_id), None
                     )

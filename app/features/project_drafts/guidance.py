@@ -91,7 +91,8 @@ def optional_offer_fields(
     if (
         status != "none"
         or state.missing_required
-        or presentation.get("mode") not in {"collect", "progress"}
+        or presentation.get("mode") not in {"collect", "select", "progress"}
+        or presentation.get("warning")
     ):
         return []
     if presentation.get("batch_id") or any(

@@ -13,17 +13,41 @@ OWNER = CurrentUser(user_id="manual-synthetic", role="USER")
 
 
 def scripted(outputs, calls):
-    async def model(messages, info):
-        calls.append(messages)
-        return ModelResponse(
-            parts=[
-                TextPart(
-                    json.dumps(outputs[min(len(calls) - 1, len(outputs) - 1)], ensure_ascii=False)
-                )
-            ]
-        )
+    count = 0
 
-    return FunctionModel(model)
+    async def response(messages, info):
+        nonlocal count
+        calls.append(messages)
+        output = outputs[min(count, len(outputs) - 1)]
+        count += 1
+        if callable(output):
+            output = output(messages)
+        return ModelResponse(parts=[TextPart(json.dumps(output, ensure_ascii=False))])
+
+    return FunctionModel(response)
+
+
+def choice(messages, field, action="choose", batch_id=None):
+    from pydantic_ai.messages import UserPromptPart
+
+    p = json.loads(
+        next(
+            part.content
+            for message in reversed(messages)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        )
+    )
+    target = next((c for c in p["state"]["choices"] if c["field"] == field), {})
+    return {
+        "mode": "select",
+        "selection": {
+            "action": action,
+            "field_id": field,
+            "batch_id": batch_id or target.get("batch_id"),
+            "labels": ["A"] if action == "choose" else [],
+        },
+    }
 
 
 async def bootstrap(db):
@@ -88,7 +112,10 @@ async def test_selection_clause_and_audience_tail_commit_one_revision(test_db, m
             },
             "advice": "Có thể ưu tiên giảm thao tác trước.",
         },
-        {"facts": [{"field_id": "audience", "quote": "chủ yếu dành cho học sinh"}]},
+        lambda messages: (
+            choice(messages, "goal")
+            | {"facts": [{"field_id": "audience", "value": "chủ yếu dành cho học sinh"}]}
+        ),
     ]
     calls = []
     with draft_agent.override(model=scripted(outputs, calls)):
@@ -246,6 +273,8 @@ async def test_advice_unknown_skip_and_date_policy_for_manual_path(test_db, monk
     outputs = [
         {"mode": "advice", "advice": "Vue dễ bắt đầu cho MVP nhỏ; React có hệ sinh thái rộng hơn."},
         {"facts": [{"field_id": "audience", "quote": "chưa quyết định", "status": "UNKNOWN"}]},
+        {"facts": [{"field_id": "audience", "status": "SKIPPED"}]},
+        {"facts": [{"field_id": "goal", "status": "SKIPPED"}]},
         {"facts": [{"field_id": "due_date", "quote": "ngày mai"}]},
     ]
     calls = []
@@ -273,7 +302,7 @@ async def test_advice_unknown_skip_and_date_policy_for_manual_path(test_db, monk
         state = await service.get_state("manual-chat")
         assert state.slots["due_date"].status == "SET"
         assert state.slots["due_date"].raw_text == "Hạn ngày mai"
-        assert "Chính sách ngày chưa" not in final.reply and len(calls) == 3
+        assert "Chính sách ngày chưa" not in final.reply and len(calls) == 5
 
 
 @pytest.mark.parametrize(
@@ -383,11 +412,21 @@ async def test_stale_rejected_and_foreign_choices_cannot_authorize(test_db, monk
     calls = []
     proposal = {"proposal": {"field_id": "goal", "options": [{"value": "Giảm thời gian trao đổi"}]}}
     with draft_agent.override(
-        model=scripted([proposal, {"facts": [{"field_id": "title", "quote": "Salon"}]}], calls)
+        model=scripted(
+            [
+                proposal,
+                {"facts": [{"field_id": "title", "quote": "Salon"}]},
+                lambda messages: choice(
+                    messages, "goal", batch_id=proposal_state.suggestions[0].choice_batch_id
+                ),
+            ],
+            calls,
+        )
     ):
         await ProjectDraftOrchestrator(test_db, OWNER, "manual-chat").handle(
             "Gợi ý mục tiêu", client_message_id="proposal", input_digest="a" * 64
         )
+        proposal_state = await service.get_state("manual-chat")
         with pytest.raises(AppError):
             await ProjectDraftOrchestrator(
                 test_db, CurrentUser(user_id="foreign", role="USER"), "manual-chat"
@@ -400,8 +439,12 @@ async def test_stale_rejected_and_foreign_choices_cannot_authorize(test_db, monk
         )
     state = await service.get_state("manual-chat")
     assert state.slots["goal"].status == "UNSET" and "còn hiệu lực" in stale.reply
-    assert len(calls) == 2
-    with draft_agent.override(model=scripted([proposal], calls)):
+    assert len(calls) == 3
+    with draft_agent.override(
+        model=scripted(
+            [proposal, lambda messages: choice(messages, "goal", action="reject")], calls
+        )
+    ):
         await ProjectDraftOrchestrator(test_db, OWNER, "manual-chat").handle(
             "Gợi ý mới", client_message_id="new", input_digest="e" * 64
         )

@@ -9,6 +9,37 @@ from app.features.project_drafts.conversation import render_reply
 from app.features.project_drafts.schemas import DraftState, FactCandidate
 
 
+@pytest.fixture(autouse=True)
+def understanding_intents():
+    from pydantic_ai.messages import ModelResponse, TextPart, UserPromptPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from app.features.project_drafts.agent import draft_agent
+
+    async def response(messages, info):
+        text = json.loads(
+            next(
+                p.content
+                for m in reversed(messages)
+                for p in m.parts
+                if isinstance(p, UserPromptPart)
+            )
+        )["current_message"]
+        output = (
+            {"mode": "progress"}
+            if text == "tiến độ"
+            else {
+                "mode": "advice",
+                "optional_deferred": True,
+                "advice": "Bạn có thể bổ sung sau; các mục chưa trả lời được giữ nguyên.",
+            }
+        )
+        return ModelResponse(parts=[TextPart(json.dumps(output, ensure_ascii=False))])
+
+    with draft_agent.override(model=FunctionModel(response)):
+        yield
+
+
 def test_advice_layout_separates_exchange_progress_and_no_empty_next_step():
     reply, questions = render_reply(
         DraftState.new("d", "s", "o"),
@@ -209,7 +240,7 @@ def test_no_generic_invitation_during_advice_or_explicit_optional_request(mode):
 
 
 def test_incomplete_active_proposal_and_pending_dates_do_not_trigger_generic_offer():
-    from app.features.project_drafts.conversation import employer_decision, plan_turn
+    from app.features.project_drafts.conversation import plan_turn
     from app.features.project_drafts.guidance import optional_offer_fields
     from app.features.project_drafts.understanding import Understanding
 
@@ -225,7 +256,6 @@ def test_incomplete_active_proposal_and_pending_dates_do_not_trigger_generic_off
         Understanding.model_validate(
             {"proposal": {"field_id": "audience", "options": [{"value": "Học sinh"}]}}
         ),
-        employer_decision("Gợi ý đối tượng"),
         "new",
         False,
     )
@@ -234,7 +264,6 @@ def test_incomplete_active_proposal_and_pending_dates_do_not_trigger_generic_off
         state,
         "1/1/2099",
         Understanding.model_validate({"facts": [{"field_id": "start_date", "quote": "1/1/2099"}]}),
-        employer_decision("1/1/2099"),
         "date",
         False,
     )
@@ -247,7 +276,7 @@ def test_incomplete_active_proposal_and_pending_dates_do_not_trigger_generic_off
 def test_rejected_input_is_a_progress_bullet_without_a_fake_success_block():
     change = {"field_id": "start_price", "issue": {"code": "INVALID_PRICE"}}
     reply, _ = render_reply(DraftState.new("d", "s", "o"), [change], {"mode": "progress"}, set())
-    assert reply.startswith("Tiến độ bản nháp\n• ") and "• Chưa ghi nhận Giá khởi điểm" in reply
+    assert reply.startswith("Tiến độ bản nháp\n• ") and "• Chưa cập nhật Giá khởi điểm" in reply
     assert "Trao đổi" not in reply and "Bước tiếp theo" not in reply
     assert "INVALID_PRICE" not in reply
 

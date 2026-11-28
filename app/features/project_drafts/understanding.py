@@ -4,7 +4,7 @@ import re
 import unicodedata
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.features.project_drafts.schemas import Contract, FieldId
 
@@ -30,9 +30,33 @@ def advisory_text(text: str) -> str:
 
 class ExtractedFact(Contract):
     field_id: FieldId
-    quote: str = Field(min_length=1, max_length=5000)
-    status: Literal["SET", "UNKNOWN"] = "SET"
+    value: str | None = Field(default=None, max_length=5000)
+    quote: str | None = Field(default=None, max_length=5000)
+    status: Literal["SET", "UNKNOWN", "SKIPPED"] = "SET"
     normalized_value: str | None = None
+    kind: Literal["update", "reference"] = "update"
+
+
+class Selection(Contract):
+    action: Literal["choose", "reject", "clarify"]
+    field_id: FieldId | None = None
+    batch_id: str | None = None
+    labels: tuple[Literal["A", "B", "C"], ...] = Field(default=(), max_length=3)
+    all: bool = False
+    expected_count: int | None = Field(default=None, ge=1, le=3)
+
+    @model_validator(mode="after")
+    def coherent(self):
+        if len(set(self.labels)) != len(self.labels):
+            raise ValueError("Selection labels must be unique")
+        if self.action == "choose":
+            if not self.field_id or not self.batch_id or bool(self.labels) == self.all:
+                raise ValueError("Choose requires one current target and labels XOR all")
+            if self.all and self.expected_count is None:
+                raise ValueError("All requires an interpreted count")
+        elif self.labels or self.all or self.expected_count is not None:
+            raise ValueError("Only choose carries selected members")
+        return self
 
 
 class Option(Contract):
@@ -48,10 +72,15 @@ class Proposal(Contract):
 
 
 class Understanding(Contract):
-    mode: Literal["collect", "advice", "explain", "progress", "preview"] = "collect"
+    mode: Literal["collect", "select", "clarify", "advice", "explain", "progress", "preview"] = (
+        "collect"
+    )
     facts: list[ExtractedFact] = Field(default_factory=list, max_length=12)
     proposal: Proposal | None = None
     advice: str = Field(default="", max_length=2000)
     question_focus: list[FieldId] = Field(default_factory=list, max_length=2)
+    selection: Selection | None = None
+    optional_requested: bool = False
+    optional_deferred: bool = False
 
     _advice = field_validator("advice")(advisory_text)

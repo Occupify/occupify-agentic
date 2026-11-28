@@ -1,10 +1,8 @@
-"""Fixed catalogue operations and a small affirmative choice-clause grammar."""
+"""LLM intent to fixed catalogue operations; backend owns validation/acceptance."""
 
-import re
 import uuid
-from dataclasses import dataclass
 
-from app.features.project_drafts.dates import RANGE, DatePolicy
+from app.features.project_drafts.dates import DatePolicy
 from app.features.project_drafts.domain import DraftWorkflow
 from app.features.project_drafts.guidance import (
     FIELD_GUIDANCE,
@@ -25,9 +23,10 @@ from app.features.project_drafts.schemas import (
     Slot,
     SourceRef,
     Suggestion,
+    compose_deliverables,
     typed_value,
 )
-from app.features.project_drafts.understanding import Understanding, folded
+from app.features.project_drafts.understanding import Understanding
 
 LABELS = {
     "title": "Tên dự án",
@@ -43,66 +42,6 @@ LABELS = {
     "audience": "Đối tượng",
     "exclusions": "Loại trừ",
 }
-ENUM_ALIASES = {
-    "tron goi": "FIXED",
-    "fixed": "FIXED",
-    "theo gio": "HOURLY",
-    "hourly": "HOURLY",
-    "theo ngay": "DAY",
-    "day": "DAY",
-    "theo tuan": "WEEKLY",
-    "weekly": "WEEKLY",
-    "theo thang": "MONTHLY",
-    "monthly": "MONTHLY",
-    "entry": "ENTRY",
-    "intermediate": "INTERMEDIATE",
-    "expert": "EXPERT",
-}
-
-
-@dataclass(frozen=True)
-class Decision:
-    kind: str = "none"
-    label: str | None = None
-    field: FieldId | None = None
-    tail_start: int = 0
-    warning: str = ""
-
-
-def employer_decision(message: str) -> Decision:
-    # Explicit first clause, anchored; quotes/conditionals never authorize by substring.
-    match = re.match(r"(?i)^(?:(?:tôi chọn|chọn|i choose)\s+)?([ABC])(?=$|[,;.])[,;.]?\s*", message)
-    if match:
-        if re.match(r"(?i)^(nếu|if|giả sử)\b", message[match.end() :]):
-            return Decision(warning="Lựa chọn có điều kiện; vui lòng nói rõ phương án muốn chọn.")
-        return Decision("accept", match[1].upper(), tail_start=match.end())
-    match = re.match(
-        r"(?i)^(?:không chọn phương án nào|không chọn cái nào|none of these)(?=$|[,;.])[,;.]?\s*",
-        message,
-    )
-    if match:
-        return Decision("reject", tail_start=match.end())
-    # Optional explicit skip is backend grammar, never a model status/boolean.
-    parts = re.split(r"[,;]", message, maxsplit=1)
-    head = folded(parts[0])
-    if head.startswith("bo qua ") or head.startswith("skip "):
-        target = head.removeprefix("bo qua ").removeprefix("skip ")
-        aliases = {folded(name): FieldId(key) for key, name in LABELS.items()}
-        aliases.update({key: FieldId(key) for key in LABELS})
-        aliases.update(
-            {
-                "doi tuong": FieldId.AUDIENCE,
-                "ngan sach": FieldId.START_PRICE,
-                "muc tieu": FieldId.GOAL,
-            }
-        )
-        if target in aliases:
-            return Decision(
-                "skip",
-                field=aliases[target],
-                tail_start=len(parts[0]) + 1 if len(parts) > 1 else len(message),
-            )
-    return Decision()
 
 
 def active_choices(state: DraftState) -> list[Suggestion]:
@@ -115,69 +54,103 @@ def active_choices(state: DraftState) -> list[Suggestion]:
         and s.display_message_id
         and s.label
     ]
-    batches = {s.choice_batch_id for s in choices}
-    return choices if len(batches) == 1 else []
+    if (
+        len({s.choice_batch_id for s in choices}) != 1
+        or len({s.field_id for s in choices}) != 1
+        or len({s.display_message_id for s in choices}) != 1
+        or len({s.label for s in choices}) != len(choices)
+        or len({s.suggestion_id for s in choices}) != len(choices)
+    ):
+        return []
+    return sorted(choices, key=lambda s: s.label)
+
+
+def resolve_selection(state, selection, display_verified):
+    if selection is None:
+        return [], False, ""
+    if selection.action == "clarify":
+        return (
+            [],
+            False,
+            "Bạn vui lòng nói rõ phương án muốn chọn; các dữ kiện đã có vẫn giữ nguyên.",
+        )
+    choices = active_choices(state)
+    if (
+        not choices
+        or not display_verified
+        or selection.batch_id != choices[0].choice_batch_id
+        or selection.field_id != choices[0].field_id
+    ):
+        return (
+            [],
+            False,
+            "Không có bộ lựa chọn đang hiển thị còn hiệu lực cho yêu cầu này; vui lòng yêu cầu gợi ý mới.",
+        )
+    if selection.action == "reject":
+        return [], True, ""
+    labels = tuple(s.label for s in choices) if selection.all else selection.labels
+    selected = [s for s in choices if s.label in labels]
+    if len(selected) != len(labels) or (
+        selection.expected_count is not None and len(selected) != selection.expected_count
+    ):
+        return [], False, "Số lượng hoặc nhãn không khớp bộ hiện tại; vui lòng nói rõ lựa chọn."
+    if len(selected) > 1 and choices[0].field_id != FieldId.DELIVERABLES:
+        return [], False, "Nhóm thông tin này chỉ nhận một lựa chọn; vui lòng chọn một phương án."
+    if choices[0].field_id in DATE_FIELDS:
+        return (
+            [],
+            False,
+            "Vui lòng nhập ngày/giờ trực tiếp; chưa áp dụng lựa chọn ngày do AI đề xuất.",
+        )
+    return selected, False, ""
 
 
 def plan_turn(
     state: DraftState,
     message: str,
     output: Understanding,
-    decision: Decision,
     receipt_id: str,
     display_verified: bool,
     *,
     date_policy: DatePolicy | None = None,
-) -> tuple[DraftState, list[dict], dict]:
+):
     date_policy = date_policy or DatePolicy()
-    candidates = []
-    evidence = []
-    binding_issues = []
-    text = message[decision.tail_start :] if decision.kind != "none" else message
-    unsafe = message.startswith(('"', "'", "“", "`")) or folded(message).startswith(
-        ("neu ", "if ", "gia su ")
+    candidates, evidence, binding_issues = [], [], []
+    mutable = output.mode in {"collect", "select"} and not output.optional_deferred
+    selection = output.selection if mutable else None
+    selected, rejected, warning = resolve_selection(state, selection, display_verified)
+    if output.mode == "select" and selection is None:
+        warning = "Bạn vui lòng nói rõ phương án muốn chọn; chưa cập nhật từ câu tham chiếu."
+    choices = active_choices(state)
+    selection_fields = (
+        {selection.field_id} if selection and selection.field_id else {s.field_id for s in choices}
     )
-    for fact in output.facts:
-        quote = fact.quote
-        shared_fields = {f.field_id for f in output.facts if f.quote == quote}
-        if len(shared_fields) > 1 and not (
-            shared_fields <= {FieldId.START_DATE, FieldId.END_DATE} and RANGE.fullmatch(quote)
-        ):
-            binding_issues.append((fact.field_id, "SOURCE_REUSED_ACROSS_FIELDS", quote))
+    for fact in output.facts if mutable else []:
+        if fact.kind == "reference":
+            if selection is None:
+                warning = "Câu tham chiếu cần một bộ lựa chọn còn hiệu lực; chưa dùng làm nội dung dữ kiện."
             continue
-        if active_choices(state) and quote.upper() in {"A", "B", "C"}:
-            binding_issues.append((fact.field_id, "CHOICE_NEEDS_EXPLICIT_SELECTION", quote))
+        if output.mode == "select" and selection is None:
             continue
-        if unsafe or text.count(quote) != 1:
-            binding_issues.append((fact.field_id, "SOURCE_NOT_UNAMBIGUOUS", quote))
+        if selection is not None and fact.field_id in selection_fields:
+            # Never turn an unresolved/reference choice into direct field content.
+            selected, rejected = [], False
+            warning = "Lựa chọn và chỉnh sửa cùng nhóm chưa rõ; vui lòng nói lại nội dung muốn giữ."
             continue
-        start = text.index(quote)
-        # Keep source context, including qualifiers outside a model-selected span.
-        left = max(text.rfind(s, 0, start) for s in (";", ",", "\n")) + 1
-        ends = [text.find(s, start + len(quote)) for s in (";", ",", "\n")]
-        right = min((e for e in ends if e >= 0), default=len(text))
-        raw = text[left:right].strip()
-        normal, literal = folded(raw), folded(quote)
-        if any(
-            cue in normal and cue not in literal
-            for cue in ("khong", "not ", "khoang", "chu yeu", "about")
-        ):
-            binding_issues.append((fact.field_id, "SOURCE_QUALIFIER_MISSING", raw))
-            continue
-        value = quote
-        if fact.status == "UNKNOWN":
-            if not any(
-                cue in folded(quote)
-                for cue in ("chua biet", "chua quyet dinh", "unknown", "not decided")
-            ):
-                binding_issues.append((fact.field_id, "UNKNOWN_NEEDS_USER_EVIDENCE", raw))
-                continue
-            if state.slots[fact.field_id].status == "UNKNOWN":
-                continue
-            value = None
-        elif fact.field_id in DATE_FIELDS:
+        value = (
+            fact.value
+            if fact.value is not None
+            else fact.normalized_value
+            if fact.normalized_value is not None
+            else fact.quote
+        )
+        raw = message  # Server-owned current input; model quote is optional debugging context only.
+        if fact.status == "SET" and fact.field_id in DATE_FIELDS:
             try:
-                resolved = date_policy.resolve(fact.field_id, quote, text)
+                expression = fact.value if fact.value is not None else fact.quote
+                if expression is None:
+                    raise ValueError("DATE_FORMAT_UNSUPPORTED")
+                resolved = date_policy.resolve(fact.field_id, expression, message)
                 if resolved.relation_days is not None:
                     candidates.append(
                         FactCandidate(
@@ -193,8 +166,6 @@ def plan_turn(
                         resolved.value or resolved.day
                     ):
                         if resolved.day:
-                            # A forged complete datetime cannot invent a time,
-                            # but the verified literal day remains useful.
                             binding_issues.append(
                                 (fact.field_id, "DATE_NORMALIZATION_MISMATCH", raw)
                             )
@@ -211,56 +182,32 @@ def plan_turn(
                             else None,
                         )
                     )
-                evidence.append(
-                    {
-                        "field_id": fact.field_id,
-                        "quote": quote,
-                        "start": start + decision.tail_start,
-                        "end": start + decision.tail_start + len(quote),
-                    }
-                )
             except ValueError as exc:
                 binding_issues.append((fact.field_id, str(exc), raw))
+            evidence.append(
+                {"field_id": fact.field_id, "quote": fact.quote, "interpreted_value": expression}
+            )
             continue
-        elif fact.field_id in {FieldId.PERIOD, FieldId.EXPERIENCE}:
-            mapped = ENUM_ALIASES.get(folded(quote), quote)
-            if fact.normalized_value is not None and mapped != fact.normalized_value:
-                binding_issues.append((fact.field_id, "ENUM_SOURCE_MISMATCH", raw))
-                continue
-            value = mapped
-        elif fact.normalized_value is not None and fact.normalized_value != quote:
-            binding_issues.append((fact.field_id, "NORMALIZATION_NOT_AUTHORIZED", raw))
-            continue
+        old = state.slots[fact.field_id]
+        try:
+            canonical = typed_value(fact.field_id, value) if fact.status == "SET" else None
+        except ValueError:
+            canonical = (
+                value  # Domain records the typed validation failure, preserving the old slot.
+            )
+        same_field = [f for f in output.facts if f.field_id == fact.field_id and f.kind == "update"]
+        if (
+            len(same_field) == 1
+            and old.status == fact.status
+            and (fact.status != "SET" or old.value == canonical)
+        ):
+            continue  # No raw-text/provenance rewrite or revision noise for an identical decision.
         candidates.append(
             FactCandidate(field_id=fact.field_id, status=fact.status, value=value, raw_text=raw)
         )
         evidence.append(
-            {
-                "field_id": fact.field_id,
-                "quote": quote,
-                "start": start + decision.tail_start,
-                "end": start + decision.tail_start + len(quote),
-            }
+            {"field_id": fact.field_id, "quote": fact.quote, "interpreted_value": value}
         )
-    if decision.kind == "skip":
-        candidates.append(
-            FactCandidate(
-                field_id=decision.field, status="SKIPPED", raw_text=message[: decision.tail_start]
-            )
-        )
-    choices = active_choices(state)
-    selected = next((s for s in choices if s.label == decision.label), None)
-    warning = decision.warning
-    if decision.kind in {"accept", "reject"} and (not choices or not display_verified):
-        warning = "Không có bộ lựa chọn đang hiển thị còn hiệu lực; vui lòng yêu cầu gợi ý mới."
-    elif decision.kind == "accept" and selected is None:
-        warning = "Nhãn lựa chọn không có trong bộ hiện tại; vui lòng chọn nhãn đang hiển thị."
-    if selected and any(c.field_id == selected.field_id for c in candidates):
-        warning = "Lựa chọn và dữ kiện cùng field chưa rõ; vui lòng nói lại giá trị muốn giữ."
-        selected = None
-    if selected and selected.field_id in DATE_FIELDS:
-        warning = "Vui lòng nhập ngày/giờ trực tiếp; chưa áp dụng lựa chọn ngày do AI đề xuất."
-        selected = None
     if any(field == FieldId.END_DATE for field, _, _ in binding_issues):
         candidates = [
             c.model_copy(update={"pending_date": PendingDate(reason="DATE_ANCHOR_REQUIRED")})
@@ -276,24 +223,27 @@ def plan_turn(
         issue = CandidateIssue(field_id=field, code=code, raw_text=raw, receipt_id=receipt_id)
         data["issues"].append(issue.model_dump(mode="json"))
         changes.append({"field_id": field, "issue": issue.model_dump(mode="json")})
-    if display_verified and choices and (decision.kind == "reject" or selected is not None):
-        for i, suggestion in enumerate(data["suggestions"]):
+    if rejected or selected:
+        selected_ids = [s.suggestion_id for s in selected]
+        for suggestion in data["suggestions"]:
             if suggestion["choice_batch_id"] == choices[0].choice_batch_id:
                 suggestion["status"] = (
-                    "ACCEPTED"
-                    if selected and suggestion["suggestion_id"] == selected.suggestion_id
-                    else "REJECTED"
+                    "ACCEPTED" if suggestion["suggestion_id"] in selected_ids else "REJECTED"
                 )
         changes.append(
             {
                 "operation": "accept_choice" if selected else "reject_choices",
                 "batch_id": choices[0].choice_batch_id,
+                "selected_suggestion_ids": selected_ids,
             }
         )
         if selected:
+            first = selected[0]
             slot = Slot(
                 status="SET",
-                value=selected.value,
+                value=first.value
+                if len(selected) == 1
+                else compose_deliverables([str(s.value) for s in selected]),
                 raw_text=message,
                 provenance="AI_SUGGESTED",
                 source=SourceRef(
@@ -302,48 +252,50 @@ def plan_turn(
                     recorded_revision=state.revision + 1,
                 ),
                 acceptance=AcceptanceReceipt(
-                    suggestion_id=selected.suggestion_id,
-                    display_message_id=selected.display_message_id,
+                    suggestion_id=first.suggestion_id,
+                    display_message_id=first.display_message_id,
                     input_receipt_id=receipt_id,
                     owner_id=state.owner_id,
                     session_id=state.session_id,
                     input_revision=state.revision,
+                    selected_suggestion_ids=tuple(selected_ids) if len(selected) > 1 else None,
                 ),
             )
-            data["slots"][selected.field_id] = slot.model_dump(mode="json")
+            data["slots"][first.field_id] = slot.model_dump(mode="json")
             changes.append(
                 {
-                    "field_id": selected.field_id,
-                    "before": state.slots[selected.field_id].model_dump(mode="json"),
+                    "field_id": first.field_id,
+                    "before": state.slots[first.field_id].model_dump(mode="json"),
                     "after": slot.model_dump(mode="json"),
                 }
             )
     batch_id = None
-    if output.proposal:
+    if output.proposal and mutable and selection is None and output.mode != "select":
         proposal = output.proposal
         try:
             if proposal.field_id in DATE_FIELDS:
                 raise ValueError("DATE_PROPOSAL_UNSUPPORTED")
             options = [typed_value(proposal.field_id, option.value) for option in proposal.options]
         except ValueError:
-            warning = "Các phương án chưa hợp lệ cho field này; chưa ghi nhận lựa chọn."
+            warning = "Các phương án chưa hợp lệ cho nhóm thông tin này; chưa ghi nhận lựa chọn."
         else:
             batch_id = str(uuid.uuid4())
             for suggestion in data["suggestions"]:
                 if suggestion["status"] == "PROPOSED":
                     suggestion["status"] = "SUPERSEDED"
             for label, value, option in zip("ABC", options, proposal.options):
-                suggestion = Suggestion(
-                    suggestion_id=str(uuid.uuid4()),
-                    field_id=proposal.field_id,
-                    value=value,
-                    raw_text=option.value,
-                    input_revision=state.revision + 1,
-                    choice_batch_id=batch_id,
-                    label=label,
-                    rationale=option.rationale,
+                data["suggestions"].append(
+                    Suggestion(
+                        suggestion_id=str(uuid.uuid4()),
+                        field_id=proposal.field_id,
+                        value=value,
+                        raw_text=option.value,
+                        input_revision=state.revision + 1,
+                        choice_batch_id=batch_id,
+                        label=label,
+                        rationale=option.rationale,
+                    ).model_dump(mode="json")
                 )
-                data["suggestions"].append(suggestion.model_dump(mode="json"))
             changes.append({"operation": "propose_choices", "batch_id": batch_id})
     if changes:
         data.update(
@@ -363,6 +315,8 @@ def plan_turn(
             "mode": output.mode,
             "advice": output.advice,
             "question_focus": output.question_focus,
+            "optional_requested": output.optional_requested,
+            "optional_deferred": output.optional_deferred,
         },
     )
 
@@ -399,7 +353,7 @@ def render_reply(
     exchange, steps = [], []
     if presentation.get("advice"):
         exchange += ["Tư vấn tham khảo:", presentation["advice"]]
-    elif presentation.get("mode") in {"advice", "explain"}:
+    elif presentation.get("mode") in {"advice", "explain", "clarify"}:
         focus = presentation.get("question_focus") or []
         fallback = (
             question_help(focus[0])
@@ -412,6 +366,8 @@ def render_reply(
     for change in changes:
         if "issue" in change:
             reasons = {
+                "INVALID_TEXT": "nội dung trống hoặc vượt giới hạn cho phép",
+                "INVALID_ENUM": "cần một giá trị thuộc các phương án hợp lệ của nhóm này",
                 "INVALID_PRICE": "cần một số giá chính xác, dương và tối đa hai chữ số thập phân",
                 "REQUIRED_CANNOT_SKIP": "đây là thông tin bắt buộc, bạn có thể bổ sung sau",
                 "DATE_POLICY_UNAVAILABLE": "chính sách ngày đang chờ được chốt",
@@ -430,7 +386,11 @@ def render_reply(
             reason = reasons.get(
                 change["issue"]["code"], "nguồn hoặc giá trị chưa đủ rõ, vui lòng nói lại cụ thể"
             )
-            lines.append(f"Chưa ghi nhận {LABELS[change['field_id']]}: {reason}.")
+            field = change["field_id"]
+            lines.append(
+                f"Chưa cập nhật {LABELS[field]}: {reason}."
+                + (" Giá trị đã có vẫn giữ nguyên." if state.slots[field].status == "SET" else "")
+            )
     for change in date_changes:
         status = change["after"]["status"]
         if status == "SKIPPED":
@@ -487,9 +447,15 @@ def render_reply(
     questions = []
     if presentation.get("mode") == "collect" and not presentation.get("batch_id"):
         focus = presentation.get("question_focus") or []
-        optional_focus = [
-            f for f in focus if f not in REQUIRED and state.slots[f].status in {"UNSET", "UNKNOWN"}
-        ]
+        optional_focus = (
+            [
+                f
+                for f in focus
+                if f not in REQUIRED and state.slots[f].status in {"UNSET", "UNKNOWN"}
+            ]
+            if presentation.get("optional_requested") or not state.missing_required
+            else []
+        )
         available = [
             f
             for f in dict.fromkeys(focus)

@@ -1,24 +1,43 @@
 # UC5 V2 M3 — checkpoint guided chat và ngày theo D1
 
 Source nối UC5 V2 tới một understanding Agent (`PromptedOutput`, model đang cấu
-hình, không business tools/nested skills). Backend kiểm catalogue/source, áp dụng
+hình, không business tools/nested skills). Backend kiểm catalogue/types/owner/revision, áp dụng
 batch, commit receipt rồi persist ChatMessages trước khi trả HTTP hoặc SSE delta.
 M2 migration prerequisites vẫn giữ nguyên; M3 không thêm bảng/cột/migration.
 
 ## Contract hiện tại
 
-- Understanding chỉ có typed facts, một proposal tối đa ba options, advice, mode
-  và tối đa hai question-focus fields. Một validation retry, request limit 2.
-  Không model-owned actor, acceptance, skip, stage, approval hoặc Core operation.
-- Quotes phải xuất hiện duy nhất trong input đã privacy-clean/NFC của lượt; backend
-  tính span/source/owner/revision. Free text giữ quote và raw clause; enum dùng
-  mapping hữu hạn. Không normalize giá ước lượng thành giá chắc chắn. Exact source
-  binding không chứng minh model hiểu đúng ngữ nghĩa hoặc phân field đúng.
-- Server tạo suggestion IDs/batch/A-B-C. Chỉ accept bộ PROPOSED ở revision hiện tại,
-  có receipt và assistant message owner-bound/hash hợp lệ đã persist. Câu đầu
-  “Tôi chọn A, …” xử lý lựa chọn và tail facts trong cùng revision. Grammar có giới
-  hạn; câu mơ hồ/quoted/hypothetical cần hỏi rõ. “Không chọn phương án nào” reject
-  bộ; không auto-skip. UNKNOWN khác optional explicit skip; required skip bị từ chối.
+- Understanding contract v2: mode collect/select/clarify/advice/explain/progress/preview,
+  typed facts.value + optional debug quote/legacy normalized_value, proposal, advice,
+  focus, structured selection, optional_requested/deferred. Một validation retry,
+  request limit2; không model-owned owner/stage/final approval/Core operation.
+- Bỏ exact/unique quote gate, span/count binding và enum alias equality. Value do LLM
+  hiểu ý định, backend kiểm kiểu/business rules. Legacy quote chỉ fallback value khi
+  value/normalized_value thiếu, không là authorization. Slot.raw_text giữ full current
+  cleaned input do server có, không giả model evidence là nguyên văn. Period canonical
+  FIXED/DAY/HOURLY/WEEKLY/MONTHLY qua enum validation; không regex câu trước model.
+- Mọi fresh turn qua cùng understanding call với toàn bộ current message, State và
+  full owned delivered history; không tách tail bằng regex hoặc special-case A/progress/
+  skip trước model. Same-ID durable receipt replay vẫn skip model. Mixed updates và
+  choice/tail facts dùng collect/select; view/advice/explain/clarify là read-only dù
+  model re-extract facts. Identical update một candidate là no-op, không đổi raw/source;
+  nhiều candidate cùng field vẫn qua conflict rule, không lọc mất mâu thuẫn.
+- LLM phân loại current direct update vs reference/proposal/quoted/hypothetical/ambiguous.
+  Selection có field/batch/labels hoặc all + expected_count; backend chỉ resolve active
+  PROPOSED current revision + verified owned DELIVERED/hash. Không tin label history.
+  kind=reference và mode select thiếu selection không đi direct Fact. Fact update cùng
+  field với selection bị coi ambiguous, không nhận nửa lựa chọn. Tail Audience vẫn batch
+  cùng revision. Reject bộ không SKIP field; UNKNOWN/explicit optional SKIPPED vẫn qua
+  domain, required skip reject. Generic deferral không massSKIP.
+- Multi chỉ Deliverables: selected stored values theo thứ tự A/B/C, ghép từng bullet
+  `• value`, không summarize/rationale. AI_SUGGESTED + server receipt giữ toàn bộ IDs;
+  selected ACCEPTED, unselected REJECTED. Single receipt cũ vẫn đọc được. Không tự chọn
+  từ history/stale batch hay chữa literal Deliverables đã có.
+- Intent classification của LLM là semantic trust boundary mới theo Owner approval,
+  không semantic verifier. Nếu model gán nhầm reference/proposal thành direct update,
+  hoặc quoted/hypothetical thành choose có đúng target, type/context guards không tự
+  hiểu prose để phát hiện mọi lỗi. Không giấu hạn chế này bằng scripted tests; không
+  cài lại quote gate/regex NLP dưới tên khác.
 - Reply chứa trạng thái từ batch đã commit/readback, advice/proposals chưa được
   chấp nhận và thiếu dữ liệu từ State. Advice tự do có guard vocabulary status hữu
   hạn (saved/confirmed/approved/published và một số cụm Việt). Guard không là semantic
@@ -104,8 +123,9 @@ timezone. Timestamp audit vẫn UTC như trước. Không Core integration/expor
   century guessing cho năm hai chữ số, MM/DD guessing, fractional time, approximate
   date, holiday/calendar math hoặc parser ngôn ngữ tổng quát. Cụm condition/choice
   trong turn có thể bị từ chối bảo thủ; không tuyên bố hiểu mọi ngữ nghĩa.
-- Source quote vẫn exact/unique trong input cleaned/NFC hiện tại. Model không
-  cấp normalized date: backend parse/resolve và đối chiếu nếu model có emit value.
+- Date facts.value (hoặc legacy quote) là expression qua DatePolicy, không có exact/unique
+  quote gate chung. Model không cấp business clock/anchor: backend parse/resolve và
+  đối chiếu legacy normalized_value nếu có.
   Normalization giả không SET. Nếu model tự thêm midnight cho một ngày nguyên
   văn hợp lệ, giữ phần ngày pending và issue, không lưu giờ giả. AI date proposals
   chưa hỗ trợ; nhập trực tiếp ngày/giờ thay vì accept suggestion thành date authority.
@@ -115,7 +135,7 @@ Không thêm bảng/cột/migration; schema_version vẫn 2. Input date-only sta
 `status=UNSET`, `value=null`, raw/source + `pending_date.day` và reason
 DATE_TIME_REQUIRED, **không phải UNKNOWN/SKIPPED hoặc valid LocalDateTime**.
 Unknown/skip explicit giữ semantics cũ. Để bổ sung giờ, gửi lại **ngày cùng giờ**
-trong input mới, không lấy source quote từ turn trước. Dates vẫn optional: không
+trong yêu cầu mới để model hiểu cập nhật; không tự promote pending từ lượt trước. Dates vẫn optional: không
 hỏi ngày cho mọi Draft chỉ vì field còn UNSET. Metadata này có trong response,
 State/history/checkpoint/receipt theo CAS; default trace vẫn không raw/date content.
 
@@ -165,14 +185,15 @@ Khi nhờ viết mẫu, prompt yêu cầu proposal một field/tối đa ba opti
 thể là A), không coi directive “hãy viết giúp” là Fact. Renderer giải thích field,
 ghi đề xuất/chưa chọn, chỉ mời chọn nhãn thực có, chỉnh sửa hoặc không chọn. State
 constraints/raw phủ định được đưa vào request; proposal chưa chọn không SET slot.
-Acceptance/source/owner/revision/display/receipt và direct user edits giữ cơ chế
-cũ; “được/đồng ý” không tự là acceptance. Raw SDK attempts vẫn synthetic opt-in.
+Ownership/revision/display/receipt và direct user edits giữ domain guards; LLM cần
+clarify “được/đồng ý” nếu chưa rõ đích, không xuất choose chỉ từ generic agreement. Raw SDK attempts vẫn synthetic opt-in.
 
 Đây là prompt/context/rendering contract, **không universal semantic guard**: model
 vẫn có thể gán nhầm directive thành fact hoặc viết đề xuất trái qualifier/phủ định;
 không thêm heuristic classifier/LLM Judge để tuyên bố chặn mọi lỗi. Scripted tests
 chứng minh inputs, proposal separation, persisted choice và rendering; chưa chứng
-minh GLM thật giữ đúng nghĩa. Các lỗi period/money/UI đã chẩn đoán vẫn chưa sửa.
+minh GLM thật giữ đúng nghĩa. Intent patch mới xử lý period/selection/feedback theo
+contract đã duyệt; money/UI và semantic errors tổng quát không tự được chữa.
 Không migration/rollout/restart/eval/live trong patch; Owner tự thử sau review và
 restart theo phối hợp Lead, dùng request ID mới để nhận response theo source mới.
 
@@ -183,7 +204,8 @@ xử lý trước, backend có thể mời bổ sung một optional hoặc một
 không bắt buộc/có thể bỏ qua hoặc để sau. Ưu tiên ngân sách, rồi các nhóm còn UNSET.
 Đây là **một generic offer cho Draft**, không chuỗi hỏi mọi optional và không gate
 readiness. Specific optional focus/input và advice/explain được xử lý trước.
-Không sửa UNSET/UNKNOWN/SKIPPED hoặc tăng fact revision chỉ vì mời.
+Không sửa UNSET/UNKNOWN/SKIPPED hoặc tăng fact revision chỉ vì mời. Generic offer cũng
+được xét sau select hợp lệ đã đủ required, nhưng không chen unresolved warning.
 
 Receipt metadata `optional_offer_version=1` + `optional_offer_fields` giữ offer.
 COMMITTED là pending reservation (không gọi đã hiển thị), tránh phát thêm offer khi
@@ -192,17 +214,17 @@ for delivery, không client-read ack. Check xuyên revisions, không last-N ho�
 asked_fields current-revision; cùng ID retry/replay giữ exact text. Không table/DDL.
 Một offer pending chưa retry có thể giữ reservation; không ảnh hưởng business
 readiness. Dùng session busy guard hiện có cho API; không thêm offer transaction
-engine. Sau verified offer và không active proposal, exact “để sau/bỏ qua phần bổ
-sung/chưa cần bổ sung/không cần bổ sung thêm” trả safe acknowledgement không model,
-không massSKIP/accept. Các cách nói khác giữ understanding hiện có.
+engine. Deferral hiện do understanding phân loại optional_deferred (không còn exact phrase
+shortcut trước model); backend không mutation facts/proposal trong deferral, không
+massSKIP/accept. Metadata DELIVERED vẫn không chứng minh client đã đọc.
 
 Renderer V2 dùng các block không rỗng: Trao đổi, Tiến độ bản nháp (bullets), Bước
 tiếp theo. Dòng trống + divider plaintext, options/labels giữ nguyên. Frontend
 textContent/pre-wrap hỗ trợ sẵn; không API/frontend/global CSS change. No JSON hoặc
 M3/M4 labels mới cho Employer. State planned chỉ được phát sau existing commit/
 readback/chat-save/link, partial failure không leak success delta. Response lịch
-sử replay nguyên văn; không reformat/rewrite DB. Multi-select cả3 vẫn chưa sửa;
-diagnosis/design riêng, không autorepair literal Deliverables cũ.
+sử replay nguyên văn; không reformat/rewrite DB. Multi-select Deliverables đã có structured resolver ở intent fix; không autorepair
+literal Deliverables cũ hoặc thay UI/global chat.
 
 ## Full owned history và stable prefix
 
@@ -235,10 +257,9 @@ old SDK messages ổn định giữa hai lượt khi State/date đổi. Chưa đ
 cache hit/token-cache counters, latency hoặc savings; SDK cache_read_tokens mặc
 định 0 không đủ chứng minh provider có báo counter. Không warm cache/paid probe.
 
-History là context, không authority/Fact source/acceptance/approval. Quote mới vẫn
-phải xuất hiện trong current input và choice vẫn thuộc current owned displayed
-batch. Full history không sửa multi-select cả3, period/money/UI hay semantic model
-errors. Một understanding run + validation retry hiện có, không model call phụ.
+History là context, không authority/Fact source/acceptance/approval. Choice vẫn thuộc current owned displayed batch; direct updates theo LLM intent +
+typed domain, không exact-source gate. Intent fix đã resolve single/multi qua stored
+values và period canonical; không sửa money/UI hoặc semantic model errors tổng quát. Một understanding run + validation retry hiện có, không model call phụ.
 Typed SDK context-window error trả warning rõ và giữ State/receipt/transcript,
 không silent truncate/summary; lỗi provider chưa được SDK phân loại giữ generic
 safe failure. Full history có thể vượt context/cost; chưa thêm management platform.
@@ -248,3 +269,29 @@ additive. Reader cũ không dùng metadata history vẫn đọc State/receipt nh
 rollback source không rewrite transcript. Enrollment vẫn default off; patch không
 start/restart/migrate app hoặc DB Owner. Owner tự phối hợp Lead restart sau review,
 gửi request ID mới để thấy hành vi mới; same-ID replay cố ý giữ text đã persist.
+
+
+## Intent fix: feedback, schema compatibility và kiểm chứng
+
+Rejected update dùng “Chưa cập nhật …; giá trị đã có vẫn giữ nguyên” khi slot SET;
+missing_required chỉ theo State thật. Collect ưu tiên required trừ optional_requested
+của current intent; không tự ép ngày optional. Giữ advice, blocks, pending dates,
+partial delivery và receipt replay. Chưa có description/preview producer; view chỉ
+nói đúng chưa có bản mô tả, không tạo READY/CONFIRMED.
+
+Không DDL hoặc backfill. AcceptanceReceipt thêm selected_suggestion_ids optional,
+unique1..3; resolver multi emit2..3, singular suggestion_id vẫn pointer member đầu.
+Invariant multi kiểm tất cả member IDs/field/batch/revision/display/status và exact
+bullet composition, unselected REJECTED. New reader đọc single receipt cũ; single
+mới không serialize key optional khi None. **Old extra=forbid binary không đọc được
+multi key mới**: không downgrade binary trên session đã có multi mà không giữ reader
+compatible. Không xóa IDs/downgrade provenance/convert dữ liệu để rollback. Source
+rollback cần review compatibility/giữ reader mới, không migrate Owner DB tự động.
+
+Trace mặc định chỉ mode/counts/revisions/IDs/issue codes qua logging hiện có.
+Synthetic opt-in evidence API giữ original SDK attempts + structured understanding,
+validation changes và authoritative committed readback, cùng run/case. Không raw
+chat/value trong default logs; không trace platform hoặc HTTP diagnostic toggle.
+Tests FunctionModel/SQLite kiểm plumbing/business guards, không chứng minh GLM thật
+hiểu mọi intent, không provider cache/quality/cost measurement. Không eval/live,
+restart app hoặc đọc/sửa lại DB manual trong patch.

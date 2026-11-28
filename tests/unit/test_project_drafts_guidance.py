@@ -7,7 +7,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import FunctionModel
 from sqlalchemy import select
 
-from app.features.project_drafts.conversation import employer_decision, plan_turn, render_reply
+from app.features.project_drafts.conversation import plan_turn, render_reply
 from app.features.project_drafts.schemas import DraftState, FactCandidate, FieldId
 from app.features.project_drafts.understanding import Understanding
 
@@ -37,17 +37,41 @@ async def seed(db, owner, facts=None):
 
 
 def scripted(outputs, calls):
+    count = 0
+
     async def response(messages, info):
+        nonlocal count
         calls.append((messages, info))
-        return ModelResponse(
-            parts=[
-                TextPart(
-                    json.dumps(outputs[min(len(calls) - 1, len(outputs) - 1)], ensure_ascii=False)
-                )
-            ]
-        )
+        output = outputs[min(count, len(outputs) - 1)]
+        count += 1
+        if callable(output):
+            output = output(messages)
+        return ModelResponse(parts=[TextPart(json.dumps(output, ensure_ascii=False))])
 
     return FunctionModel(response)
+
+
+def choice(messages, field, action="choose", batch_id=None):
+    from pydantic_ai.messages import UserPromptPart
+
+    p = json.loads(
+        next(
+            part.content
+            for message in reversed(messages)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        )
+    )
+    target = next((c for c in p["state"]["choices"] if c["field"] == field), {})
+    return {
+        "mode": "select",
+        "selection": {
+            "action": action,
+            "field_id": field,
+            "batch_id": batch_id or target.get("batch_id"),
+            "labels": ["A"] if action == "choose" else [],
+        },
+    }
 
 
 def request_payload(messages):
@@ -158,7 +182,6 @@ def test_goal_proposal_explains_choices_without_saving_or_skipping_it():
                 }
             }
         ),
-        employer_decision("Gợi ý mục tiêu"),
         "r",
         False,
     )
@@ -261,7 +284,13 @@ async def test_contextual_goal_choice_is_delivered_then_accepted_with_tail_fact(
     calls = []
     with draft_agent.override(
         model=scripted(
-            [proposal, {"facts": [{"field_id": "audience", "quote": "chủ yếu dành cho học sinh"}]}],
+            [
+                proposal,
+                lambda messages: (
+                    choice(messages, "goal")
+                    | {"facts": [{"field_id": "audience", "value": "chủ yếu dành cho học sinh"}]}
+                ),
+            ],
             calls,
         )
     ):
@@ -361,6 +390,7 @@ async def test_generic_agreement_does_not_accept_and_none_does_not_skip(
             }
         },
         {"mode": "advice", "advice": "Bạn có thể chọn A nếu muốn dùng phương án này."},
+        lambda messages: choice(messages, "overview", action="reject"),
     ]
     with draft_agent.override(model=scripted(outputs, calls)):
         for text, key, digest in [("Viết giúp tổng quan", "p", "a"), ("Được, đồng ý", "yes", "b")]:
@@ -376,7 +406,7 @@ async def test_generic_agreement_does_not_accept_and_none_does_not_skip(
         )
     state = await service.get_state("guidance-chat")
     assert state.slots["overview"].status == "UNSET" and state.suggestions[0].status == "REJECTED"
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 async def test_employer_edit_uses_current_source_and_stales_the_old_proposal(
@@ -393,6 +423,9 @@ async def test_employer_edit_uses_current_source_and_stales_the_old_proposal(
     outputs = [
         {"proposal": {"field_id": "overview", "options": [{"value": "Website giới thiệu giày"}]}},
         {"facts": [{"field_id": "overview", "quote": edited}]},
+        lambda messages: choice(
+            messages, "overview", batch_id=before.suggestions[0].choice_batch_id
+        ),
     ]
     with draft_agent.override(model=scripted(outputs, calls)):
         await ProjectDraftOrchestrator(test_db, mock_user, "guidance-chat").handle(
@@ -415,4 +448,4 @@ async def test_employer_edit_uses_current_source_and_stales_the_old_proposal(
         and state.slots["overview"] == before.slots["overview"]
     )
     assert state.suggestions[0].status == "PROPOSED" and "còn hiệu lực" in stale.reply
-    assert len(calls) == 2
+    assert len(calls) == 3

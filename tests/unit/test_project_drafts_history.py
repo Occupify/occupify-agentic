@@ -202,7 +202,7 @@ async def test_history_status_privacy_and_unreleased_assistant_policy(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_http_sse_history_does_not_authorize_past_quote_or_unaccepted_proposal(
+async def test_http_sse_clarify_intent_keeps_history_facts_and_proposals_uncommitted(
     client, test_db, mock_user, monkeypatch, stream
 ):
     svc = await setup_chat(test_db, mock_user, monkeypatch)
@@ -220,7 +220,7 @@ async def test_http_sse_history_does_not_authorize_past_quote_or_unaccepted_prop
                         "options": [{"value": "Website giới thiệu giày"}],
                     }
                 },
-                {"facts": [{"field_id": "goal", "quote": "Tăng nhận diện"}]},
+                {"mode": "clarify", "facts": [{"field_id": "goal", "quote": "Tăng nhận diện"}]},
             ],
         )
     ):
@@ -247,7 +247,7 @@ async def test_http_sse_history_does_not_authorize_past_quote_or_unaccepted_prop
         text = events[1][1]["text"]
     else:
         text = reply.json()["data"]["reply"]
-    assert "chưa ghi" in text.lower()
+    assert "Còn thiếu" in text
     after = await svc.get_state("history-chat")
     assert after.slots["goal"].status == after.slots["overview"].status == "UNSET"
     assert after.suggestions[0].status == "PROPOSED"

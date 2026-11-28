@@ -31,7 +31,6 @@ from app.db.repositories.chat import ChatRepository
 from app.features.project_drafts.agent import draft_agent
 from app.features.project_drafts.conversation import (
     active_choices,
-    employer_decision,
     plan_turn,
     render_reply,
 )
@@ -40,7 +39,7 @@ from app.features.project_drafts.guidance import optional_offer_fields
 from app.features.project_drafts.history import prepare_history
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
 from app.features.project_drafts.service import ProjectDraftService
-from app.features.project_drafts.understanding import Understanding, folded
+from app.features.project_drafts.understanding import Understanding
 from app.features.project_requirements.diagnostics import (
     current_evidence,
     model_message_evidence,
@@ -213,8 +212,6 @@ class ProjectDraftOrchestrator:
             message, source="project draft message", is_file=False, known_email=self.user.email
         )
         cleaned = unicodedata.normalize("NFC", cleaned).strip()
-        decision = employer_decision(cleaned)
-        tail = cleaned[decision.tail_start :] if decision.kind != "none" else cleaned
         display_ok = await self.repo.choice_display_verified(
             self.session_id, active_choices(before)
         )
@@ -225,107 +222,90 @@ class ProjectDraftOrchestrator:
         tokens_in = tokens_out = 0
         model_error = False
         context_full = False
-        optional_deferred = False
         history_metadata = {
             "history_policy_version": 1,
             "history_used": False,
             "history_messages": 0,
             "history_status": [],
         }
-        if folded(cleaned) in {"tien do", "xem tien do", "progress", "xem ban nhap", "xem preview"}:
-            output = Understanding(
-                mode="preview"
-                if "preview" in folded(cleaned) or "ban nhap" in folded(cleaned)
-                else "progress"
-            )
-        elif (
-            offer_status == "delivered"
-            and not active_choices(before)
-            and folded(cleaned)
-            in {"de sau", "bo qua phan bo sung", "chua can bo sung", "khong can bo sung them"}
-        ):
-            output = Understanding(
-                mode="advice",
-                advice="Bạn có thể bổ sung sau; các mục chưa trả lời được giữ nguyên.",
-            )
-            optional_deferred = True
-        elif not tail.strip() and decision.kind != "none":
-            output = Understanding()
-        else:
-            history = prepare_history(
-                await self.repo.conversation_history(self.session_id), self.user.email
-            )
-            history_metadata |= {
-                "history_used": True,
-                "history_messages": len(history.messages),
-                "history_status": history.status,
-            }
-            # All history reads are owner/version-bound; release before provider I/O.
-            await self.db.rollback()
-            payload = {
-                "state": {
-                    "slots": {
-                        key: {
-                            "status": slot.status,
-                            "value": str(slot.value) if slot.value is not None else None,
-                            "raw_text": slot.raw_text,
-                            "pending_date": slot.pending_date.model_dump(mode="json")
-                            if slot.pending_date
-                            else None,
-                            "date_relation": slot.date_relation.model_dump(mode="json")
-                            if slot.date_relation
-                            else None,
-                        }
-                        for key, slot in before.slots.items()
-                    },
-                    "missing_required": before.missing_required,
-                    "choices": [
-                        {"field": o.field_id, "label": o.label, "value": str(o.value)}
-                        for o in active_choices(before)
-                    ],
+        history = prepare_history(
+            await self.repo.conversation_history(self.session_id), self.user.email
+        )
+        history_metadata |= {
+            "history_used": True,
+            "history_messages": len(history.messages),
+            "history_status": history.status,
+        }
+        # All history reads are owner/version-bound; release before provider I/O.
+        await self.db.rollback()
+        payload = {
+            "state": {
+                "revision": before.revision,
+                "slots": {
+                    key: {
+                        "status": slot.status,
+                        "value": str(slot.value) if slot.value is not None else None,
+                        "raw_text": slot.raw_text,
+                        "pending_date": slot.pending_date.model_dump(mode="json")
+                        if slot.pending_date
+                        else None,
+                        "date_relation": slot.date_relation.model_dump(mode="json")
+                        if slot.date_relation
+                        else None,
+                    }
+                    for key, slot in before.slots.items()
                 },
-                "selection_handled_by_backend": decision.kind != "none",
-                "optional_offer_status": offer_status,
-                "business_date": {
-                    "today": self.date_policy.today().isoformat(),
-                    "zone": "Asia/Ho_Chi_Minh",
-                },
-                "history_status": history.status,
-                "current_message": tail,
-            }
-            log_step("uc5_v2.model.started", model=get_settings().GLM_MODEL, request_limit=2)
-            with capture_run_messages() as captured:
-                try:
-                    result = await draft_agent.run(
-                        json.dumps(payload, ensure_ascii=False),
-                        message_history=history.messages,
-                        model_settings=get_model_settings(),
-                        usage_limits=UsageLimits(request_limit=2),
+                "missing_required": before.missing_required,
+                "choices": [
+                    {
+                        "field": o.field_id,
+                        "label": o.label,
+                        "value": str(o.value),
+                        "batch_id": o.choice_batch_id,
+                        "display_message_id": o.display_message_id,
+                    }
+                    for o in active_choices(before)
+                ],
+            },
+            "optional_offer_status": offer_status,
+            "business_date": {
+                "today": self.date_policy.today().isoformat(),
+                "zone": "Asia/Ho_Chi_Minh",
+            },
+            "history_status": history.status,
+            "current_message": cleaned,
+        }
+        log_step("uc5_v2.model.started", model=get_settings().GLM_MODEL, request_limit=2)
+        with capture_run_messages() as captured:
+            try:
+                result = await draft_agent.run(
+                    json.dumps(payload, ensure_ascii=False),
+                    message_history=history.messages,
+                    model_settings=get_model_settings(),
+                    usage_limits=UsageLimits(request_limit=2),
+                )
+                output = Understanding.model_validate(result.output.model_dump(mode="json"))
+                usage = result.usage
+                tokens_in, tokens_out = usage.input_tokens or 0, usage.output_tokens or 0
+                log_step(
+                    "uc5_v2.model.completed",
+                    requests=usage.requests,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                )
+            except Exception as exc:
+                output, model_error = Understanding(), True
+                context_full = isinstance(exc, ModelContextWindowExceededError)
+                log_step("uc5_v2.model.failed", error_type=type(exc).__name__, usage_known=False)
+            finally:
+                if current_evidence():
+                    record_evidence(
+                        "uc5_v2.model.messages", messages=model_message_evidence(captured)
                     )
-                    output = Understanding.model_validate(result.output.model_dump(mode="json"))
-                    usage = result.usage
-                    tokens_in, tokens_out = usage.input_tokens or 0, usage.output_tokens or 0
-                    log_step(
-                        "uc5_v2.model.completed",
-                        requests=usage.requests,
-                        tokens_in=tokens_in,
-                        tokens_out=tokens_out,
-                    )
-                except Exception as exc:
-                    output, model_error = Understanding(), True
-                    context_full = isinstance(exc, ModelContextWindowExceededError)
-                    log_step(
-                        "uc5_v2.model.failed", error_type=type(exc).__name__, usage_known=False
-                    )
-                finally:
-                    if current_evidence():
-                        record_evidence(
-                            "uc5_v2.model.messages", messages=model_message_evidence(captured)
-                        )
-            record_evidence("uc5_v2.understanding", output=output, valid=not model_error)
+        record_evidence("uc5_v2.understanding", output=output, valid=not model_error)
         receipt_id = str(uuid.uuid4())
         state, changes, presentation = plan_turn(
-            before, cleaned, output, decision, receipt_id, display_ok, date_policy=self.date_policy
+            before, cleaned, output, receipt_id, display_ok, date_policy=self.date_policy
         )
         if model_error:
             # Incomplete model output cannot authorize acceptance or any mutation.
@@ -342,8 +322,23 @@ class ProjectDraftOrchestrator:
         offered_fields = optional_offer_fields(state, changes, presentation, offer_status)
         if offered_fields:
             presentation |= {"optional_offer_version": 1, "optional_offer_fields": offered_fields}
-        if optional_deferred:
+        if output.optional_deferred:
             presentation["optional_deferred"] = True
+        log_step(
+            "uc5_v2.validation.completed",
+            mode=output.mode,
+            issue_count=sum("issue" in c for c in changes),
+            change_count=len(changes),
+            revision_before=before.revision,
+            revision_after=state.revision,
+        )
+        record_evidence(
+            "uc5_v2.validation",
+            changes=changes,
+            revision_before=before.revision,
+            revision_after=state.revision,
+            mode=output.mode,
+        )
         reply, questions = render_reply(
             state, changes, presentation, await self.repo.asked_fields(self.session_id)
         )
@@ -364,6 +359,8 @@ class ProjectDraftOrchestrator:
                 "tokens_in": tokens_in,
                 "tokens_out": tokens_out,
                 "model_output_completed": not model_error,
+                "understanding_contract_version": 2,
+                "evidence_policy": "llm_intent_not_exact_quote",
                 "source_text_digest": hashlib.sha256(cleaned.encode()).hexdigest(),
                 "cleaned_message": cleaned,
             },
@@ -373,6 +370,7 @@ class ProjectDraftOrchestrator:
             raise DraftConflict(
                 "Turn committed; current Draft changed before reply delivery. Reload before proceeding."
             )
+        record_evidence("uc5_v2.committed", state=authoritative, receipt_id=receipt.id)
         log_step(
             "uc5_v2.output.completed",
             model_output_completed=not model_error,
