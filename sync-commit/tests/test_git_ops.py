@@ -312,3 +312,58 @@ def test_apply_patch_or_commit_tree_fallback(tmp_path: Path) -> None:
     assert err is None
     # File in target must now match source v2
     assert (target_dir / "app.py").read_text() == "print('version 2')\n"
+
+
+def test_apply_patch_or_commit_tree_fallback_binary_file(tmp_path: Path) -> None:
+    """Test apply_patch_or_commit correctly extracts binary files (e.g. PDFs) during fallback."""
+    source_dir = tmp_path / "src_repo_bin"
+    target_dir = tmp_path / "tgt_repo_bin"
+    source_dir.mkdir()
+    target_dir.mkdir()
+
+    # Init source repo with a binary file containing non-UTF8 bytes (e.g. byte 0x93)
+    subprocess.run(["git", "init", "-b", "main"], cwd=source_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=source_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=source_dir, check=True)
+
+    binary_data = b"%PDF-1.4\x93\x00\xff\xfe\xca\xfe\xba\xbe\n"
+    (source_dir / "document.pdf").write_bytes(binary_data)
+    subprocess.run(["git", "add", "."], cwd=source_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "add binary document"], cwd=source_dir, check=True)
+    sha_bin = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=source_dir, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Init target repo with different base
+    subprocess.run(["git", "init", "-b", "main"], cwd=target_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=target_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=target_dir, check=True)
+    (target_dir / "README.md").write_text("initial target\n")
+    subprocess.run(["git", "add", "."], cwd=target_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "initial commit"], cwd=target_dir, check=True)
+
+    # Deliberately invalid patch to trigger check failure and fallback
+    bad_patch = """diff --git a/document.pdf b/document.pdf
+--- a/document.pdf
++++ b/document.pdf
+@@ -10,3 +10,4 @@
+ non_existent_context_lines
+"""
+
+    success, err = apply_patch_or_commit(
+        repo_dir=str(target_dir),
+        patch_text=bad_patch,
+        author_name="Dev",
+        author_email="dev@example.com",
+        author_date="2026-11-13T10:00:00Z",
+        commit_message="Sync document.pdf via fallback",
+        source_dir=str(source_dir),
+        source_commit_sha=sha_bin,
+        changed_files=["document.pdf"],
+    )
+
+    assert success is True, f"Expected success but got error: {err}"
+    assert err is None
+    # Binary file in target must exactly match original raw bytes
+    assert (target_dir / "document.pdf").read_bytes() == binary_data
+

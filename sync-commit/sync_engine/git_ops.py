@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -56,7 +57,8 @@ def _run_git(
     env: dict[str, str] | None = None,
     token: str | None = None,
     check: bool = False,
-) -> subprocess.CompletedProcess[str]:
+    binary: bool = False,
+) -> subprocess.CompletedProcess[Any]:
     """Execute a git command using subprocess.run with shell=False.
 
     Args:
@@ -66,6 +68,7 @@ def _run_git(
         env: Optional environment variables.
         token: Optional token to mask in case of error.
         check: Whether to raise GitError on non-zero exit.
+        binary: Whether to return stdout/stderr as raw bytes (default False).
 
     Returns:
         CompletedProcess object.
@@ -79,7 +82,8 @@ def _run_git(
             cwd=cwd,
             input=input_data,
             capture_output=True,
-            text=input_data is None,
+            text=False if (binary or input_data is not None) else True,
+            errors="replace" if not (binary or input_data is not None) else None,
             shell=False,
             env=env,
         )
@@ -314,11 +318,13 @@ class GitOps:
         """
         try:
             for file_path in changed_files:
-                dest = Path(target_dir) / file_path
+                clean_path = file_path.lstrip("/")
+                dest = Path(target_dir) / clean_path
                 proc = _run_git(
-                    ["git", "show", f"{commit_sha}:{file_path}"],
+                    ["git", "show", f"{commit_sha}:{clean_path}"],
                     cwd=source_dir,
                     check=False,
+                    binary=True,
                 )
                 if proc.returncode == 0:
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -328,13 +334,15 @@ class GitOps:
                         else proc.stdout.encode("utf-8")
                     )
                     dest.write_bytes(content)
-                    logger.debug("Extracted %s from source commit %s", file_path, commit_sha)
+                    logger.debug("Extracted %s from source commit %s", clean_path, commit_sha)
                 else:
-                    if dest.exists():
+                    if dest.is_dir():
+                        shutil.rmtree(dest, ignore_errors=True)
+                    elif dest.exists() or dest.is_symlink():
                         dest.unlink()
-                        logger.debug(
-                            "Deleted %s (file removed in source commit %s)", file_path, commit_sha
-                        )
+                    logger.debug(
+                        "Deleted %s (file removed in source commit %s)", clean_path, commit_sha
+                    )
             return True, None
         except Exception as exc:
             logger.error("Source tree extraction failed: %s", exc)
@@ -435,9 +443,31 @@ class GitOps:
                 )
                 err_msg = f"Failed applying patch: {stderr_msg.strip()}"
                 logger.error(err_msg)
-                _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
-                _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
-                return False, err_msg
+                if source_dir and source_commit_sha and changed_files:
+                    logger.info(
+                        "Attempting Source Tree Extraction Fallback after apply error for %d changed files at commit %s...",
+                        len(changed_files),
+                        source_commit_sha,
+                    )
+                    _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+                    _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+                    fallback_ok, fallback_err = GitOps.apply_files_from_source(
+                        source_dir=source_dir,
+                        target_dir=repo_dir,
+                        commit_sha=source_commit_sha,
+                        changed_files=changed_files,
+                    )
+                    if not fallback_ok:
+                        _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+                        _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+                        return (
+                            False,
+                            f"Patch apply failed ({err_msg}) and tree fallback failed: {fallback_err}",
+                        )
+                else:
+                    _run_git(["git", "reset", "--hard", "HEAD"], cwd=repo_dir, check=False)
+                    _run_git(["git", "clean", "-fd"], cwd=repo_dir, check=False)
+                    return False, err_msg
 
         # 3. Stage all modified and new files
         _run_git(["git", "add", "-A"], cwd=repo_dir, check=True)
