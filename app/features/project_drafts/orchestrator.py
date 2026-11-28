@@ -171,6 +171,12 @@ class ProjectDraftOrchestrator:
         started = time.perf_counter()
         run_id = str(uuid.uuid4())
         evidence = current_evidence()
+        dev_session_id = None
+        if get_settings().APP_ENV in {"local", "test"}:
+            # Direct/internal callers also pass the owner/version resolver before
+            # adding this opaque ID to dev-only session-filtered metadata.
+            await self.repo.resolver.resolve(self.session_id)
+            dev_session_id = self.session_id
         with log_context(
             run_id=run_id,
             correlation_id=run_id,
@@ -180,7 +186,7 @@ class ProjectDraftOrchestrator:
             case_run_id=evidence.case_run_id if evidence else None,
             parent_run_id=None,
             user_id=None,
-            session_id=None,
+            session_id=dev_session_id,
         ):
             log_step("uc5_v2.turn.started")
             try:

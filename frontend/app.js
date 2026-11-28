@@ -6,15 +6,8 @@
   let currentSessionId = null;
   let isStreaming = false;
   let isLogPaused = false;
-  let logScope = "session"; // 'all' | 'session'
-  let logEntries = [];
-  const MAX_LOG_ROWS = 500;
-  let eventSource = null;
-
-  // Running token counts for current chat
-  let chatTokensIn = 0;
-  let chatTokensOut = 0;
-  let chatTokensReasoning = 0;
+  let sessionLogs = null;
+  let sessionNavigation = 0;
 
   // DOM Elements
   const userIdInput = document.getElementById("user-id-input");
@@ -35,14 +28,10 @@
   // Trace & Log Panel Elements
   const togglePanelBtn = document.getElementById("toggle-panel-btn");
   const logPanelEl = document.getElementById("log-panel");
-  const tabTraceBtn = document.getElementById("tab-trace-btn");
-  const tabRawBtn = document.getElementById("tab-raw-btn");
   const traceViewEl = document.getElementById("trace-view");
-  const rawLogViewEl = document.getElementById("raw-log-view");
   const traceFeedEl = document.getElementById("trace-feed");
-  const logTableBodyEl = document.getElementById("log-table-body");
-  const logFilterAll = document.getElementById("log-filter-all");
-  const logFilterSession = document.getElementById("log-filter-session");
+  const logStatusEl = document.getElementById("log-status");
+  const logWatchInput = document.getElementById("log-watch-input");
   const logPauseBtn = document.getElementById("log-pause-btn");
   const logClearBtn = document.getElementById("log-clear-btn");
   const statTokensInEl = document.getElementById("stat-tokens-in");
@@ -182,6 +171,8 @@
       const val = userIdInput.value.trim() || "dev-user-1";
       localStorage.setItem("occupify_user_id", val);
       currentSessionId = null;
+      sessionNavigation++;
+      if (sessionLogs) sessionLogs.setSession(null);
       loadSessions();
       refreshStateAndMemory(null);
     });
@@ -217,15 +208,18 @@
 
   // Load Sessions List
   async function loadSessions() {
+    const navigation = sessionNavigation;
+    const owner = getUserId();
     try {
       const res = await fetch("/ai/chat/sessions?limit=50", {
         headers: getHeaders(),
       });
       if (!res.ok) return;
       const data = await res.json();
+      if (owner !== getUserId()) return;
       const sessions = data.data || [];
       renderSessionList(sessions);
-      if (!currentSessionId && sessions.length > 0) {
+      if (!currentSessionId && sessions.length > 0 && navigation === sessionNavigation) {
         selectSession(sessions[0].id, sessions[0].title);
       } else if (!currentSessionId) {
         refreshStateAndMemory(null);
@@ -288,6 +282,7 @@
 
   async function selectSession(sessionId, title) {
     if (isStreaming) return;
+    sessionNavigation++;
     currentSessionId = sessionId;
     currentChatTitleEl.textContent = title || "Conversation";
     resetTokenStats();
@@ -303,8 +298,7 @@
       }
     });
 
-    // Re-filter logs and traces if in session scope
-    renderAllLogsAndTraces();
+    if (sessionLogs) sessionLogs.setSession(currentSessionId);
 
     // Fetch messages
     try {
@@ -351,6 +345,7 @@
 
   function startNewChat() {
     if (isStreaming) return;
+    sessionNavigation++;
     currentSessionId = null;
     currentChatTitleEl.textContent = "New Conversation";
     chatMessagesEl.textContent = "";
@@ -360,7 +355,7 @@
 
     const items = sessionListEl.querySelectorAll(".session-item");
     items.forEach((it) => it.classList.remove("active"));
-    renderAllLogsAndTraces();
+    if (sessionLogs) sessionLogs.setSession(null);
     messageInputEl.focus();
   }
 
@@ -452,6 +447,8 @@
 
     const contextText = contextInputEl.value.trim();
     const files = filesInputEl.files;
+    const requestOwner = getUserId();
+    const requestNavigation = sessionNavigation;
 
     if (files.length > 3) {
       showError("Maximum 3 PDF attachments allowed.");
@@ -543,8 +540,9 @@
           if (eventName === "meta" && dataStr) {
             try {
               const meta = JSON.parse(dataStr);
-              if (meta.sessionId && !currentSessionId) {
+              if (meta.sessionId && !currentSessionId && requestOwner === getUserId() && requestNavigation === sessionNavigation) {
                 currentSessionId = meta.sessionId;
+                if (sessionLogs) sessionLogs.setSession(currentSessionId);
                 currentChatTitleEl.textContent = messageText.slice(0, 40);
                 loadSessions();
               }
@@ -644,382 +642,56 @@
     formErrorEl.style.display = "none";
   }
 
-  // --- Live Trace & Log Panel ---
+  // --- Session-scoped process metadata, reusing the existing panel ---
+  function resetTokenStats(entries) {
+    const byRun = new Map();
+    for (const entry of entries || (sessionLogs ? sessionLogs.getEntries() : [])) {
+      if (entry.session_id !== currentSessionId) continue;
+      if (entry.event !== "run.end" && entry.event !== "uc5_v2.model.completed") continue;
+      const key = entry.run_id || JSON.stringify(entry);
+      if (!byRun.has(key) || entry.event === "run.end") byRun.set(key, entry);
+    }
+    const usage = Array.from(byRun.values());
+    function sum(field) {
+      const values = usage.map(e => e[field]).filter(v => typeof v === "number");
+      return values.length ? values.reduce((a, b) => a + b, 0) : "—";
+    }
+    statTokensInEl.textContent = sum("tokens_in");
+    statTokensOutEl.textContent = sum("tokens_out");
+    statTokensReasoningEl.textContent = sum("tokens_reasoning");
+    statTokensTotalEl.textContent = usage.length && usage.every(e => typeof e.tokens_in === "number" && typeof e.tokens_out === "number") ? sum("tokens_in") + sum("tokens_out") : "—";
+  }
+
   function initLogs() {
-    // Initial fetch of recent 200 logs
-    fetchRecentLogs();
-
-    // Listen to live stream
-    setupLogEventSource();
-
-    // Panel collapse toggle
-    if (togglePanelBtn && logPanelEl) {
-      togglePanelBtn.addEventListener("click", function () {
-        const isCollapsed = logPanelEl.classList.toggle("collapsed");
-        togglePanelBtn.classList.toggle("active", !isCollapsed);
-        togglePanelBtn.setAttribute("aria-pressed", (!isCollapsed).toString());
-      });
-    }
-
-    // View tab switching
-    if (tabTraceBtn && tabRawBtn && traceViewEl && rawLogViewEl) {
-      tabTraceBtn.addEventListener("click", function () {
-        tabTraceBtn.classList.add("active");
-        tabTraceBtn.setAttribute("aria-selected", "true");
-        tabRawBtn.classList.remove("active");
-        tabRawBtn.setAttribute("aria-selected", "false");
-        traceViewEl.style.display = "block";
-        rawLogViewEl.style.display = "none";
-      });
-
-      tabRawBtn.addEventListener("click", function () {
-        tabRawBtn.classList.add("active");
-        tabRawBtn.setAttribute("aria-selected", "true");
-        tabTraceBtn.classList.remove("active");
-        tabTraceBtn.setAttribute("aria-selected", "false");
-        traceViewEl.style.display = "none";
-        rawLogViewEl.style.display = "block";
-      });
-    }
-
-    // Filter controls
-    logFilterAll.addEventListener("change", function () {
-      if (logFilterAll.checked) {
-        logScope = "all";
-        renderAllLogsAndTraces();
-      }
+    sessionLogs = OccupifySessionLogs.createViewer({
+      doc: document, feed: traceFeedEl, status: logStatusEl, scroller: traceViewEl,
+      onEntries: resetTokenStats,
     });
-
-    logFilterSession.addEventListener("change", function () {
-      if (logFilterSession.checked) {
-        logScope = "session";
-        renderAllLogsAndTraces();
-      }
+    sessionLogs.setEnabled(logWatchInput.checked);
+    logPauseBtn.disabled = !logWatchInput.checked;
+    sessionLogs.setSession(currentSessionId);
+    togglePanelBtn.addEventListener("click", function () {
+      const collapsed = logPanelEl.classList.toggle("collapsed");
+      togglePanelBtn.classList.toggle("active", !collapsed);
+      togglePanelBtn.setAttribute("aria-expanded", String(!collapsed));
+      sessionLogs.setOpen(!collapsed);
     });
-
-    // Pause toggle
+    logWatchInput.addEventListener("change", function () {
+      sessionLogs.setEnabled(logWatchInput.checked);
+      logPauseBtn.disabled = !logWatchInput.checked;
+    });
     logPauseBtn.addEventListener("click", function () {
       isLogPaused = !isLogPaused;
-      logPauseBtn.textContent = isLogPaused ? "Resume" : "Pause";
-      logPauseBtn.classList.toggle("btn-primary", isLogPaused);
-      if (!isLogPaused) {
-        renderAllLogsAndTraces();
-      }
+      logPauseBtn.textContent = isLogPaused ? "Tiếp tục" : "Tạm dừng";
+      logPauseBtn.setAttribute("aria-pressed", String(isLogPaused));
+      sessionLogs.setPaused(isLogPaused);
     });
-
-    // Clear logs and traces
-    logClearBtn.addEventListener("click", function () {
-      logEntries = [];
-      resetTokenStats();
-      renderAllLogsAndTraces();
+    logClearBtn.addEventListener("click", () => sessionLogs.clear());
+    window.addEventListener("pagehide", event => {
+      if (event.persisted) sessionLogs.setOpen(false);
+      else sessionLogs.dispose();
     });
-  }
-
-  async function fetchRecentLogs() {
-    try {
-      const res = await fetch("/ai/dev/logs?limit=200");
-      if (!res.ok) return;
-      const json = await res.json();
-      const entries = json.data || [];
-      entries.forEach((e) => pushLogEntry(e, false));
-      renderAllLogsAndTraces();
-    } catch (err) {
-      console.error("Failed to fetch initial logs:", err);
-    }
-  }
-
-  function setupLogEventSource() {
-    if (eventSource) {
-      eventSource.close();
-    }
-
-    eventSource = new EventSource("/ai/dev/logs/stream");
-
-    eventSource.addEventListener("log", function (evt) {
-      if (!evt.data) return;
-      try {
-        const entry = JSON.parse(evt.data);
-        pushLogEntry(entry, true);
-      } catch (_) {}
-    });
-
-    eventSource.onerror = function () {
-      // EventSource reconnects automatically
-    };
-  }
-
-  function pushLogEntry(entry, shouldUpdateUI) {
-    logEntries.push(entry);
-    if (logEntries.length > MAX_LOG_ROWS) {
-      logEntries.shift();
-    }
-
-    // Accumulate tokens for current chat if run.end
-    accumulateTokens(entry);
-
-    if (shouldUpdateUI && !isLogPaused) {
-      const matchesScope = logScope === "all" || (currentSessionId && entry.session_id === currentSessionId);
-      if (matchesScope) {
-        appendLogRowToTable(entry);
-        if (isHighSignalTraceEvent(entry)) {
-          appendTraceStep(entry);
-        }
-      }
-    }
-  }
-
-  function accumulateTokens(entry) {
-    if (currentSessionId && entry.session_id === currentSessionId) {
-      if (entry.event === "run.end") {
-        if (typeof entry.tokens_in === "number") chatTokensIn += entry.tokens_in;
-        if (typeof entry.tokens_out === "number") chatTokensOut += entry.tokens_out;
-        if (typeof entry.tokens_reasoning === "number") chatTokensReasoning += entry.tokens_reasoning;
-        updateTokenStatsDisplay();
-      }
-    }
-  }
-
-  function resetTokenStats() {
-    chatTokensIn = 0;
-    chatTokensOut = 0;
-    chatTokensReasoning = 0;
-    // Recompute from current log entries
-    if (currentSessionId) {
-      logEntries.forEach((e) => {
-        if (e.session_id === currentSessionId && e.event === "run.end") {
-          if (typeof e.tokens_in === "number") chatTokensIn += e.tokens_in;
-          if (typeof e.tokens_out === "number") chatTokensOut += e.tokens_out;
-          if (typeof e.tokens_reasoning === "number") chatTokensReasoning += e.tokens_reasoning;
-        }
-      });
-    }
-    updateTokenStatsDisplay();
-  }
-
-  function updateTokenStatsDisplay() {
-    statTokensInEl.textContent = chatTokensIn;
-    statTokensOutEl.textContent = chatTokensOut;
-    statTokensReasoningEl.textContent = chatTokensReasoning;
-    statTokensTotalEl.textContent = chatTokensIn + chatTokensOut;
-  }
-
-  // --- High-Signal Activity Trace ---
-  function isHighSignalTraceEvent(entry) {
-    if (!entry || !entry.event) return false;
-    if (entry.level === "WARNING" || entry.level === "ERROR") return true;
-    const ev = entry.event;
-    if (
-      ev.startsWith("run.") ||
-      ev.startsWith("llm.") ||
-      ev.startsWith("state.") ||
-      ev.startsWith("memory.") ||
-      ev.startsWith("job_match.") ||
-      ev.startsWith("tool.")
-    ) {
-      return true;
-    }
-    return false;
-  }
-
-  function createTraceStepElement(entry) {
-    const el = document.createElement("div");
-    el.className = "trace-step";
-
-    let badgeText = "EVENT";
-    let titleText = entry.event || "action";
-    let subText = "";
-
-    const tsStr = entry.ts || "";
-    let timeFormatted = "";
-    if (tsStr) {
-      const d = new Date(tsStr);
-      timeFormatted = d.toTimeString().split(" ")[0];
-    }
-
-    const ev = entry.event || "";
-    if (ev === "run.start") {
-      badgeText = "RUN";
-      titleText = "Turn started";
-      if (entry.model) subText = `Model: ${entry.model}`;
-    } else if (ev === "run.end") {
-      badgeText = "DONE";
-      titleText = `Turn completed${entry.ms ? ` (${entry.ms}ms)` : ""}`;
-      subText = `Tokens: ${entry.tokens_in ?? 0} in / ${entry.tokens_out ?? 0} out`;
-    } else if (ev === "llm.request") {
-      badgeText = "LLM";
-      titleText = `Prompt sent to ${entry.model || "model"}`;
-    } else if (ev === "llm.response") {
-      badgeText = "LLM";
-      titleText = "LLM response received";
-      subText = `${entry.tokens_out ?? 0} tokens${entry.ms ? ` · ${entry.ms}ms` : ""}`;
-    } else if (ev.startsWith("state.")) {
-      badgeText = "STATE";
-      titleText = `State: ${ev.replace("state.", "").replace("_", " ")}`;
-    } else if (ev.startsWith("memory.")) {
-      badgeText = "MEMORY";
-      titleText = ev === "memory.recorded" ? "Recorded new user memory" : "Loaded active memory";
-    } else if (ev.startsWith("job_match.") || ev.startsWith("tool.")) {
-      badgeText = "TOOL";
-      titleText = `Tool: ${ev}`;
-      if (entry.ms) subText = `${entry.ms}ms`;
-    } else {
-      badgeText = (entry.level || "INFO").toUpperCase();
-      titleText = ev;
-      if (entry.ms) subText = `${entry.ms}ms`;
-    }
-
-    const top = document.createElement("div");
-    top.className = "trace-step-top";
-
-    const badge = document.createElement("span");
-    badge.className = "trace-badge";
-    badge.textContent = badgeText;
-    top.appendChild(badge);
-
-    const time = document.createElement("span");
-    time.className = "trace-time";
-    time.textContent = timeFormatted;
-    top.appendChild(time);
-
-    el.appendChild(top);
-
-    const text = document.createElement("div");
-    text.className = "trace-text";
-    text.textContent = titleText;
-    el.appendChild(text);
-
-    if (subText) {
-      const sub = document.createElement("div");
-      sub.className = "trace-subtext";
-      sub.textContent = subText;
-      el.appendChild(sub);
-    }
-
-    return el;
-  }
-
-  function appendTraceStep(entry) {
-    if (!traceFeedEl) return;
-    const emptyHint = traceFeedEl.querySelector(".trace-empty");
-    if (emptyHint) {
-      traceFeedEl.removeChild(emptyHint);
-    }
-
-    const stepEl = createTraceStepElement(entry);
-    traceFeedEl.appendChild(stepEl);
-
-    while (traceFeedEl.children.length > 200) {
-      traceFeedEl.removeChild(traceFeedEl.firstChild);
-    }
-
-    const container = traceFeedEl.parentElement;
-    if (container) {
-      container.scrollTop = container.scrollHeight;
-    }
-  }
-
-  function renderTraces() {
-    if (!traceFeedEl) return;
-    traceFeedEl.textContent = "";
-
-    const filtered = logEntries.filter((e) => {
-      if (!isHighSignalTraceEvent(e)) return false;
-      if (logScope === "session") {
-        return currentSessionId && e.session_id === currentSessionId;
-      }
-      return true;
-    });
-
-    if (filtered.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "trace-empty";
-      empty.textContent = "No activity recorded yet";
-      traceFeedEl.appendChild(empty);
-      return;
-    }
-
-    filtered.forEach((e) => {
-      traceFeedEl.appendChild(createTraceStepElement(e));
-    });
-
-    const container = traceFeedEl.parentElement;
-    if (container) {
-      container.scrollTop = container.scrollHeight;
-    }
-  }
-
-  function renderLogs() {
-    logTableBodyEl.textContent = "";
-    const filtered = logEntries.filter((e) => {
-      if (logScope === "session") {
-        return currentSessionId && e.session_id === currentSessionId;
-      }
-      return true;
-    });
-
-    filtered.forEach((e) => appendLogRowToTable(e));
-  }
-
-  function renderAllLogsAndTraces() {
-    renderLogs();
-    renderTraces();
-  }
-
-  function appendLogRowToTable(entry) {
-    const tr = document.createElement("tr");
-
-    // 1. Time (HH:MM:SS)
-    const tdTime = document.createElement("td");
-    const tsStr = entry.ts || "";
-    let timeFormatted = "";
-    if (tsStr) {
-      const d = new Date(tsStr);
-      timeFormatted = d.toTimeString().split(" ")[0];
-    }
-    tdTime.textContent = timeFormatted;
-    tr.appendChild(tdTime);
-
-    // 2. Level Badge
-    const tdLevel = document.createElement("td");
-    const badge = document.createElement("span");
-    const lvl = (entry.level || "INFO").toUpperCase();
-    badge.className = `badge-level badge-${lvl.toLowerCase()}`;
-    badge.textContent = lvl;
-    tdLevel.appendChild(badge);
-    tr.appendChild(tdLevel);
-
-    // 3. Event
-    const tdEvent = document.createElement("td");
-    tdEvent.className = "event-name";
-    tdEvent.textContent = entry.event || "log";
-    tr.appendChild(tdEvent);
-
-    // 4. Tokens (In/Out)
-    const tdTokens = document.createElement("td");
-    if (typeof entry.tokens_in === "number" || typeof entry.tokens_out === "number") {
-      tdTokens.textContent = `${entry.tokens_in ?? 0}/${entry.tokens_out ?? 0}`;
-    } else {
-      tdTokens.className = "text-muted";
-      tdTokens.textContent = "-";
-    }
-    tr.appendChild(tdTokens);
-
-    // 5. Latency ms
-    const tdLatency = document.createElement("td");
-    if (typeof entry.ms === "number") {
-      tdLatency.textContent = `${entry.ms}`;
-    } else {
-      tdLatency.className = "text-muted";
-      tdLatency.textContent = "-";
-    }
-    tr.appendChild(tdLatency);
-
-    logTableBodyEl.appendChild(tr);
-
-    const container = logTableBodyEl.parentElement.parentElement;
-    if (container) {
-      container.scrollTop = container.scrollHeight;
-    }
+    window.addEventListener("pageshow", () => sessionLogs.setOpen(!logPanelEl.classList.contains("collapsed")));
   }
 
   // Initialization
