@@ -666,6 +666,7 @@
     sessionLogs = OccupifySessionLogs.createViewer({
       doc: document, feed: traceFeedEl, status: logStatusEl, scroller: traceViewEl,
       onEntries: resetTokenStats,
+      getHeaders,
     });
     sessionLogs.setEnabled(logWatchInput.checked);
     logPauseBtn.disabled = !logWatchInput.checked;
@@ -687,6 +688,7 @@
       sessionLogs.setPaused(isLogPaused);
     });
     logClearBtn.addEventListener("click", () => sessionLogs.clear());
+    document.getElementById("trace-runs-btn").addEventListener("click", () => sessionLogs.loadRuns());
     window.addEventListener("pagehide", event => {
       if (event.persisted) sessionLogs.setOpen(false);
       else sessionLogs.dispose();

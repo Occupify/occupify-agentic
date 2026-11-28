@@ -14,7 +14,7 @@ function setup() {
     log(entry) { this.listeners.log({ data: JSON.stringify(entry) }); }
   }
   const fetchImpl = (url, options) => new Promise(resolve => requests.push({ url, options, respond: data => resolve({ ok: true, json: async () => ({ data }) }) }));
-  const viewer = createViewer({ doc, feed, status, scroller, fetchImpl, EventSourceImpl: Source });
+  const viewer = createViewer({ doc, feed, status, scroller, fetchImpl, EventSourceImpl: Source, getHeaders: () => ({"X-User-Id":"owner"}) });
   return { viewer, feed, status, scroller, sources, requests };
 }
 function event(session_id = "a", index = 1) { return { session_id, ts: `2026-11-28T12:00:${String(index % 60).padStart(2, "0")}.000Z`, level: "INFO", event: "uc5_v2.turn.started", run_id: `run-${index}` }; }
@@ -94,4 +94,49 @@ test("failed UC5 event is highlighted while retaining its actual INFO level", ()
   h.sources[0].log({...event(),event:"uc5_v2.model.failed",error_type:"SyntheticError"});
   assert.equal(h.feed.querySelectorAll(".log-error").length,1);
   assert.ok(h.feed.textContent.includes("INFO"));
+});
+
+function traceMeta(seq=1) { return {...event(),event:"uc5_v2.trace.event",trace_seq:seq,trace_event:"step",trace_status:"observed"}; }
+test("trace groups load owner-checked details and order by actual seq, with explicit partial status", async () => {
+  const h=setup();h.viewer.setSession("a");
+  h.sources[0].log(traceMeta(2));h.sources[0].log(traceMeta(1));h.sources[0].log(traceMeta(1));
+  const group=h.feed.querySelector(".trace-run"); assert.ok(group);
+  group.open=true;group.dispatchEvent({type:"toggle"});
+  const req=h.requests.find(r=>r.url.startsWith("/ai/dev/uc5-traces/"));assert.ok(req);
+  assert.equal(req.options.headers["X-User-Id"],"owner");assert.ok(!req.url.includes("owner"));
+  req.respond({run_id:"run-1",session_id:"a",last_seq:2,status:"failed",capture_status:"partial",events:[
+    {seq:2,event:"final.failed",status:"failed",payload:{error_type:"Synthetic"}},
+    {seq:1,event:"input.received",payload:{received:'<img onerror="boom()">'}}],persisted:{status:"COMMITTED"}});
+  await tick();
+  const text=group.textContent;assert.match(text,/partial/);assert.match(text,/failed/);
+  assert.ok(text.indexOf("input.received")<text.indexOf("final.failed"));
+  assert.equal(JSON.parse(group.querySelector(".log-metadata").textContent).received,'<img onerror="boom()">');
+  assert.equal(h.viewer.getEntries().length,2); // Stable run/seq identity, not JSON text/timestamp.
+});
+
+test("late owned trace detail is aborted and cannot render after session or owner switch", async () => {
+  const h=setup();h.viewer.setSession("a");h.sources[0].log(traceMeta());
+  const group=h.feed.querySelector(".trace-run");assert.ok(group);group.open=true;group.dispatchEvent({type:"toggle"});
+  const req=h.requests.at(-1);h.viewer.setSession(null);assert.ok(req.options.signal.aborted);
+  req.respond({run_id:"run-1",session_id:"a",events:[{seq:1,event:"input.received",payload:{received:"OLD_OWNER_CONTENT"}}]});await tick();
+  assert.ok(!h.feed.textContent.includes("OLD_OWNER_CONTENT"));
+});
+
+test("owner-checked run index can recover a retained run whose metadata fell out of global feed", async () => {
+  const h=setup();h.viewer.setSession("a");
+  const pending=h.viewer.loadRuns();const req=h.requests.at(-1);
+  assert.equal(req.url,"/ai/dev/uc5-traces?sessionId=a");assert.equal(req.options.headers["X-User-Id"],"owner");
+  req.respond({runs:[{run_id:"retained",session_id:"a",last_seq:9,status:"completed",capture_status:"complete"}],retention:{durable:false}});
+  await pending;assert.match(h.feed.textContent,/retained/);assert.match(h.feed.textContent,/chưa tải/i);
+});
+
+test("live detail refresh preserves an opened event node while the user reads above bottom", async () => {
+  const h=setup();h.viewer.setSession("a");h.sources[0].log(traceMeta(1));
+  const g=h.feed.querySelector(".trace-run");g.open=true;g.dispatchEvent({type:"toggle"});
+  const fixture=events=>({run_id:"run-1",session_id:"a",last_seq:events.length,status:"running",capture_status:"complete",events,persisted:{status:"not_committed"}});
+  const first={seq:1,event:"input.received",payload:{received:"Reading"}};
+  h.requests.at(-1).respond(fixture([first]));await tick();
+  const node=g.querySelector(".trace-step");node.open=true;h.scroller.scrollHeight=2000;h.scroller.scrollTop=10;
+  h.sources[0].log(traceMeta(2));h.requests.at(-1).respond(fixture([first,{seq:2,event:"routing.resolved",payload:{}}]));await tick();
+  assert.equal(g.querySelector(".trace-step"),node);assert.ok(node.open);assert.equal(h.scroller.scrollTop,10);
 });

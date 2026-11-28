@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
@@ -59,6 +60,7 @@ from app.features.chat.schemas import (
 )
 from app.features.project_drafts.orchestrator import DraftChatResult, ProjectDraftOrchestrator
 from app.features.project_drafts.routing import SessionWorkflowResolver, WorkflowKind
+from app.features.project_drafts.trace import new_trace, trace_scope
 from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.memory.service import MemoryService
 from app.privacy.gate import clean
@@ -92,6 +94,7 @@ class ChatService:
         self.chat_repo = ChatRepository(db)
         self.doc_repo = DocumentRepository(db)
         self.settings = get_settings()
+        self._draft_trace = None
 
     async def _workflow_kind(self, user: CurrentUser, session_id: str) -> WorkflowKind:
         return await SessionWorkflowResolver(self.db, user.user_id).resolve(session_id)
@@ -176,6 +179,16 @@ class ChatService:
             raise AppError(401, "An authenticated user is required.", "UNAUTHORIZED")
         kind = await self._workflow_kind(user, session_id)
         existing = kind in {WorkflowKind.LEGACY, WorkflowKind.DRAFT}
+        self._draft_trace = None
+        trace = (
+            new_trace(user.user_id, session_id)
+            if kind == WorkflowKind.DRAFT
+            or (kind == WorkflowKind.ELIGIBLE and self.settings.UC5_V2_ENROLLMENT_ENABLED)
+            else None
+        )
+        if trace:
+            trace.emit("input.received", received=message)
+            trace.emit("routing.started", source="session_affinity" if existing else "semantic")
         if existing:
             decision = IntentDecision(intent=ChatIntent.UC5)
             result = RoutingResult(decision)
@@ -200,9 +213,16 @@ class ChatService:
                 message, source="routing message", is_file=False, known_email=user.email
             )
             try:
-                result = await classify_intent(latest, recent, has_attachments=bool(attachments))
+                with trace_scope(trace):
+                    result = await classify_intent(
+                        latest, recent, has_attachments=bool(attachments)
+                    )
                 decision = IntentDecision.model_validate(result.decision.model_dump())
             except Exception as exc:
+                if trace:
+                    trace.emit("routing.failed", status="failed", error_type=type(exc).__name__)
+                    trace.finish("failed", phase="routing", error_type=type(exc).__name__)
+                    trace.publish()
                 log_step(
                     "chat.routing_failed", session_id=session_id, error_type=type(exc).__name__
                 )
@@ -213,12 +233,37 @@ class ChatService:
                 ) from exc
         if decision.intent == ChatIntent.UC5 and user.role not in {"USER", "ROLE_USER"}:
             raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
-        log_step(
-            "chat.route_selected",
-            session_id=session_id,
-            intent=decision.intent.value,
-            source="session_affinity" if existing else "semantic",
-        )
+        if trace and decision.intent == ChatIntent.UC5:
+            trace.emit(
+                "routing.resolved",
+                source="session_affinity" if existing else "semantic",
+                intent=decision.intent.value,
+                workflow="project_draft_v2",
+                duration_ms=(time.perf_counter() - trace.started) * 1000,
+                router_usage={"tokens_in": result.tokens_in, "tokens_out": result.tokens_out}
+                if not existing
+                else None,
+            )
+            trace.publish()
+            self._draft_trace = trace
+        with log_context(
+            **(
+                {
+                    "run_id": trace.run_id,
+                    "correlation_id": trace.run_id,
+                    "session_id": session_id,
+                    "user_id": None,
+                }
+                if self._draft_trace
+                else {}
+            )
+        ):
+            log_step(
+                "chat.route_selected",
+                session_id=session_id,
+                intent=decision.intent.value,
+                source="session_affinity" if existing else "semantic",
+            )
         return RoutingResult(decision, result.tokens_in, result.tokens_out)
 
     async def _direct_routed_reply(
@@ -235,16 +280,33 @@ class ChatService:
         if route.decision.intent == ChatIntent.AMBIGUOUS:
             return route.decision.clarification, "chat-intent-router"
         if route.decision.intent == ChatIntent.UC5:
-            kind = await self._workflow_kind(deps.user, deps.session_id)
+            try:
+                kind = await self._workflow_kind(deps.user, deps.session_id)
+            except BaseException as exc:
+                if self._draft_trace:
+                    self._draft_trace.finish(
+                        "failed", phase="dispatch_resolver", error_type=type(exc).__name__
+                    )
+                raise
             if kind == WorkflowKind.DRAFT or (
                 kind == WorkflowKind.ELIGIBLE and self.settings.UC5_V2_ENROLLMENT_ENABLED
             ):
-                return await ProjectDraftOrchestrator(self.db, deps.user, deps.session_id).handle(
-                    message,
-                    client_message_id=client_message_id,
-                    input_digest=input_digest,
-                    attachments=persisted_attachments,
-                )
+                try:
+                    return await ProjectDraftOrchestrator(
+                        self.db, deps.user, deps.session_id
+                    ).handle(
+                        message,
+                        client_message_id=client_message_id,
+                        input_digest=input_digest,
+                        attachments=persisted_attachments,
+                        trace=self._draft_trace,
+                    )
+                except BaseException as exc:
+                    if self._draft_trace and self._draft_trace.status == "running":
+                        self._draft_trace.finish(
+                            "failed", phase="orchestrator_entry", error_type=type(exc).__name__
+                        )
+                    raise
             if kind != WorkflowKind.LEGACY:
                 if kind == WorkflowKind.UNMARKED and self.settings.UC5_V2_ENROLLMENT_ENABLED:
                     return (

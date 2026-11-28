@@ -39,6 +39,15 @@ from app.features.project_drafts.guidance import optional_offer_fields
 from app.features.project_drafts.history import prepare_history
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
 from app.features.project_drafts.service import ProjectDraftService
+from app.features.project_drafts.trace import (
+    compact_persisted,
+    current_trace,
+    model_hooks,
+    new_trace,
+    observe_validation,
+    trace_event,
+    trace_scope,
+)
 from app.features.project_drafts.understanding import Understanding
 from app.features.project_requirements.diagnostics import (
     current_evidence,
@@ -81,6 +90,7 @@ class ProjectDraftOrchestrator:
         # DELIVERED means a verified persisted response ready for delivery, not
         # proof of physical client rendering/read acknowledgment.
         if message_id:
+            trace_event("receipt.response_lookup", receipt_id=receipt_id, message_id=message_id)
             response = await self.db.scalar(
                 select(ChatMessage).where(
                     ChatMessage.id == message_id,
@@ -111,8 +121,17 @@ class ProjectDraftOrchestrator:
             )
             if response is not None and response.display_text != reply:
                 raise DraftConflict()
+            if response is not None:
+                trace_event(
+                    "chat.recovered", message_id=response.id, original_run_id=metadata.get("run_id")
+                )
             try:
                 if response is None:
+                    trace_event(
+                        "chat.save_started",
+                        receipt_id=receipt_id,
+                        original_run_id=metadata.get("run_id"),
+                    )
                     _, response = await ChatRepository(self.db).save_turn(
                         session_id=self.session_id,
                         user_id=self.user.user_id,
@@ -136,13 +155,34 @@ class ProjectDraftOrchestrator:
                         messages=2,
                         committed_revision=committed_revision,
                     )
+                    trace_event(
+                        "chat.saved",
+                        status="committed",
+                        message_id=response.id,
+                        receipt_id=receipt_id,
+                    )
+                trace_event("receipt.link_started", receipt_id=receipt_id, message_id=response.id)
                 await self.repo.deliver_conversation(self.session_id, receipt_id, response.id)
+                trace_event(
+                    "receipt.linked",
+                    status="persisted_ready_for_delivery",
+                    receipt_id=receipt_id,
+                    message_id=response.id,
+                    browser_read_ack=False,
+                )
             except Exception as exc:
                 await self.db.rollback()
                 log_step(
                     "uc5_v2.chat_message.persistence_failed",
                     error_type=type(exc).__name__,
                     committed_revision=committed_revision,
+                )
+                trace_event(
+                    "chat.delivery_failed",
+                    status="failed",
+                    error_type=type(exc).__name__,
+                    committed_revision=committed_revision,
+                    receipt_id=receipt_id,
                 )
                 raise AppError(
                     500,
@@ -167,9 +207,14 @@ class ProjectDraftOrchestrator:
         client_message_id: str | None,
         input_digest: str | None,
         attachments: list | None = None,
+        trace=None,
     ) -> DraftChatResult:
         started = time.perf_counter()
-        run_id = str(uuid.uuid4())
+        if get_settings().APP_ENV not in {"local", "test"}:
+            trace = None
+        if trace and (trace.owner_id != self.user.user_id or trace.session_id != self.session_id):
+            trace = None
+        run_id = trace.run_id if trace else str(uuid.uuid4())
         evidence = current_evidence()
         dev_session_id = None
         if get_settings().APP_ENV in {"local", "test"}:
@@ -177,22 +222,69 @@ class ProjectDraftOrchestrator:
             # adding this opaque ID to dev-only session-filtered metadata.
             await self.repo.resolver.resolve(self.session_id)
             dev_session_id = self.session_id
-        with log_context(
-            run_id=run_id,
-            correlation_id=run_id,
-            trace_id=run_id,
-            use_case="uc5_v2",
-            case_id=evidence.case_id if evidence else None,
-            case_run_id=evidence.case_run_id if evidence else None,
-            parent_run_id=None,
-            user_id=None,
-            session_id=dev_session_id,
+            if trace is None:
+                trace = new_trace(self.user.user_id, self.session_id)
+                trace.run_id = run_id
+                trace.emit("input.received", received=message)
+                trace.emit(
+                    "routing.resolved", source="server_resolver", workflow="project_draft_v2"
+                )
+                trace.publish()
+        with (
+            trace_scope(trace),
+            log_context(
+                run_id=run_id,
+                correlation_id=run_id,
+                trace_id=run_id,
+                use_case="uc5_v2",
+                case_id=evidence.case_id if evidence else None,
+                case_run_id=evidence.case_run_id if evidence else None,
+                parent_run_id=None,
+                user_id=None,
+                session_id=dev_session_id,
+            ),
         ):
             log_step("uc5_v2.turn.started")
             try:
-                return await self._handle(
+                result = await self._handle(
                     message, client_message_id, input_digest, attachments, run_id
                 )
+                compact_persisted(delivered=True)
+                trace_event(
+                    "final.returned",
+                    status="response_ready",
+                    message_id=result.message_id,
+                    text_ref="persisted.message",
+                    browser_read_ack=False,
+                )
+                if trace:
+                    trace.finish(
+                        "replayed"
+                        if trace.original_run_id
+                        else "model_failed_safe_response"
+                        if getattr(trace, "model_failed", False)
+                        else "completed"
+                    )
+                return result
+            except BaseException as exc:
+                if trace:
+                    phase = trace.phase
+                    trace.emit(
+                        "final.failed",
+                        status="failed",
+                        phase=phase,
+                        error_type=type(exc).__name__,
+                        error_code=getattr(exc, "error_code", None),
+                        response_message=exc.message if isinstance(exc, AppError) else None,
+                        response_status=exc.status_code if isinstance(exc, AppError) else None,
+                    )
+                    trace.finish(
+                        "failed",
+                        phase=phase,
+                        error_type=type(exc).__name__,
+                        error_code=getattr(exc, "error_code", None),
+                    )
+                raise
             finally:
                 log_step(
                     "uc5_v2.turn.ended", latency_ms=int((time.perf_counter() - started) * 1000)
@@ -210,14 +302,28 @@ class ProjectDraftOrchestrator:
                 input_digest=hashlib.sha256(("bootstrap:" + digest).encode()).hexdigest(),
             )
         before = await self.service.get_state(self.session_id)
+        trace = current_trace()
+        if trace:
+            trace.draft_id = before.draft_id
+        trace_event("draft.bound", draft_id=before.draft_id, revision=before.revision)
         previous = await self.repo.conversation_receipt(self.session_id, client_id, digest)
         if previous:
+            if trace:
+                trace.receipt_id = previous.id
+                trace.original_run_id = previous.outcome_metadata.get("run_id")
+            trace_event(
+                "receipt.replayed",
+                receipt_id=previous.id,
+                original_run_id=previous.outcome_metadata.get("run_id"),
+                execution_status=previous.execution_status,
+            )
             log_step("uc5_v2.turn.replayed", committed_revision=previous.revision_after)
             return await self._persist(previous, message, client_id, attachments)
         cleaned, _ = clean(
             message, source="project draft message", is_file=False, known_email=self.user.email
         )
         cleaned = unicodedata.normalize("NFC", cleaned).strip()
+        trace_event("input.cleaned", cleaned=cleaned, differs_from_received=message != cleaned)
         display_ok = await self.repo.choice_display_verified(
             self.session_id, active_choices(before)
         )
@@ -242,6 +348,7 @@ class ProjectDraftOrchestrator:
             "history_messages": len(history.messages),
             "history_status": history.status,
         }
+        trace_event("history.prepared", **history_metadata)
         # All history reads are owner/version-bound; release before provider I/O.
         await self.db.rollback()
         payload = {
@@ -289,6 +396,7 @@ class ProjectDraftOrchestrator:
                     message_history=history.messages,
                     model_settings=get_model_settings(),
                     usage_limits=UsageLimits(request_limit=2),
+                    capabilities=model_hooks(trace),
                 )
                 output = Understanding.model_validate(result.output.model_dump(mode="json"))
                 usage = result.usage
@@ -296,11 +404,14 @@ class ProjectDraftOrchestrator:
                 log_step(
                     "uc5_v2.model.completed",
                     requests=usage.requests,
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
+                    tokens_in=usage.input_tokens or None,
+                    tokens_out=usage.output_tokens or None,
                 )
             except Exception as exc:
                 output, model_error = Understanding(), True
+                if trace:
+                    trace.model_failed = True
+                trace_event("understanding.failed", status="failed", error_type=type(exc).__name__)
                 context_full = isinstance(exc, ModelContextWindowExceededError)
                 log_step("uc5_v2.model.failed", error_type=type(exc).__name__, usage_known=False)
             finally:
@@ -309,6 +420,14 @@ class ProjectDraftOrchestrator:
                         "uc5_v2.model.messages", messages=model_message_evidence(captured)
                     )
         record_evidence("uc5_v2.understanding", output=output, valid=not model_error)
+        if not model_error:
+            trace_event("understanding.completed", output=output)
+            trace_event(
+                "human_decision.interpreted",
+                selection=output.selection,
+                skip_fields=[f.field_id for f in output.facts if f.status == "SKIPPED"],
+                authority="model_interpretation_only",
+            )
         receipt_id = str(uuid.uuid4())
         state, changes, presentation = plan_turn(
             before, cleaned, output, receipt_id, display_ok, date_policy=self.date_policy
@@ -330,6 +449,7 @@ class ProjectDraftOrchestrator:
             presentation |= {"optional_offer_version": 1, "optional_offer_fields": offered_fields}
         if output.optional_deferred:
             presentation["optional_deferred"] = True
+        observe_validation(before, state, output, changes, presentation)
         log_step(
             "uc5_v2.validation.completed",
             mode=output.mode,
@@ -347,6 +467,13 @@ class ProjectDraftOrchestrator:
         )
         reply, questions = render_reply(
             state, changes, presentation, await self.repo.asked_fields(self.session_id)
+        )
+        trace_event("final.prepared", status="prepared_not_committed", text=reply)
+        trace_event(
+            "draft.commit_started",
+            receipt_id=receipt_id,
+            revision_before=before.revision,
+            revision_after=state.revision,
         )
         receipt = await self.repo.commit_conversation(
             before,
@@ -370,6 +497,22 @@ class ProjectDraftOrchestrator:
                 "source_text_digest": hashlib.sha256(cleaned.encode()).hexdigest(),
                 "cleaned_message": cleaned,
             },
+        )
+        if trace:
+            trace.receipt_id = receipt.id
+            if receipt.outcome_metadata.get("run_id") != run_id:
+                trace.original_run_id = receipt.outcome_metadata.get("run_id")
+        compact_persisted()
+        trace_event(
+            "state.committed"
+            if receipt.revision_before != receipt.revision_after
+            else "receipt.committed",
+            status="committed",
+            receipt_id=receipt.id,
+            revision_before=receipt.revision_before,
+            revision_after=receipt.revision_after,
+            changes_ref="persisted.changes",
+            new_state_revision=receipt.revision_before != receipt.revision_after,
         )
         authoritative = await self.service.get_state(self.session_id)
         if authoritative.revision != receipt.revision_after:

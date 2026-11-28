@@ -37,6 +37,7 @@ from app.features.project_drafts.routing import (
     WorkflowKind,
 )
 from app.features.project_drafts.schemas import DraftState, FactCandidate
+from app.features.project_drafts.trace import trace_event
 from app.state.schemas import TaskStateUpdate
 from app.state.task_progress import TaskProgressManager
 
@@ -518,6 +519,11 @@ class ProjectDraftRepository:
             old = await self._receipt(current.draft_id, key)
             if old:
                 self._replay(current, old, digest)
+                trace_event(
+                    "draft.commit_replayed",
+                    receipt_id=old.id,
+                    original_run_id=old.outcome_metadata.get("run_id"),
+                )
                 return old
             if current.revision != before.revision or state.revision != before.revision + bool(
                 changes
@@ -570,6 +576,15 @@ class ProjectDraftRepository:
             )
             self.db.add(row)
             await self.db.commit()
+            trace_event(
+                "draft.committed",
+                status="committed",
+                receipt_id=receipt_id,
+                revision_before=before.revision,
+                revision_after=state.revision,
+                change_count=len(changes),
+                state_changed=bool(changes),
+            )
             log_step(
                 "uc5_v2.mutation_committed",
                 operation="conversation",
@@ -578,8 +593,9 @@ class ProjectDraftRepository:
                 change_count=len(changes),
             )
             return row
-        except BaseException:
+        except BaseException as exc:
             await self.db.rollback()
+            trace_event("draft.commit_failed", status="failed", error_type=type(exc).__name__)
             raise
 
     async def deliver_conversation(self, session_id: str, receipt_id: str, message_id: str) -> None:

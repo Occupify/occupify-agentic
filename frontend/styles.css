@@ -925,6 +925,9 @@ body {
 }
 
 /* Session metadata viewer; existing chat and V1 state widget remain independent. */
+.trace-run { border: 1px solid var(--border-color); border-radius: 6px; padding: 0.5rem; overflow-wrap: anywhere; }
+.trace-run > summary { cursor: pointer; font-size: 0.8rem; }
+.trace-run-detail { font-size: 0.75rem; padding-top: 0.5rem; }
 .log-panel { min-height: 0; }
 .log-panel-header { flex-shrink: 0; }
 #log-panel-title { font-size: 0.95rem; }

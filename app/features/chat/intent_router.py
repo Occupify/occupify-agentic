@@ -100,6 +100,9 @@ async def classify_intent(
     *,
     has_attachments: bool,
 ) -> RoutingResult:
+    from app.features.project_drafts.trace import current_trace, model_hooks
+
+    trace = current_trace()
     data = RoutingInput(
         message=message,
         recent_messages=recent_messages,
@@ -109,6 +112,7 @@ async def classify_intent(
         data.model_dump_json(),
         model_settings=get_model_settings(),
         usage_limits=UsageLimits(request_limit=2),
+        **({"capabilities": model_hooks(trace, "routing")} if trace else {}),
     )
     # Revalidate even test doubles or mutable outputs at the dispatch boundary.
     decision = IntentDecision.model_validate(result.output.model_dump())

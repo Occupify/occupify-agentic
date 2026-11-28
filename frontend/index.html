@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>Occupify AI Agent Console</title>
-  <link rel="stylesheet" href="/ui/styles.css?v=20261128logs1">
+  <link rel="stylesheet" href="/ui/styles.css?v=20261128trace1">
 </head>
 <body>
   <!-- Fixed Header -->
@@ -102,8 +102,9 @@
         <div class="log-controls">
           <button type="button" id="log-pause-btn" class="btn btn-xs" aria-pressed="false">Tạm dừng</button>
           <button type="button" id="log-clear-btn" class="btn btn-xs btn-outline" title="Chỉ xóa hiển thị trên thiết bị này">Xóa hiển thị</button>
+          <button type="button" id="trace-runs-btn" class="btn btn-xs btn-outline">Các lượt trace</button>
         </div>
-        <p class="log-notice">Tiến trình/metadata của phiên hiện tại; không gồm prompt hay raw Understanding. Mở từng dòng để xem JSON an toàn. Bộ đệm tối đa 1.000 dòng, mất khi process khởi động lại.</p>
+        <p class="log-notice">Metadata của phiên hiện tại; mở nhóm Lượt để tải input/output, validation, diff và receipt có kiểm tra owner. Không reasoning/credentials. Log tối đa1.000 dòng; detail giữ32 lượt/process, có giới hạn và mất sau restart. NOT_CAPTURED/partial nghĩa là trace chưa đầy đủ.</p>
 
         <div id="token-stats" class="token-stats-bar" title="Token quan sát được trong bộ đệm của phiên, không phải tổng chi phí">
           <span class="stat-item">In: <strong id="stat-tokens-in">—</strong></span>
@@ -156,7 +157,7 @@
     </aside>
   </div>
 
-  <script src="/ui/session-logs.js?v=20261128logs1"></script>
-  <script src="/ui/app.js?v=20261128logs1"></script>
+  <script src="/ui/session-logs.js?v=20261128trace1"></script>
+  <script src="/ui/app.js?v=20261128trace1"></script>
 </body>
 </html>
