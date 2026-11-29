@@ -13,7 +13,6 @@ os.environ["PDF_EXTRACTOR"] = "pdfium"
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ.setdefault("ML_ENABLED", "false")
 os.environ["CORE_RPC_MODE"] = "mock"
-os.environ.setdefault("JOB_MATCH_MULTI_AGENT", "false")
 
 from app.core.config import Settings, get_settings  # noqa: E402
 
