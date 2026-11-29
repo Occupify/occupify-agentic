@@ -316,6 +316,7 @@ class ApplicantMatchingAgent:
         if task.scope == "all_posted":
             specs: list[TargetJobSpec] = []
             owned_pids: list[str] = []
+            core_search_succeeded = False
             if self.core_rpc is not None:
                 try:
                     search_args: dict[str, Any] = {"status": "OPEN", "page": 0, "size": 50}
@@ -323,6 +324,7 @@ class ApplicantMatchingAgent:
                         search_args["employerId"] = user.user_id
                     reply = await self.core_rpc.call("core.project.search", search_args)
                     if reply and reply.get("ok"):
+                        core_search_succeeded = True
                         for p in reply.get("data", {}).get("data") or []:
                             pid = str(p.get("id") or "")
                             if pid:
@@ -343,7 +345,12 @@ class ApplicantMatchingAgent:
                 if specs:
                     return specs, warnings
 
-            # Fallback: read active open jobs directly from local DB (mock/local mode)
+            # In live Core mode, if Core explicitly returned 0 owned projects, NEVER fall back
+            # to unfiltered local job_index (which contains other employers' / stale mock jobs).
+            if core_search_succeeded and get_settings().CORE_RPC_MODE != "mock":
+                return [], warnings
+
+            # Fallback: read active open jobs directly from local DB (mock/offline mode only)
             if self.db_session is not None:
                 stmt = (
                     select(JobIndexRow)
