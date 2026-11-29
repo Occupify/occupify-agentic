@@ -35,6 +35,7 @@ dist/
 
 # Models Cache (local dev)
 models_cache/
+hf_models/
 
 note.md
 docs/evals/uc4/.eval_cache.json

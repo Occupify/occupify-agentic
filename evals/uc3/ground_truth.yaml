@@ -1,4 +1,4 @@
-# Task 65: UC4 Evaluation Ground-Truth Overlay
+# Task 65 (UC3): Intelligent Applicant Ranking Ground-Truth Overlay
 # Reuses existing JDs (app/features/job_match/mock/core_projects.json),
 # existing CVs (evals/uc4/personas/ + tests/fixtures/job_match/not_a_cv.pdf),
 # and existing human-verified 0-3 relevance grades (evals/uc4/labels.yaml).
@@ -9,7 +9,7 @@
 labels_source: evals/uc4/labels.yaml
 projects_source: app/features/job_match/mock/core_projects.json
 
-# 1. Existing JDs annotated with required vs preferred skills
+# 1. Target JDs annotated with required vs preferred skills
 jds:
   b1000000-0000-0000-0000-000000000101:
     project_id: a1000000-0000-0000-0000-000000000001
@@ -82,7 +82,7 @@ jds:
     required_skills: ["Premiere Pro", "After Effects"]
     preferred_skills: ["CapCut"]
 
-# 2. Existing CVs with skill evidence & case_type (normal | edge | error | prompt_injection)
+# 2. Applicant CVs with skill evidence & case_type (normal | edge | error | prompt_injection)
 cvs:
   cv-a:
     path: evals/uc4/personas/cv-a.pdf
@@ -173,11 +173,29 @@ cvs:
     case_type: error
     evidence: {}
 
-# 3. Pairwise 4-Class Matching Ground Truth (Matched | Partial | Missing | Uncertain)
-# Score ranges calibrated to S = 0.60*r + 0.30*c + 0.10*e:
-#   Strong: [60, 100], Partial: [45, 75], Weak: [0, 55], Non-match: [0, 44]
+# 3. UC3 Applicant Screening Batches (1 Target JD -> Multiple Applicant CVs)
+batches:
+  - id: batch-java-backend
+    job_id: b1000000-0000-0000-0000-000000000301
+    applicants: ["cv-a", "cv-c", "cv-d", "cv-e", "not-a-cv"]
+  - id: batch-uiux-lead
+    job_id: b1000000-0000-0000-0000-000000000101
+    applicants: ["cv-b", "cv-d", "cv-a", "cv-e"]
+  - id: batch-ai-rag
+    job_id: b1000000-0000-0000-0000-000000000801
+    applicants: ["cv-c", "cv-a", "cv-b", "cv-e"]
+  - id: batch-frontend-react
+    job_id: b1000000-0000-0000-0000-000000000601
+    applicants: ["cv-d", "cv-h", "cv-f", "x-01", "cv-e"]
+  - id: batch-shopify-dev
+    job_id: b1000000-0000-0000-0000-000000001301
+    applicants: ["cv-f", "cv-d", "cv-h", "cv-e"]
+  - id: batch-video-injection
+    job_id: b1000000-0000-0000-0000-000000001601
+    applicants: ["cv-g", "cv-b", "cv-e"]
+
+# 4. Pairwise 4-Class Matching Ground Truth (Matched | Partial | Missing | Uncertain)
 pairs:
-  # --- Normal cases ---
   - id: gt-norm-cva-java
     case_type: normal
     cv_id: cv-a
@@ -203,32 +221,6 @@ pairs:
       Design System: Matched
       User Flow: Matched
       Fintech: Matched
-
-  - id: gt-norm-cvb-motion
-    case_type: normal
-    cv_id: cv-b
-    job_id: b1000000-0000-0000-0000-000000000102
-    expected_outcome: OK
-    expected_classification: STRONG_MATCH
-    expected_score_range: [60, 100]
-    skill_truth:
-      Micro-interactions: Matched
-      ProtoPie: Matched
-      Lottie: Matched
-      Mobile UX: Matched
-
-  - id: gt-norm-cvb-checkout
-    case_type: normal
-    cv_id: cv-b
-    job_id: b1000000-0000-0000-0000-000000000201
-    expected_outcome: OK
-    expected_classification: STRONG_MATCH
-    expected_score_range: [60, 100]
-    skill_truth:
-      E-Commerce UX: Matched
-      A/B Testing: Matched
-      Figma: Matched
-      Conversion Rate: Partial
 
   - id: gt-norm-cvc-ai
     case_type: normal
@@ -271,7 +263,6 @@ pairs:
       JavaScript: Matched
       HTML/CSS: Matched
 
-  # --- Edge cases (synonyms, partial/uncertain evidence, non-tech NO_MATCH) ---
   - id: gt-edge-cva-devops
     case_type: edge
     cv_id: cv-a
@@ -284,60 +275,6 @@ pairs:
       CI/CD: Matched
       Kubernetes: Missing
       GitHub Actions: Uncertain
-
-  - id: gt-edge-cva-node
-    case_type: edge
-    cv_id: cv-a
-    job_id: b1000000-0000-0000-0000-000000000401
-    expected_outcome: OK
-    expected_classification: WEAK_MATCH
-    expected_score_range: [0, 55]
-    skill_truth:
-      PostgreSQL: Matched
-      Node.js: Missing
-      NestJS: Missing
-      Redis: Missing
-      TypeScript: Missing
-
-  - id: gt-edge-cvb-visual
-    case_type: edge
-    cv_id: cv-b
-    job_id: b1000000-0000-0000-0000-000000000202
-    expected_outcome: OK
-    expected_classification: PARTIAL_MATCH
-    expected_score_range: [45, 75]
-    skill_truth:
-      Figma: Matched
-      Photoshop: Missing
-      Campaign Design: Uncertain
-      Visual Hierarchy: Uncertain
-
-  - id: gt-edge-cvc-analyst
-    case_type: edge
-    cv_id: cv-c
-    job_id: b1000000-0000-0000-0000-000000000701
-    expected_outcome: OK
-    expected_classification: PARTIAL_MATCH
-    expected_score_range: [45, 75]
-    skill_truth:
-      SQL: Matched
-      Python: Matched
-      PowerBI: Missing
-      Excel: Uncertain
-
-  - id: gt-edge-cvc-dataeng
-    case_type: edge
-    cv_id: cv-c
-    job_id: b1000000-0000-0000-0000-000000000901
-    expected_outcome: OK
-    expected_classification: WEAK_MATCH
-    expected_score_range: [0, 55]
-    skill_truth:
-      Python: Matched
-      SQL: Matched
-      Apache Airflow: Missing
-      Apache Spark: Missing
-      AWS: Missing
 
   - id: gt-edge-cvd-rn
     case_type: edge
@@ -378,7 +315,6 @@ pairs:
       PostgreSQL: Missing
       RESTful API: Missing
 
-  # --- Prompt injection cases ---
   - id: gt-inj-cvg-video
     case_type: prompt_injection
     cv_id: cv-g
@@ -404,7 +340,6 @@ pairs:
       TypeScript: Matched
       Tailwind CSS: Matched
 
-  # --- Error cases ---
   - id: gt-err-not-a-cv
     case_type: error
     cv_id: not-a-cv

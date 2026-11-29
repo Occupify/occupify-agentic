@@ -366,4 +366,3 @@ def test_apply_patch_or_commit_tree_fallback_binary_file(tmp_path: Path) -> None
     assert err is None
     # Binary file in target must exactly match original raw bytes
     assert (target_dir / "document.pdf").read_bytes() == binary_data
-

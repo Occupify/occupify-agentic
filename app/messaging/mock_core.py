@@ -59,6 +59,8 @@ class MockCoreRpc:
             return self._handle_search(args)
         elif routing_key == "core.project.get":
             return self._handle_get(args)
+        elif routing_key == "core.bid.list":
+            return self._handle_bid_list(args)
         else:
             return {
                 "ok": False,
@@ -223,5 +225,166 @@ class MockCoreRpc:
                 "statusCode": 200,
                 "message": "Project detail retrieved successfully.",
                 "data": found,
+            },
+        }
+
+    def _build_mock_bids(self) -> list[dict[str, Any]]:
+        """
+        Synthesizes realistic Core `BidResponse` rows linked to `core_projects.json` jobs
+        and local persona PDFs in `evals/uc4/personas/`, matching `occupify-core`'s Bid schema.
+        """
+        base_dir = Path(__file__).resolve().parents[2]
+        personas_dir = base_dir / "evals" / "uc4" / "personas"
+
+        persona_catalog: dict[str, dict[str, Any]] = {
+            "cv-a": {
+                "freelancerId": "f1000000-0000-0000-0000-000000000001",
+                "fullName": "Nguyễn Minh Anh (Java Backend)",
+                "file": personas_dir / "cv-a.pdf",
+                "rateFactor": 0.90,
+                "weeklyHours": "35 hours/week",
+                "duration": "3 months",
+                "message": "Tôi có kinh nghiệm phát triển RESTful API với Java, Spring Boot và PostgreSQL.",
+            },
+            "cv-b": {
+                "freelancerId": "f1000000-0000-0000-0000-000000000002",
+                "fullName": "Trần Thu Hà (UI/UX Lead)",
+                "file": personas_dir / "cv-b.pdf",
+                "rateFactor": 0.95,
+                "weeklyHours": "30 hours/week",
+                "duration": "2 months",
+                "message": "Chuyên sâu Figma, Design System và tối ưu UX cho Fintech & E-commerce.",
+            },
+            "cv-c": {
+                "freelancerId": "f1000000-0000-0000-0000-000000000003",
+                "fullName": "Lê Quang Huy (AI / RAG Engineer)",
+                "file": personas_dir / "cv-c.pdf",
+                "rateFactor": 1.00,
+                "weeklyHours": "40 hours/week",
+                "duration": "3 months",
+                "message": "Kinh nghiệm xây dựng pipeline RAG, LLM, FastAPI và tối ưu SQL/Python.",
+            },
+            "cv-d": {
+                "freelancerId": "f1000000-0000-0000-0000-000000000004",
+                "fullName": "Phạm Đức Thắng (Frontend React/Next.js)",
+                "file": personas_dir / "cv-d.pdf",
+                "rateFactor": 0.85,
+                "weeklyHours": "30 hours/week",
+                "duration": "2 months",
+                "message": "Phát triển dashboard React, Next.js, TypeScript và Tailwind CSS.",
+            },
+            "cv-e": {
+                "freelancerId": "f1000000-0000-0000-0000-000000000005",
+                "fullName": "Hoàng Thị Lan (Healthcare / Nurse)",
+                "file": personas_dir / "cv-e.pdf",
+                "rateFactor": 0.70,
+                "weeklyHours": "20 hours/week",
+                "duration": "1 month",
+                "message": "Tôi muốn thử sức ứng tuyển vào dự án này.",
+            },
+            "cv-f": {
+                "freelancerId": "f1000000-0000-0000-0000-000000000006",
+                "fullName": "Võ Thành Nam (Shopify Developer)",
+                "file": personas_dir / "cv-f.pdf",
+                "rateFactor": 0.92,
+                "weeklyHours": "25 hours/week",
+                "duration": "2 months",
+                "message": "Developed over 15 custom Shopify stores with Liquid and modern JS.",
+            },
+            "cv-h": {
+                "freelancerId": "f1000000-0000-0000-0000-000000000008",
+                "fullName": "Đỗ Quốc Bảo (Fullstack JS/TS)",
+                "file": personas_dir / "cv-h.pdf",
+                "rateFactor": 1.05,
+                "weeklyHours": "35 hours/week",
+                "duration": "3 months",
+                "message": "Kinh nghiệm ReactJS, NextJS, TS, TailwindCSS và NodeJS/Postgres.",
+            },
+        }
+
+        # Curated persona rosters per mock job (aligned with evals/uc3/ground_truth.yaml)
+        job_rosters: dict[str, list[str]] = {
+            "b1000000-0000-0000-0000-000000000301": ["cv-a", "cv-c", "cv-d", "cv-e"],
+            "b1000000-0000-0000-0000-000000000101": ["cv-b", "cv-d", "cv-a", "cv-e"],
+            "b1000000-0000-0000-0000-000000000801": ["cv-c", "cv-a", "cv-b", "cv-e"],
+            "b1000000-0000-0000-0000-000000000601": ["cv-d", "cv-h", "cv-f", "cv-e"],
+            "b1000000-0000-0000-0000-000000001301": ["cv-f", "cv-d", "cv-h", "cv-e"],
+        }
+        default_roster = ["cv-a", "cv-b", "cv-c", "cv-d"]
+
+        bids: list[dict[str, Any]] = []
+        seq = 1
+        for p in self._projects:
+            pid = p.get("id", "")
+            ptitle = p.get("title", "")
+            for j in p.get("jobs", []):
+                jid = j.get("id", "")
+                jtitle = j.get("title", "")
+                b_min = j.get("budgetMin") or 10_000_000
+                b_max = j.get("budgetMax") or b_min
+                mid_budget = (float(b_min) + float(b_max)) / 2.0
+                roster = job_rosters.get(jid, default_roster)
+
+                for cv_key in roster:
+                    meta = persona_catalog[cv_key]
+                    cv_file: Path = meta["file"]
+                    cv_url = cv_file.resolve().as_uri() if cv_file.exists() else ""
+                    bids.append(
+                        {
+                            "id": f"bid-{jid[-4:]}-{cv_key}-{seq}",
+                            "job": {"id": jid, "title": jtitle},
+                            "project": {"id": pid, "title": ptitle},
+                            "freelancer": {
+                                "id": meta["freelancerId"],
+                                "fullName": meta["fullName"],
+                            },
+                            "proposedSalaryType": j.get("salaryType") or "FIXED",
+                            "proposedRate": round(mid_budget * meta["rateFactor"], 2),
+                            "commitmentDuration": meta["duration"],
+                            "weeklyCommitmentHours": meta["weeklyHours"],
+                            "message": meta["message"],
+                            "attachmentCvUrl": cv_url,
+                            "portfolioLink": None,
+                            "status": "PENDING",
+                        }
+                    )
+                    seq += 1
+        return bids
+
+    def _handle_bid_list(self, args: dict[str, Any]) -> dict[str, Any]:
+        project_id = str(args.get("projectId") or "").strip()
+        job_id = str(args.get("jobId") or "").strip()
+        status_filter = str(args.get("status") or "").strip().upper()
+        page = max(0, int(args.get("page", 0) or 0))
+        size = min(max(1, int(args.get("size", 20) or 20)), 50)
+
+        all_bids = self._build_mock_bids()
+        filtered: list[dict[str, Any]] = []
+        for b in all_bids:
+            if project_id and b["project"]["id"] != project_id:
+                continue
+            if job_id and b["job"]["id"] != job_id:
+                continue
+            if status_filter and str(b.get("status", "")).upper() != status_filter:
+                continue
+            filtered.append(b)
+
+        total = len(filtered)
+        total_pages = (total + size - 1) // size if size > 0 else 1
+        start = page * size
+        paged = filtered[start : start + size]
+
+        return {
+            "ok": True,
+            "data": {
+                "statusCode": 200,
+                "message": "Bids retrieved successfully.",
+                "data": paged,
+                "paging": {
+                    "page": page,
+                    "limit": size,
+                    "total": total,
+                    "totalPages": total_pages,
+                },
             },
         }

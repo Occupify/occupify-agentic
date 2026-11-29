@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from typing import Any
 
@@ -22,6 +23,9 @@ class RerankerUnavailable(AppError):
 
 _embedder: Any = None
 _reranker: Any = None
+_embedder_lock = threading.Lock()
+_reranker_lock = threading.Lock()
+_models_ready_event: asyncio.Event | None = None
 
 
 def get_embedder() -> Embedder | FakeEmbedder:
@@ -35,17 +39,21 @@ def get_embedder() -> Embedder | FakeEmbedder:
 
     if app_env == "test":
         if _embedder is None:
-            _embedder = FakeEmbedder()
+            with _embedder_lock:
+                if _embedder is None:
+                    _embedder = FakeEmbedder()
         return _embedder
 
     if not is_ml:
         raise EmbedderUnavailable("ML is disabled by configuration (ML_ENABLED=false)")
 
     if _embedder is None:
-        try:
-            _embedder = Embedder()
-        except Exception as e:
-            raise EmbedderUnavailable(f"Failed to load embedder: {e}") from e
+        with _embedder_lock:
+            if _embedder is None:
+                try:
+                    _embedder = Embedder()
+                except Exception as e:
+                    raise EmbedderUnavailable(f"Failed to load embedder: {e}") from e
     return _embedder
 
 
@@ -60,17 +68,21 @@ def get_reranker() -> Reranker | FakeReranker:
 
     if app_env == "test":
         if _reranker is None:
-            _reranker = FakeReranker()
+            with _reranker_lock:
+                if _reranker is None:
+                    _reranker = FakeReranker()
         return _reranker
 
     if not is_ml:
         raise RerankerUnavailable("ML is disabled by configuration (ML_ENABLED=false)")
 
     if _reranker is None:
-        try:
-            _reranker = Reranker()
-        except Exception as e:
-            raise RerankerUnavailable(f"Failed to load reranker: {e}") from e
+        with _reranker_lock:
+            if _reranker is None:
+                try:
+                    _reranker = Reranker()
+                except Exception as e:
+                    raise RerankerUnavailable(f"Failed to load reranker: {e}") from e
     return _reranker
 
 
@@ -87,32 +99,61 @@ def models_loaded() -> bool:
     return _models_loaded
 
 
+async def wait_for_models_loaded(timeout_s: float = 180.0) -> None:
+    """Awaits background model loading so startup sync never races with model init."""
+    if models_loaded() or _models_ready_event is None:
+        return
+    try:
+        await asyncio.wait_for(_models_ready_event.wait(), timeout=timeout_s)
+    except TimeoutError:
+        pass
+
+
 async def _async_load_models() -> None:
+    global _models_loaded
     settings = get_settings()
     if not settings.ML_ENABLED or settings.APP_ENV == "test":
+        if _models_ready_event is not None:
+            _models_ready_event.set()
         return
 
     def _load():
         t0 = time.perf_counter()
         get_embedder()
         t1 = time.perf_counter()
-        log_step("ml.loaded", model=settings.EMBEDDER_MODEL, ms=int((t1 - t0) * 1000))
+        log_step(
+            "ml.loaded",
+            model=settings.EMBEDDER_MODEL,
+            backend=settings.ML_BACKEND,
+            ms=int((t1 - t0) * 1000),
+        )
 
         t2 = time.perf_counter()
         get_reranker()
         t3 = time.perf_counter()
-        log_step("ml.loaded", model=settings.RERANKER_MODEL, ms=int((t3 - t2) * 1000))
+        log_step(
+            "ml.loaded",
+            model=settings.RERANKER_MODEL,
+            backend=settings.ML_BACKEND,
+            ms=int((t3 - t2) * 1000),
+        )
 
         global _models_loaded
         _models_loaded = True
 
-    await asyncio.to_thread(_load)
+    try:
+        await asyncio.to_thread(_load)
+    finally:
+        if _models_ready_event is not None:
+            _models_ready_event.set()
 
 
 def load_models_in_background() -> asyncio.Task[None] | None:
+    global _models_ready_event
     settings = get_settings()
     if not settings.ML_ENABLED or settings.APP_ENV == "test":
         return None
+    _models_ready_event = asyncio.Event()
     return asyncio.create_task(_async_load_models())
 
 
@@ -127,4 +168,5 @@ __all__ = [
     "get_reranker",
     "load_models_in_background",
     "models_loaded",
+    "wait_for_models_loaded",
 ]

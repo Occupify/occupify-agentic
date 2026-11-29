@@ -24,6 +24,7 @@ dependencies = [
   "pyyaml",
   "torch",
   "torchvision",
+  "optimum[onnxruntime]>=2.1.0",
 ]
 
 [dependency-groups]
