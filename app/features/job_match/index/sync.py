@@ -72,22 +72,30 @@ async def sync_single_project(
 
 
 async def sync_all_jobs_in_background(
-    batch_size: int = 32,
+    batch_size: int | None = None,
     core_rpc: Any = None,
     embedder: Any = None,
 ) -> int:
     """
     Background worker that queries core_rpc (paged), sanitizes projects,
-    generates embeddings in batches of `batch_size`, and atomically upserts
+    generates embeddings in small batches, and atomically upserts
     into PostgreSQL job_index without wiping the table or blocking API requests.
     """
-    t0 = time.perf_counter()
-    logger.info("Starting background batch sync of job index...")
+    import gc
 
+    from app.ml import wait_for_models_loaded
+
+    settings = get_settings()
+    eff_batch_size = max(1, int(batch_size or settings.STARTUP_JOB_SYNC_BATCH_SIZE))
+    t0 = time.perf_counter()
+    logger.info("Starting background batch sync of job index (batch_size=%d)...", eff_batch_size)
+
+    if embedder is None:
+        # Wait for background model loader to finish so we never double-load bge-m3 concurrently
+        await wait_for_models_loaded()
+        embedder = get_embedder()
     if core_rpc is None:
         core_rpc = get_core_rpc()
-    if embedder is None:
-        embedder = get_embedder()
 
     page = 0
     all_recruiting_rows: list[IndexRow] = []
@@ -127,10 +135,25 @@ async def sync_all_jobs_in_background(
 
     session_maker = get_sessionmaker()
 
-    # Batch embedding and upsert
+    # Incremental diff: skip jobs already embedded with identical doc_text
+    existing_docs: dict[str, str] = {}
+    async with session_maker() as session:
+        existing_res = await session.execute(select(JobIndexRow.job_id, JobIndexRow.doc_text))
+        existing_docs = {str(jid): str(doc or "") for jid, doc in existing_res.all()}
+
+    rows_to_embed = [r for r in all_recruiting_rows if existing_docs.get(r.job_id) != r.doc_text]
+    skipped_n = len(all_recruiting_rows) - len(rows_to_embed)
+    if skipped_n > 0:
+        logger.info(
+            "Background sync incremental check: %d unchanged (skipped), %d new/updated to embed.",
+            skipped_n,
+            len(rows_to_embed),
+        )
+
+    # Batch embedding and upsert (small batches + periodic GC to keep RSS flat on 200+ live projects)
     total_synced = 0
-    for i in range(0, len(all_recruiting_rows), batch_size):
-        batch = all_recruiting_rows[i : i + batch_size]
+    for batch_idx, i in enumerate(range(0, len(rows_to_embed), eff_batch_size)):
+        batch = rows_to_embed[i : i + eff_batch_size]
         texts = [r.doc_text for r in batch]
         vectors = await asyncio.to_thread(embedder.embed, texts)
 
@@ -138,7 +161,9 @@ async def sync_all_jobs_in_background(
             await upsert_jobs(session, batch, vectors)
             total_synced += len(batch)
 
-        await asyncio.sleep(0.01)
+        if (batch_idx + 1) % 4 == 0:
+            gc.collect()
+        await asyncio.sleep(0.02)
 
     # Update index_meta
     settings = get_settings()
