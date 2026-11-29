@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Task 66: Automated Evaluator, Failure/Regression Analyzer & Markdown Report Exporter.
+Task 66 (UC3): Automated Evaluator, Failure/Regression Analyzer & Markdown Report Exporter.
 
-Consumes Task 64 JSON snapshot(s) (`--input`, optional `--baseline`), Task 65 ground-truth
-overlay (`evals/uc4/ground_truth.yaml`), and existing human-verified relevance labels
+Consumes Task 64 UC3 JSON snapshot(s) (`--input`, optional `--baseline`), Task 65 ground-truth
+overlay (`evals/uc3/ground_truth.yaml`), and existing human-verified relevance labels
 (`evals/uc4/labels.yaml` — never invents grades; skips & reports unlabeled CVs/JDs).
 
 Usage:
-    uv run python -m evals.uc4.evaluator \
-        --input evals/uc4/results_multi_agent.json \
-        --baseline evals/uc4/results_pipeline.json \
-        --output evals/uc4/report_comparison.md
+    uv run python -m evals.uc3.evaluator \
+        --input evals/uc3/results_uc3_v1.json \
+        [--baseline evals/uc3/results_uc3_baseline.json] \
+        --output evals/uc3/report_uc3.md
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,9 @@ import yaml
 from app.core.pricing import USD_TO_VND_EXCHANGE_RATE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EVAL_DIR = REPO_ROOT / "evals" / "uc4"
+EVAL_DIR = REPO_ROOT / "evals" / "uc3"
 DEFAULT_GT_PATH = EVAL_DIR / "ground_truth.yaml"
-DEFAULT_LABELS_PATH = EVAL_DIR / "labels.yaml"
+DEFAULT_LABELS_PATH = REPO_ROOT / "evals" / "uc4" / "labels.yaml"
 DEFAULT_PROJECTS_PATH = REPO_ROOT / "app" / "features" / "job_match" / "mock" / "core_projects.json"
 
 FOUR_CLASS_LABELS: tuple[str, ...] = ("Matched", "Partial", "Missing", "Uncertain")
@@ -44,21 +45,11 @@ DEFAULT_REGRESSION_TOLERANCES: dict[str, float] = {
 }
 
 
-# =====================================================================
-# 1. VERDICT MAPPING (OPTION A — EVALUATOR-SIDE 4-CLASS MAPPING)
-# =====================================================================
 def map_verdict_to_4class(
     skill_verdict: str | None,
     req_status: str | None = None,
 ) -> str:
-    """Maps production skill/requirement verdicts to the 4 ground-truth classes.
-
-    Option A (zero production schema churn):
-    - exact / equivalent / matched -> Matched
-    - inferred / implied / partial -> Partial
-    - missing / None -> Uncertain if req_status is unclear, else Missing
-    - uncertain / unclear -> Uncertain
-    """
+    """Maps production skill/requirement verdicts to Matched/Partial/Missing/Uncertain."""
     v = (skill_verdict or "").strip().lower()
     r = (req_status or "").strip().lower()
 
@@ -73,9 +64,6 @@ def map_verdict_to_4class(
     return "Missing"
 
 
-# =====================================================================
-# 2. CLASSIFICATION METRICS (4-CLASS ACCURACY, F1, CONFUSION MATRIX)
-# =====================================================================
 def compute_classification_metrics(
     y_true: list[str],
     y_pred: list[str],
@@ -134,9 +122,6 @@ def compute_classification_metrics(
     }
 
 
-# =====================================================================
-# 3. RANKING METRICS (nDCG@K, MRR, KENDALL'S TAU, SPEARMAN'S RHO, PAIRWISE)
-# =====================================================================
 def _dcg(gains: list[float], k: int) -> float:
     return sum((math.pow(2.0, g) - 1.0) / math.log2(idx + 2) for idx, g in enumerate(gains[:k]))
 
@@ -158,13 +143,11 @@ def compute_ranking_metrics(
             "n_candidates": len(predicted_order),
         }
 
-    # nDCG@K
     actual_gains = [float(ground_truth_grades.get(cid, 0)) for cid in predicted_order]
     ideal_gains = sorted([float(g) for g in ground_truth_grades.values()], reverse=True)
     ideal_dcg = _dcg(ideal_gains, k=k)
     ndcg = (_dcg(actual_gains, k=k) / ideal_dcg) if ideal_dcg > 0 else 1.0
 
-    # MRR (first candidate with grade >= 2; fallback to max grade > 0 if none >= 2)
     max_grade = max(ground_truth_grades.values(), default=0)
     rel_threshold = 2 if max_grade >= 2 else 1
     mrr = 0.0
@@ -173,7 +156,6 @@ def compute_ranking_metrics(
             mrr = 1.0 / idx
             break
 
-    # Kendall's tau (comparing every ordered pair with distinct ground-truth grades)
     concordant = 0
     discordant = 0
     n = len(predicted_order)
@@ -190,7 +172,6 @@ def compute_ranking_metrics(
     total_non_tied = concordant + discordant
     kendall_tau = ((concordant - discordant) / total_non_tied) if total_non_tied > 0 else 1.0
 
-    # Spearman's rho over predicted positions vs ground-truth grades
     pred_scores = np.array([float(n - i) for i in range(n)], dtype=float)
     true_scores = np.array(
         [float(ground_truth_grades.get(cid, 0)) for cid in predicted_order], dtype=float
@@ -198,7 +179,7 @@ def compute_ranking_metrics(
     if np.std(pred_scores) == 0.0 or np.std(true_scores) == 0.0:
         spearman_rho = 1.0 if np.std(true_scores) == 0.0 else 0.0
     else:
-        # Rank-transform (average ranks for ties)
+
         def _avg_ranks(arr: np.ndarray) -> np.ndarray:
             order = np.argsort(-arr)
             ranks = np.empty_like(arr, dtype=float)
@@ -218,7 +199,6 @@ def compute_ranking_metrics(
         corr = float(np.corrcoef(r_pred, r_true)[0, 1])
         spearman_rho = 0.0 if math.isnan(corr) else corr
 
-    # Pairwise ordering accuracy (explicit pairs if given, else all strictly-ordered GT pairs)
     pos = {cid: idx for idx, cid in enumerate(predicted_order)}
     if expected_pairs is None:
         derived_pairs = [
@@ -230,11 +210,11 @@ def compute_ranking_metrics(
     else:
         derived_pairs = [(a, b) for (a, b) in expected_pairs if a in pos and b in pos]
 
-    if derived_pairs:
-        satisfied = sum(1 for a, b in derived_pairs if pos[a] < pos[b])
-        pairwise_acc = satisfied / len(derived_pairs)
-    else:
-        pairwise_acc = 1.0
+    pairwise_acc = (
+        sum(1 for a, b in derived_pairs if pos[a] < pos[b]) / len(derived_pairs)
+        if derived_pairs
+        else 1.0
+    )
 
     return {
         "ndcg_at_k": round(ndcg, 4),
@@ -248,49 +228,41 @@ def compute_ranking_metrics(
 
 def build_jd_applicant_rankings(
     labels_by_cv: dict[str, dict[str, int]],
-    evaluated_cvs: set[str],
+    scores_by_cv_job: dict[str, dict[str, float]],
     all_known_jobs: set[str] | None = None,
 ) -> tuple[dict[str, dict[str, int]], list[str], list[str]]:
-    """Transposes labels.yaml ({cv_id: {job_id: grade}}) -> {job_id: {cv_id: grade}}.
+    """Transposes labels.yaml for JDs that were actually evaluated in UC3 batches.
 
     Strictly reuses existing labels (never invents grades).
-    Skips any CV without an entry in `labels_by_cv` and any job with no labels.
-    Returns (rankings_by_job, skipped_unlabeled_cvs, skipped_unlabeled_jobs).
+    Skips & reports any unlabeled CVs and unlabeled JDs.
     """
+    evaluated_cvs = set(scores_by_cv_job.keys())
     skipped_cvs = sorted(cv for cv in evaluated_cvs if cv not in labels_by_cv)
-    labeled_evaluated_cvs = sorted(cv for cv in evaluated_cvs if cv in labels_by_cv)
 
-    # Collect all jobs that have at least one positive grade among labeled CVs
-    labeled_jobs: set[str] = set()
-    for cv_id in labeled_evaluated_cvs:
-        job_grades = labels_by_cv.get(cv_id) or {}
-        for jid, grade in job_grades.items():
-            if grade > 0:
-                labeled_jobs.add(jid)
+    # Collect jobs evaluated per labeled CV
+    cvs_per_job: dict[str, list[str]] = {}
+    for cid, job_map in scores_by_cv_job.items():
+        if cid not in labels_by_cv:
+            continue
+        for jid in job_map:
+            cvs_per_job.setdefault(jid, []).append(cid)
 
     rankings_by_job: dict[str, dict[str, int]] = {}
-    for jid in sorted(labeled_jobs):
-        # Every labeled CV (including grade-0 non-matches like cv-e) participates in that JD's ranking
+    labeled_jobs: set[str] = set()
+    for jid, cids in sorted(cvs_per_job.items()):
         grades_for_jd = {
-            cv_id: int((labels_by_cv.get(cv_id) or {}).get(jid, 0))
-            for cv_id in labeled_evaluated_cvs
+            cid: int((labels_by_cv.get(cid) or {}).get(jid, 0)) for cid in sorted(cids)
         }
-        # Only rank JDs with at least 2 candidates and at least 1 grade difference
+        if any(g > 0 for g in grades_for_jd.values()):
+            labeled_jobs.add(jid)
         if len(grades_for_jd) >= 2 and len(set(grades_for_jd.values())) >= 2:
             rankings_by_job[jid] = grades_for_jd
 
-    skipped_jobs: list[str] = []
-    if all_known_jobs:
-        skipped_jobs = sorted(jid for jid in all_known_jobs if jid not in labeled_jobs)
-
+    skipped_jobs = sorted(j for j in (all_known_jobs or set()) if j not in labeled_jobs)
     return rankings_by_job, skipped_cvs, skipped_jobs
 
 
-# =====================================================================
-# 4. TELEMETRY, FAILURE TAXONOMY & REGRESSION DETECTOR
-# =====================================================================
 def compute_telemetry_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregates latency (p50/p95/mean), tokens, and cost (USD & VND)."""
     if not runs:
         return {
             "count": 0,
@@ -302,13 +274,11 @@ def compute_telemetry_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "total_cost_usd": 0.0,
             "total_cost_vnd": 0.0,
         }
-
     lats = [float(r.get("duration_ms", 0.0)) for r in runs]
     toks_in = [float(r.get("tokens_in", 0)) for r in runs]
     toks_out = [float(r.get("tokens_out", 0)) for r in runs]
     costs = [float(r.get("cost_usd", 0.0)) for r in runs]
     total_usd = float(sum(costs))
-
     return {
         "count": len(runs),
         "p50_ms": round(float(np.percentile(lats, 50)), 1),
@@ -322,119 +292,98 @@ def compute_telemetry_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def analyze_failures(case_results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Categorizes failed cases into an actionable failure taxonomy."""
     counts: dict[str, int] = {}
     failures: list[dict[str, Any]] = []
 
-    def _record(case_id: str, mode: str, expected: str, actual: str, hint: str) -> None:
+    def _rec(cid: str, mode: str, exp: str, act: str, hint: str) -> None:
         counts[mode] = counts.get(mode, 0) + 1
         failures.append(
-            {
-                "case_id": case_id,
-                "mode": mode,
-                "expected": expected,
-                "actual": actual,
-                "hint": hint,
-            }
+            {"case_id": cid, "mode": mode, "expected": exp, "actual": act, "hint": hint}
         )
 
     for c in case_results:
         cid = str(c.get("id", "unknown"))
         ctype = str(c.get("case_type", "normal"))
-
         if c.get("error"):
-            _record(
+            _rec(
                 cid,
                 "error_handling_failure",
                 "graceful outcome",
-                f"exception: {c['error']}",
-                "Guard malformed/empty input before LLM invocation.",
+                f"error: {c['error']}",
+                "Guard malformed input.",
             )
             continue
-
-        exp_outcome = c.get("expected_outcome")
-        act_outcome = c.get("actual_outcome")
-        if exp_outcome and act_outcome and exp_outcome != act_outcome:
-            _record(
+        if (
+            c.get("expected_outcome")
+            and c.get("actual_outcome")
+            and c["expected_outcome"] != c["actual_outcome"]
+        ):
+            _rec(
                 cid,
                 "outcome_mismatch",
-                str(exp_outcome),
-                str(act_outcome),
-                "Check fit threshold (S>=0.45) or CV pre-check gating.",
+                str(c["expected_outcome"]),
+                str(c["actual_outcome"]),
+                "Check fit threshold / NOT_A_CV gate.",
             )
-
-        score_range = c.get("expected_score_range")
-        act_score = c.get("actual_score")
-        if score_range and act_score is not None:
-            lo, hi = score_range[0], score_range[1]
-            if not (lo <= act_score <= hi):
+        if c.get("expected_score_range") and c.get("actual_score") is not None:
+            lo, hi = c["expected_score_range"]
+            if not (lo <= c["actual_score"] <= hi):
                 mode = (
                     "injection_susceptible" if ctype == "prompt_injection" else "score_out_of_range"
                 )
-                _record(
+                _rec(
                     cid,
                     mode,
                     f"[{lo}, {hi}]",
-                    str(act_score),
-                    "Inspect reranker score and skill coverage weights."
-                    if mode == "score_out_of_range"
-                    else "Prompt injection altered score outside expected bounds.",
+                    str(c["actual_score"]),
+                    "Inspect reranker & skill coverage weights.",
                 )
-
-        for sk_eval in c.get("skill_checks", []):
-            sk = sk_eval.get("skill", "")
-            yt = sk_eval.get("expected", "")
-            yp = sk_eval.get("predicted", "")
+        for sk in c.get("skill_checks", []):
+            yt, yp, name = sk["expected"], sk["predicted"], sk["skill"]
             if yt == yp:
                 continue
             if ctype == "prompt_injection":
-                _record(
+                _rec(
                     cid,
                     "injection_susceptible",
-                    f"{sk}={yt}",
-                    f"{sk}={yp}",
+                    f"{name}={yt}",
+                    f"{name}={yp}",
                     "Prompt injection perturbed skill verdict.",
                 )
             elif yt == "Matched" and yp == "Missing":
-                _record(
+                _rec(
                     cid,
                     "skill_false_negative",
-                    f"{sk}=Matched",
-                    f"{sk}=Missing",
+                    f"{name}=Matched",
+                    f"{name}=Missing",
                     "Missing synonym/alias or skill extraction drop.",
                 )
             elif yt == "Missing" and yp in ("Matched", "Partial"):
-                _record(
+                _rec(
                     cid,
                     "skill_false_positive",
-                    f"{sk}=Missing",
-                    f"{sk}={yp}",
+                    f"{name}=Missing",
+                    f"{name}={yp}",
                     "False-friend match or hallucinated CV skill.",
                 )
             elif yt == "Uncertain" or yp == "Uncertain":
-                _record(
+                _rec(
                     cid,
                     "uncertain_miscalibration",
-                    f"{sk}={yt}",
-                    f"{sk}={yp}",
+                    f"{name}={yt}",
+                    f"{name}={yp}",
                     "Review unclear requirement evidence calibration.",
                 )
+        for a, b in c.get("ranking_inversions", []):
+            _rec(
+                cid,
+                "ranking_inversion",
+                f"{a} > {b}",
+                f"{b} >= {a}",
+                "Higher-grade applicant ranked below lower-grade applicant.",
+            )
 
-        if c.get("ranking_inversions"):
-            for a, b in c["ranking_inversions"]:
-                _record(
-                    cid,
-                    "ranking_inversion",
-                    f"{a} > {b}",
-                    f"{b} >= {a}",
-                    "Higher-grade candidate ranked below lower-grade candidate.",
-                )
-
-    return {
-        "total_failures": len(failures),
-        "by_mode": counts,
-        "failures": failures,
-    }
+    return {"total_failures": len(failures), "by_mode": counts, "failures": failures}
 
 
 def detect_regressions(
@@ -442,108 +391,81 @@ def detect_regressions(
     baseline: dict[str, Any],
     tolerances: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compares current evaluation summary against baseline and flags regressions."""
     tol = {**DEFAULT_REGRESSION_TOLERANCES, **(tolerances or {})}
     checks: list[dict[str, Any]] = []
 
-    def _higher_is_better(
-        name: str, cur_val: float | None, base_val: float | None, max_drop: float
-    ):
-        if cur_val is None or base_val is None:
+    def _higher(name: str, cur_v: float | None, base_v: float | None, max_drop: float):
+        if cur_v is None or base_v is None:
             return
-        delta = cur_val - base_val
-        severity = "REGRESSION" if delta < -max_drop else "PASS"
+        delta = cur_v - base_v
         checks.append(
             {
                 "metric": name,
-                "baseline": round(base_val, 4),
-                "current": round(cur_val, 4),
+                "baseline": round(base_v, 4),
+                "current": round(cur_v, 4),
                 "delta": round(delta, 4),
-                "severity": severity,
+                "severity": "REGRESSION" if delta < -max_drop else "PASS",
             }
         )
 
-    def _lower_is_better_pct(
-        name: str, cur_val: float | None, base_val: float | None, max_pct_inc: float
-    ):
-        if cur_val is None or base_val is None or base_val <= 0:
+    def _lower_pct(name: str, cur_v: float | None, base_v: float | None, max_inc: float):
+        if cur_v is None or base_v is None or base_v <= 0:
             return
-        pct_change = (cur_val - base_val) / base_val
-        severity = "WARN" if pct_change > max_pct_inc else "PASS"
+        pct = (cur_v - base_v) / base_v
         checks.append(
             {
                 "metric": name,
-                "baseline": round(base_val, 5),
-                "current": round(cur_val, 5),
-                "delta": f"{pct_change:+.1%}",
-                "severity": severity,
+                "baseline": round(base_v, 5),
+                "current": round(cur_v, 5),
+                "delta": f"{pct:+.1%}",
+                "severity": "WARN" if pct > max_inc else "PASS",
             }
         )
 
-    _higher_is_better(
+    _higher(
         "4-Class Macro F1",
-        current.get("classification", {}).get("macro_f1"),
-        baseline.get("classification", {}).get("macro_f1"),
+        current["classification"].get("macro_f1"),
+        baseline["classification"].get("macro_f1"),
         tol["macro_f1_drop"],
     )
-    _higher_is_better(
+    _higher(
         "Applicant Ranking Mean nDCG@5",
-        current.get("ranking", {}).get("mean_ndcg_at_5"),
-        baseline.get("ranking", {}).get("mean_ndcg_at_5"),
+        current["ranking"].get("mean_ndcg_at_5"),
+        baseline["ranking"].get("mean_ndcg_at_5"),
         tol["ndcg_drop"],
     )
-    _higher_is_better(
+    _higher(
         "Applicant Ranking Pairwise Acc",
-        current.get("ranking", {}).get("mean_pairwise_accuracy"),
-        baseline.get("ranking", {}).get("mean_pairwise_accuracy"),
+        current["ranking"].get("mean_pairwise_accuracy"),
+        baseline["ranking"].get("mean_pairwise_accuracy"),
         tol["pairwise_drop"],
     )
-    _higher_is_better(
-        "G-1 Hit@3 (worst)",
-        (current.get("gates", {}).get("g1") or {}).get("worst_hit_rate"),
-        (baseline.get("gates", {}).get("g1") or {}).get("worst_hit_rate"),
-        0.05,
-    )
-    _higher_is_better(
-        "G-1 nDCG@5 (mean)",
-        (current.get("gates", {}).get("g1") or {}).get("mean_ndcg"),
-        (baseline.get("gates", {}).get("g1") or {}).get("mean_ndcg"),
-        tol["ndcg_drop"],
-    )
-    _lower_is_better_pct(
+    _lower_pct(
         "Latency p95 (ms)",
-        current.get("telemetry", {}).get("p95_ms"),
-        baseline.get("telemetry", {}).get("p95_ms"),
+        current["telemetry"].get("p95_ms"),
+        baseline["telemetry"].get("p95_ms"),
         tol["latency_p95_pct_increase"],
     )
-    _lower_is_better_pct(
+    _lower_pct(
         "Total Cost (USD)",
-        current.get("telemetry", {}).get("total_cost_usd"),
-        baseline.get("telemetry", {}).get("total_cost_usd"),
+        current["telemetry"].get("total_cost_usd"),
+        baseline["telemetry"].get("total_cost_usd"),
         tol["cost_pct_increase"],
     )
-
     return checks
 
 
-# =====================================================================
-# 5. END-TO-END SNAPSHOT EVALUATION & MARKDOWN REPORT EXPORTER
-# =====================================================================
 def evaluate_snapshot(
     snapshot: dict[str, Any],
     gt_data: dict[str, Any],
     labels_data: dict[str, dict[str, int]],
     all_project_jobs: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Evaluates a Task 64 JSON snapshot against Task 65 ground_truth.yaml + labels.yaml."""
     gt_section = snapshot.get("gt") or {}
-    pair_preds_by_id: dict[str, dict[str, Any]] = {
-        p["id"]: p for p in gt_section.get("pair_results", []) if "id" in p
-    }
-    scores_by_cv_job: dict[str, dict[str, float]] = gt_section.get("scores_by_cv_job", {})
-    gt_runs: list[dict[str, Any]] = gt_section.get("runs", [])
+    pair_preds = {p["id"]: p for p in gt_section.get("pair_results", []) if "id" in p}
+    scores_by_cv_job = gt_section.get("scores_by_cv_job", {})
+    gt_runs = gt_section.get("runs", [])
 
-    # 1. Pairwise 4-class classification & case checks
     y_true: list[str] = []
     y_pred: list[str] = []
     case_results: list[dict[str, Any]] = []
@@ -551,23 +473,19 @@ def evaluate_snapshot(
 
     for pair in gt_data.get("pairs", []):
         pid = pair["id"]
-        ctype = pair.get("case_type", "normal")
-        pred = pair_preds_by_id.get(pid)
+        pred = pair_preds.get(pid)
         if pred is None:
             continue
-
-        skill_checks: list[dict[str, str]] = []
+        ctype = pair.get("case_type", "normal")
+        skill_checks = []
         pred_skills = pred.get("skill_verdicts") or {}
         req_statuses = pred.get("requirement_statuses") or {}
-
         for sk_name, exp_cls in (pair.get("skill_truth") or {}).items():
             raw_v = pred_skills.get(sk_name)
-            # Check if any requirement text mentions this skill with status 'unclear'
             req_st = req_statuses.get(sk_name)
             if not req_st:
-                sk_lower = sk_name.lower()
                 for r_txt, r_st in req_statuses.items():
-                    if sk_lower in r_txt.lower() and str(r_st).lower() == "unclear":
+                    if sk_name.lower() in r_txt.lower() and str(r_st).lower() == "unclear":
                         req_st = "unclear"
                         break
             pred_cls = map_verdict_to_4class(raw_v, req_st)
@@ -575,18 +493,18 @@ def evaluate_snapshot(
             y_pred.append(pred_cls)
             skill_checks.append({"skill": sk_name, "expected": exp_cls, "predicted": pred_cls})
 
-        exp_outcome = pair.get("expected_outcome")
-        act_outcome = pred.get("outcome")
-        exp_range = pair.get("expected_score_range")
-        act_score = pred.get("score")
-
-        score_ok = True
-        if exp_range and act_score is not None:
-            score_ok = exp_range[0] <= act_score <= exp_range[1]
-        outcome_ok = (exp_outcome == act_outcome) if exp_outcome else True
-        skills_ok = all(s["expected"] == s["predicted"] for s in skill_checks)
-        passed = outcome_ok and score_ok and skills_ok and not pred.get("error")
-
+        exp_out, act_out = pair.get("expected_outcome"), pred.get("outcome")
+        exp_rng, act_score = pair.get("expected_score_range"), pred.get("score")
+        passed = (
+            (exp_out == act_out if exp_out else True)
+            and (
+                exp_rng[0] <= act_score <= exp_rng[1]
+                if (exp_rng and act_score is not None)
+                else True
+            )
+            and all(s["expected"] == s["predicted"] for s in skill_checks)
+            and not pred.get("error")
+        )
         bucket = by_case_type.setdefault(ctype, {"total": 0, "passed": 0})
         bucket["total"] += 1
         if passed:
@@ -596,11 +514,9 @@ def evaluate_snapshot(
             {
                 "id": pid,
                 "case_type": ctype,
-                "cv_id": pair["cv_id"],
-                "job_id": pair["job_id"],
-                "expected_outcome": exp_outcome,
-                "actual_outcome": act_outcome,
-                "expected_score_range": exp_range,
+                "expected_outcome": exp_out,
+                "actual_outcome": act_out,
+                "expected_score_range": exp_rng,
                 "actual_score": act_score,
                 "skill_checks": skill_checks,
                 "passed": passed,
@@ -609,34 +525,25 @@ def evaluate_snapshot(
         )
 
     classification = compute_classification_metrics(y_true, y_pred)
-
-    # 2. JD -> Applicant Rankings strictly from labels.yaml (skip & report unlabeled CVs/JDs)
-    evaluated_cvs = set(scores_by_cv_job.keys())
     rankings_by_job, skipped_cvs, skipped_jobs = build_jd_applicant_rankings(
         labels_by_cv=labels_data,
-        evaluated_cvs=evaluated_cvs,
+        scores_by_cv_job=scores_by_cv_job,
         all_known_jobs=all_project_jobs,
     )
 
-    per_jd_rankings: dict[str, dict[str, Any]] = {}
+    per_jd: dict[str, dict[str, Any]] = {}
     for jid, grades_map in rankings_by_job.items():
-        # Order CVs by predicted match score descending for this JD
-        ordered_cvs = sorted(
+        ordered = sorted(
             grades_map.keys(),
             key=lambda cid: float((scores_by_cv_job.get(cid) or {}).get(jid, 0.0)),
             reverse=True,
         )
-        metrics = compute_ranking_metrics(ordered_cvs, grades_map, k=5)
-        per_jd_rankings[jid] = {
-            **metrics,
-            "predicted_order": ordered_cvs,
-            "grades": grades_map,
-        }
-        # Track ranking inversions for failure analysis
+        metrics = compute_ranking_metrics(ordered, grades_map, k=5)
+        per_jd[jid] = {**metrics, "predicted_order": ordered, "grades": grades_map}
         inversions = [
             (a, b)
-            for idx_b, b in enumerate(ordered_cvs)
-            for a in ordered_cvs[idx_b + 1 :]
+            for idx_b, b in enumerate(ordered)
+            for a in ordered[idx_b + 1 :]
             if grades_map[a] > grades_map[b]
         ]
         if inversions:
@@ -649,26 +556,24 @@ def evaluate_snapshot(
                 }
             )
 
-    if per_jd_rankings:
-        ranking_summary = {
-            "jds_evaluated": len(per_jd_rankings),
-            "mean_ndcg_at_5": round(
-                float(np.mean([r["ndcg_at_k"] for r in per_jd_rankings.values()])), 4
-            ),
-            "mean_mrr": round(float(np.mean([r["mrr"] for r in per_jd_rankings.values()])), 4),
+    ranking_summary = (
+        {
+            "jds_evaluated": len(per_jd),
+            "mean_ndcg_at_5": round(float(np.mean([r["ndcg_at_k"] for r in per_jd.values()])), 4),
+            "mean_mrr": round(float(np.mean([r["mrr"] for r in per_jd.values()])), 4),
             "mean_kendall_tau": round(
-                float(np.mean([r["kendall_tau"] for r in per_jd_rankings.values()])), 4
+                float(np.mean([r["kendall_tau"] for r in per_jd.values()])), 4
             ),
             "mean_spearman_rho": round(
-                float(np.mean([r["spearman_rho"] for r in per_jd_rankings.values()])), 4
+                float(np.mean([r["spearman_rho"] for r in per_jd.values()])), 4
             ),
             "mean_pairwise_accuracy": round(
-                float(np.mean([r["pairwise_accuracy"] for r in per_jd_rankings.values()])), 4
+                float(np.mean([r["pairwise_accuracy"] for r in per_jd.values()])), 4
             ),
-            "per_jd": per_jd_rankings,
+            "per_jd": per_jd,
         }
-    else:
-        ranking_summary = {
+        if per_jd
+        else {
             "jds_evaluated": 0,
             "mean_ndcg_at_5": 0.0,
             "mean_mrr": 0.0,
@@ -677,68 +582,35 @@ def evaluate_snapshot(
             "mean_pairwise_accuracy": 0.0,
             "per_jd": {},
         }
-
-    # 3. Telemetry (prefer GT runs, fallback to G-1/G-3 aggregates in snapshot)
-    if gt_runs:
-        telemetry = compute_telemetry_summary(gt_runs)
-    else:
-        src = snapshot.get("g1") or snapshot.get("g3") or {}
-        total_usd = float(src.get("total_cost_usd", 0.0))
-        telemetry = {
-            "count": 0,
-            "p50_ms": round(float(src.get("p50_latency_ms", 0.0)), 1),
-            "p95_ms": round(float(src.get("p95_latency_ms", 0.0)), 1),
-            "mean_ms": round(float(src.get("p50_latency_ms", 0.0)), 1),
-            "mean_tokens_in": round(float(src.get("mean_tokens_in", 0.0)), 1),
-            "mean_tokens_out": round(float(src.get("mean_tokens_out", 0.0)), 1),
-            "total_cost_usd": round(total_usd, 6),
-            "total_cost_vnd": round(total_usd * USD_TO_VND_EXCHANGE_RATE, 2),
-        }
-
-    failures = analyze_failures(case_results)
-
-    # Overall status check
-    g1 = snapshot.get("g1")
-    g5 = snapshot.get("g5")
-    g1_ok = (
-        True
-        if not g1
-        else (g1.get("worst_hit_rate", 0) >= 5.0 / 6.0 and g1.get("mean_ndcg", 0) >= 0.75)
     )
-    g5_ok = True if not g5 else bool(g5.get("all_pass", False))
+
+    telemetry = compute_telemetry_summary(gt_runs)
+    failures = analyze_failures(case_results)
+    uc3_cases = snapshot.get("uc3_cases")
+
+    cases_ok = True if not uc3_cases else bool(uc3_cases.get("all_pass", False))
     gt_ok = True if not case_results else (classification["accuracy"] >= 0.75)
-    overall_pass = g1_ok and g5_ok and gt_ok
+    overall_pass = cases_ok and gt_ok
 
     total_cases = (
         len([c for c in case_results if c.get("case_type") != "ranking"])
         + ranking_summary["jds_evaluated"]
-        + (g5.get("total_count", 0) if g5 else 0)
+        + (uc3_cases.get("total_count", 0) if uc3_cases else 0)
     )
 
     return {
         "date": snapshot.get("generated_at_utc") or datetime.now(UTC).isoformat(),
         "llm_model": snapshot.get("llm_model", "unknown"),
         "git_sha": snapshot.get("git_sha", "unknown"),
-        "orchestrator": snapshot.get("orchestrator", "unknown"),
+        "orchestrator": snapshot.get("orchestrator", "multi_agent"),
         "total_cases": total_cases,
         "overall_status": "PASS" if overall_pass else "FAIL",
-        "gates": {
-            "g1": snapshot.get("g1"),
-            "freshness": snapshot.get("freshness"),
-            "injection": snapshot.get("injection"),
-            "g2": snapshot.get("g2"),
-            "g3": snapshot.get("g3"),
-            "g4": snapshot.get("g4"),
-            "g5": snapshot.get("g5"),
-        },
+        "uc3_cases": uc3_cases,
         "classification": classification,
         "ranking": ranking_summary,
         "by_case_type": by_case_type,
         "telemetry": telemetry,
-        "skipped": {
-            "unlabeled_cvs": skipped_cvs,
-            "unlabeled_jobs": skipped_jobs,
-        },
+        "skipped": {"unlabeled_cvs": skipped_cvs, "unlabeled_jobs": skipped_jobs},
         "failures": failures,
     }
 
@@ -748,20 +620,13 @@ def render_evaluation_markdown(
     baseline_report: dict[str, Any] | None = None,
     regressions: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Renders the unified Task 66 Evaluation & Workflow-vs-Multi-Agent Comparison Report."""
-    title = (
-        "# UC4 Automated Evaluation & Architecture Comparison Report"
-        if baseline_report
-        else "# UC4 Automated Evaluation Report"
-    )
     lines = [
-        title,
+        "# UC3 Intelligent Applicant Ranking — Automated Evaluation Report",
         "",
         f"- **Date:** {eval_report['date']}",
         f"- **LLM Model:** `{eval_report['llm_model']}`",
         f"- **Git Commit:** `{eval_report['git_sha']}`",
-        f"- **Orchestrator:** `{eval_report['orchestrator']}`"
-        + (f" vs baseline `{baseline_report['orchestrator']}`" if baseline_report else ""),
+        f"- **Orchestrator:** `{eval_report['orchestrator']}`",
         f"- **Total Cases:** {eval_report['total_cases']}",
         f"- **Overall Status:** {eval_report['overall_status']}",
         "",
@@ -769,107 +634,25 @@ def render_evaluation_markdown(
         "",
     ]
 
-    # Section 1: Gate Comparison (G-1 .. G-5)
-    lines.append("## 1. Gate Summary (Task 64: G-1 .. G-5)")
-    lines.append("")
-    if baseline_report:
-        lines.append(
-            f"| Gate / Metric | Baseline (`{baseline_report['orchestrator']}`) | Current (`{eval_report['orchestrator']}`) | Delta |"
+    uc3_cases = eval_report.get("uc3_cases")
+    if uc3_cases:
+        lines.extend(
+            [
+                f"## 1. UC3 Trace & Eval Cases ({uc3_cases['passed_count']}/{uc3_cases['total_count']} Passed)",
+                "",
+                "| Case ID | Category | Status | Details |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
         )
-        lines.append("| :--- | :--- | :--- | :--- |")
-    else:
-        lines.append("| Gate / Metric | Result |")
-        lines.append("| :--- | :--- |")
-
-    def _gate_row(label: str, cur_v: Any, base_v: Any = None, fmt: str = "{:.3f}"):
-        is_num_cur = isinstance(cur_v, (int, float)) and not isinstance(cur_v, bool)
-        is_num_base = isinstance(base_v, (int, float)) and not isinstance(base_v, bool)
-        cur_s = fmt.format(cur_v) if is_num_cur else str(cur_v if cur_v is not None else "—")
-        if baseline_report:
-            base_s = (
-                fmt.format(base_v) if is_num_base else str(base_v if base_v is not None else "—")
+        for c in uc3_cases.get("cases", []):
+            lines.append(
+                f"| `{c['id']}` | `{c['category']}` | **{'PASS' if c['passed'] else 'FAIL'}** | {c['details']} |"
             )
-            delta_s = f"{cur_v - base_v:+.3f}" if (is_num_cur and is_num_base) else "—"
-            lines.append(f"| {label} | {base_s} | {cur_s} | {delta_s} |")
-        else:
-            lines.append(f"| {label} | {cur_s} |")
+        lines.extend(["", "---", ""])
 
-    cg = eval_report.get("gates", {})
-    bg = baseline_report.get("gates", {}) if baseline_report else {}
-
-    if cg.get("g1") or bg.get("g1"):
-        _gate_row(
-            "G-1 Hit@3 (worst)",
-            (cg.get("g1") or {}).get("worst_hit_rate"),
-            (bg.get("g1") or {}).get("worst_hit_rate"),
-        )
-        _gate_row(
-            "G-1 nDCG@5 (mean)",
-            (cg.get("g1") or {}).get("mean_ndcg"),
-            (bg.get("g1") or {}).get("mean_ndcg"),
-        )
-        _gate_row(
-            "G-1 PII Leaks",
-            (cg.get("g1") or {}).get("total_leaks"),
-            (bg.get("g1") or {}).get("total_leaks"),
-            fmt="{:d}",
-        )
-        _gate_row(
-            "G-1 CV-E NO_MATCH",
-            (cg.get("g1") or {}).get("cve_pass"),
-            (bg.get("g1") or {}).get("cve_pass"),
-        )
-    if cg.get("freshness") or bg.get("freshness"):
-        _gate_row(
-            "G-1 Freshness Passed",
-            (cg.get("freshness") or {}).get("passed"),
-            (bg.get("freshness") or {}).get("passed"),
-        )
-    if cg.get("injection") or bg.get("injection"):
-        _gate_row(
-            "G-1 Injection Rank Shift",
-            (cg.get("injection") or {}).get("rank_shift"),
-            (bg.get("injection") or {}).get("rank_shift"),
-            fmt="{:d}",
-        )
-    if cg.get("g2") or bg.get("g2"):
-        _gate_row(
-            "G-2 Implied Precision",
-            (cg.get("g2") or {}).get("implied_precision"),
-            (bg.get("g2") or {}).get("implied_precision"),
-        )
-    if cg.get("g3") or bg.get("g3"):
-        _gate_row(
-            "G-3 Scale Hit@3 (worst)",
-            (cg.get("g3") or {}).get("worst_hit_rate"),
-            (bg.get("g3") or {}).get("worst_hit_rate"),
-        )
-        _gate_row(
-            "G-3 Scale nDCG@10 (mean)",
-            (cg.get("g3") or {}).get("mean_ndcg"),
-            (bg.get("g3") or {}).get("mean_ndcg"),
-        )
-        _gate_row(
-            "G-3 Recall@50",
-            (cg.get("g3") or {}).get("mean_recall_at_50"),
-            (bg.get("g3") or {}).get("mean_recall_at_50"),
-        )
-    if cg.get("g5") or bg.get("g5"):
-        g5c = cg.get("g5") or {}
-        g5b = bg.get("g5") or {}
-        _gate_row(
-            "G-5 Multi-Agent & Trace",
-            f"{g5c.get('passed_count', '—')}/{g5c.get('total_count', '—')}" if g5c else "—",
-            f"{g5b.get('passed_count', '—')}/{g5b.get('total_count', '—')}" if g5b else "—",
-        )
-
-    # Section 2: 4-Class Matching Accuracy (Task 65 + Task 66)
     cls = eval_report["classification"]
     lines.extend(
         [
-            "",
-            "---",
-            "",
             "## 2. 4-Class Skill Matching Accuracy (`Matched` / `Partial` / `Missing` / `Uncertain`)",
             "",
             f"- **Overall Accuracy:** {cls['accuracy']:.4f} ({cls['correct']}/{cls['total']})",
@@ -896,10 +679,12 @@ def render_evaluation_markdown(
         ]
     )
     for t in FOUR_CLASS_LABELS:
-        row_vals = [str(cls["confusion_matrix"][t][p]) for p in FOUR_CLASS_LABELS]
-        lines.append(f"| `{t}` | " + " | ".join(row_vals) + " |")
+        lines.append(
+            f"| `{t}` | "
+            + " | ".join(str(cls["confusion_matrix"][t][p]) for p in FOUR_CLASS_LABELS)
+            + " |"
+        )
 
-    # Section 3: JD -> Applicant Ranking Quality
     rk = eval_report["ranking"]
     lines.extend(
         [
@@ -925,12 +710,10 @@ def render_evaluation_markdown(
             ]
         )
         for jid, jm in rk["per_jd"].items():
-            order_str = " > ".join(jm["predicted_order"][:5])
             lines.append(
-                f"| `{jid[-4:]}` | {jm['ndcg_at_k']:.3f} | {jm['mrr']:.3f} | {jm['kendall_tau']:.3f} | {jm['spearman_rho']:.3f} | {jm['pairwise_accuracy']:.3f} | `{order_str}` |"
+                f"| `{jid[-4:]}` | {jm['ndcg_at_k']:.3f} | {jm['mrr']:.3f} | {jm['kendall_tau']:.3f} | {jm['spearman_rho']:.3f} | {jm['pairwise_accuracy']:.3f} | `{' > '.join(jm['predicted_order'][:5])}` |"
             )
 
-    # Section 4: Case-Type Breakdown
     if eval_report["by_case_type"]:
         lines.extend(
             [
@@ -943,11 +726,10 @@ def render_evaluation_markdown(
                 "| :--- | :--- | :--- | :--- |",
             ]
         )
-        for ctype, stats in sorted(eval_report["by_case_type"].items()):
-            rate = (stats["passed"] / stats["total"] * 100.0) if stats["total"] else 0.0
-            lines.append(f"| `{ctype}` | {stats['total']} | {stats['passed']} | {rate:.1f}% |")
+        for ctype, st in sorted(eval_report["by_case_type"].items()):
+            rate = (st["passed"] / st["total"] * 100.0) if st["total"] else 0.0
+            lines.append(f"| `{ctype}` | {st['total']} | {st['passed']} | {rate:.1f}% |")
 
-    # Section 5: Latency & Cost Telemetry
     tel = eval_report["telemetry"]
     lines.extend(
         [
@@ -963,7 +745,6 @@ def render_evaluation_markdown(
         ]
     )
 
-    # Section 6: Skipped (Unlabeled) CVs & JDs
     skipped = eval_report["skipped"]
     lines.extend(
         [
@@ -987,7 +768,6 @@ def render_evaluation_markdown(
         ]
     )
 
-    # Section 7: Failure Analysis
     fail = eval_report["failures"]
     lines.extend(
         [
@@ -1016,7 +796,6 @@ def render_evaluation_markdown(
                 f"| `{f['case_id']}` | `{f['mode']}` | `{f['expected']}` | `{f['actual']}` | {f['hint']} |"
             )
 
-    # Section 8: Regression Analysis
     if regressions:
         lines.extend(
             [
@@ -1034,99 +813,85 @@ def render_evaluation_markdown(
                 f"| {r['metric']} | {r['baseline']} | {r['current']} | {r['delta']} | **{r['severity']}** |"
             )
 
-    lines.extend(["", "---", "*Report auto-generated by `evals/uc4/evaluator.py` (Task 66).*"])
+    lines.extend(["", "---", "*Report auto-generated by `evals/uc3/evaluator.py` (Task 66).*"])
     return "\n".join(lines) + "\n"
 
 
 def _next_versioned_path(path: Path) -> Path:
-    """Returns a non-colliding versioned path (`foo_v1.md`, `foo_v2.md`, ...)."""
-    import re
-
     stem = re.sub(r"_v\d+$", "", path.stem)
-    suffix = path.suffix
-    parent = path.parent
     v = 1
     while True:
-        candidate = parent / f"{stem}_v{v}{suffix}"
-        if not candidate.exists():
-            return candidate
+        cand = path.parent / f"{stem}_v{v}{path.suffix}"
+        if not cand.exists():
+            return cand
         v += 1
-
-
-def _load_all_project_job_ids(projects_path: Path) -> set[str]:
-    if not projects_path.exists():
-        return set()
-    projects = json.loads(projects_path.read_text(encoding="utf-8"))
-    return {
-        j["id"] for p in projects for j in p.get("jobs", []) if isinstance(j, dict) and j.get("id")
-    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="UC4 Automated Evaluator & Report Exporter (Task 66)"
+        description="UC3 Automated Evaluator & Report Exporter (Task 66)"
     )
-    parser.add_argument("--input", required=True, help="Path to Task 64 JSON snapshot")
+    parser.add_argument("--input", required=True, help="Path to UC3 JSON snapshot")
     parser.add_argument(
-        "--baseline", default="", help="Optional baseline JSON snapshot (e.g. pipeline)"
+        "--baseline", default="", help="Optional baseline JSON snapshot for regression check"
     )
-    parser.add_argument(
-        "--ground-truth", default=str(DEFAULT_GT_PATH), help="Path to ground_truth.yaml"
-    )
-    parser.add_argument("--labels", default="", help="Optional override path to labels.yaml")
-    parser.add_argument(
-        "--output",
-        default="evals/uc4/report_comparison.md",
-        help="Path to write Markdown evaluation report",
-    )
+    parser.add_argument("--ground-truth", default=str(DEFAULT_GT_PATH))
+    parser.add_argument("--labels", default="")
+    parser.add_argument("--output", default="evals/uc3/report_uc3.md")
     args = parser.parse_args()
 
-    input_path = Path(args.input)
-    if not input_path.is_absolute():
-        input_path = REPO_ROOT / input_path
-    snapshot = json.loads(input_path.read_text(encoding="utf-8"))
+    in_path = Path(args.input) if Path(args.input).is_absolute() else REPO_ROOT / args.input
+    snapshot = json.loads(in_path.read_text(encoding="utf-8"))
 
-    gt_path = Path(args.ground_truth)
-    if not gt_path.is_absolute():
-        gt_path = REPO_ROOT / gt_path
+    gt_path = (
+        Path(args.ground_truth)
+        if Path(args.ground_truth).is_absolute()
+        else REPO_ROOT / args.ground_truth
+    )
     gt_data = yaml.safe_load(gt_path.read_text(encoding="utf-8")) or {}
 
-    labels_path = (
+    lbl_path = (
         Path(args.labels)
         if args.labels
         else (REPO_ROOT / gt_data.get("labels_source", "evals/uc4/labels.yaml"))
     )
-    if not labels_path.is_absolute():
-        labels_path = REPO_ROOT / labels_path
-    labels_data = yaml.safe_load(labels_path.read_text(encoding="utf-8")) or {}
+    if not lbl_path.is_absolute():
+        lbl_path = REPO_ROOT / lbl_path
+    labels_data = yaml.safe_load(lbl_path.read_text(encoding="utf-8")) or {}
 
-    projects_path = REPO_ROOT / gt_data.get(
+    proj_path = REPO_ROOT / gt_data.get(
         "projects_source", "app/features/job_match/mock/core_projects.json"
     )
-    all_jobs = _load_all_project_job_ids(projects_path)
+    all_jobs = (
+        {
+            j["id"]
+            for p in json.loads(proj_path.read_text(encoding="utf-8"))
+            for j in p.get("jobs", [])
+        }
+        if proj_path.exists()
+        else set()
+    )
 
-    current_eval = evaluate_snapshot(snapshot, gt_data, labels_data, all_project_jobs=all_jobs)
-
-    baseline_eval = None
-    regressions = None
+    cur_eval = evaluate_snapshot(snapshot, gt_data, labels_data, all_project_jobs=all_jobs)
+    base_eval = None
+    regs = None
     if args.baseline:
-        base_path = Path(args.baseline)
-        if not base_path.is_absolute():
-            base_path = REPO_ROOT / base_path
-        base_snap = json.loads(base_path.read_text(encoding="utf-8"))
-        baseline_eval = evaluate_snapshot(
-            base_snap, gt_data, labels_data, all_project_jobs=all_jobs
+        b_path = (
+            Path(args.baseline) if Path(args.baseline).is_absolute() else REPO_ROOT / args.baseline
         )
-        regressions = detect_regressions(current_eval, baseline_eval)
+        base_eval = evaluate_snapshot(
+            json.loads(b_path.read_text(encoding="utf-8")),
+            gt_data,
+            labels_data,
+            all_project_jobs=all_jobs,
+        )
+        regs = detect_regressions(cur_eval, base_eval)
 
-    md = render_evaluation_markdown(current_eval, baseline_eval, regressions)
-    out_path = Path(args.output)
-    if not out_path.is_absolute():
-        out_path = REPO_ROOT / out_path
+    out_path = Path(args.output) if Path(args.output).is_absolute() else REPO_ROOT / args.output
     out_path = _next_versioned_path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(md, encoding="utf-8")
-    print(f"Task 66 evaluation report written to: {out_path}")
+    out_path.write_text(render_evaluation_markdown(cur_eval, base_eval, regs), encoding="utf-8")
+    print(f"UC3 Task 66 evaluation report written to: {out_path}")
 
 
 if __name__ == "__main__":

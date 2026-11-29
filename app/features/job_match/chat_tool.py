@@ -386,47 +386,15 @@ async def match_jobs_for_cv(
 
     try:
         async with asyncio.timeout(settings.JOB_MATCH_TOOL_TIMEOUT_S):
-            if getattr(settings, "JOB_MATCH_MULTI_AGENT", False):
-                from app.features.job_match.index.store import PgJobIndex
-                from app.features.job_match.multi_agent import (
-                    CoordinatorAgent,
-                    CoordinatorTaskInput,
-                )
-                from app.ml import get_embedder
-
-                store = (
-                    PgJobIndex(session=ctx.deps.db, embedder=get_embedder(), is_empty=False)
-                    if ctx.deps.db is not None
-                    else None
-                )
-                coordinator = CoordinatorAgent(
-                    store=store,
-                    db_session=ctx.deps.db,
-                    core_rpc=ctx.deps.rpc or get_core_rpc(),
-                )
-                coord_res = await coordinator.execute(
-                    task=CoordinatorTaskInput(
-                        cv_text=cv_obj.text if hasattr(cv_obj, "text") else str(cv_obj),
-                        criteria=criteria,
-                        lang=lang,
-                    ),
-                    user=ctx.deps.user,
-                    deps=ctx.deps,
-                    options=PipelineOptions(),
-                    on_stage=on_stage,
-                )
-                run_res = coord_res.run_result
-                state.run_id = coord_res.run_id
-            else:
-                run_res = await run_pipeline(
-                    state=state,
-                    cv_text=cv_obj,
-                    user=ctx.deps.user,
-                    criteria=criteria,
-                    core_rpc=ctx.deps.rpc or get_core_rpc(),
-                    options=PipelineOptions(),
-                    on_stage=on_stage,
-                )
+            run_res = await run_pipeline(
+                state=state,
+                cv_text=cv_obj,
+                user=ctx.deps.user,
+                criteria=criteria,
+                core_rpc=ctx.deps.rpc or get_core_rpc(),
+                options=PipelineOptions(),
+                on_stage=on_stage,
+            )
 
         # 7. Telemetry & token accounting
         tokens_in = getattr(run_res, "tokens_in", 0) or 0

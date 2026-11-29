@@ -69,6 +69,15 @@ class Settings(BaseSettings):
     HF_MODELS_DIR: str = "/opt/hf_models"
     ML_THREADS: int = 4
     ML_ENABLED: bool = True
+    ML_BACKEND: str = "torch"  # "torch" or "onnx" (requires optimum[onnxruntime])
+    EMBEDDER_ONNX_FILE_NAME: str = ""  # e.g. model_quantized.onnx for gpahal/bge-m3-onnx-int8
+    RERANKER_ONNX_FILE_NAME: str = (
+        ""  # e.g. onnx/model_quantized.onnx for onnx-community/bge-reranker-v2-m3-ONNX
+    )
+    ML_MAX_SEQ_LENGTH: int = 512
+    ML_EMBED_BATCH_SIZE: int = 8
+    ML_RERANK_BATCH_SIZE: int = 8
+    STARTUP_JOB_SYNC_BATCH_SIZE: int = 8
     JOB_MATCH_TOOL_TIMEOUT_S: int = 200
     JOB_MATCH_MAX_REQUESTS: int = 150
     JOB_MATCH_AGENT_MAX_REQUESTS: int = 40
@@ -76,7 +85,6 @@ class Settings(BaseSettings):
     JOB_MATCH_MAX_INPUT_TOKENS: int = 2000000
     JOB_MATCH_MAX_OUTPUT_TOKENS: int = 300000
     JOB_MATCH_LLM_CONCURRENCY: int = 4
-    JOB_MATCH_MULTI_AGENT: bool = True
 
     def model_post_init(self, __context: Any) -> None:
         assert self.JOB_MATCH_TOOL_TIMEOUT_S <= 240, "JOB_MATCH_TOOL_TIMEOUT_S must be <= 240"

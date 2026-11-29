@@ -5,27 +5,25 @@ from typing import Any
 from app.agents.role_policy import AgentRole, authorize_skill, authorize_tool
 from app.core.config import get_settings
 from app.core.logging import log_step
-from app.features.job_match.assessment import assess_single_project
-from app.features.job_match.criteria import matches as criteria_matches
-from app.features.job_match.multi_agent.schemas import (
-    ClassifiedJobMatch,
+from app.features.applicant_ranking.schemas import (
+    ApplicantExplanation,
+    ClassifiedApplicantMatch,
     ExplainerAgentOutput,
-    JobExplanation,
     MatchingAgentOutput,
     OrchestratorBrief,
 )
-from app.features.job_match.ports import MatchCriteria
+from app.features.job_match.assessment import assess_single_project
 from app.features.job_match.validators import clean_output_pii
 
 logger = logging.getLogger(__name__)
 
 
-class ExplainerAgent:
+class ApplicantExplainerAgent:
     """
-    Level 3b Parallel Specialist Agent (role: explainer).
-    Double-checks requirement citations using `assess-job-fit` per project concurrently,
-    rejects fabricated citations, scrubs PII, and produces grounded explanations
-    strictly following the Orchestrator's shared OrchestratorBrief.
+    Level 3b Parallel Specialist Agent (role: explainer) for UC3.
+    Double-checks requirement citations using `assess-job-fit` per (applicant, project)
+    concurrently, rejects fabricated citations, scrubs PII, and produces grounded
+    hiring explanations highlighting strengths and missing requirements.
     """
 
     role = AgentRole.EXPLAINER
@@ -36,18 +34,9 @@ class ExplainerAgent:
         brief: OrchestratorBrief | None = None,
         parent_run_id: str | None = None,
         run_llm_assessment: bool = True,
-        criteria: MatchCriteria | None = None,
     ) -> ExplainerAgentOutput:
         brief = brief or OrchestratorBrief()
-        candidates = (
-            [
-                m
-                for m in matching_output.classified_matches
-                if criteria_matches(criteria, dict(m.raw_job))
-            ]
-            if criteria is not None
-            else list(matching_output.classified_matches)
-        )
+        candidates = list(matching_output.classified_matches)
         log_step(
             "multi_agent.explainer.start",
             parent_run_id=parent_run_id,
@@ -61,61 +50,64 @@ class ExplainerAgent:
 
         warnings: list[dict[str, str]] = []
         rejected_hallucinations = 0
-        assessments_by_job: dict[str, dict[str, Any]] = {}
+        assessments_by_pair: dict[str, dict[str, Any]] = {}
         total_tokens_in = 0
         total_tokens_out = 0
 
-        # Group by project and assess top projects (by skill coverage) in parallel under concurrency cap
-        by_project: dict[str, list[ClassifiedJobMatch]] = {}
+        # Group by (applicant_id, project_id) so each LLM call assesses 1 applicant against 1 project's jobs
+        by_app_proj: dict[tuple[str, str], list[ClassifiedApplicantMatch]] = {}
         for m in candidates:
-            by_project.setdefault(m.project_id, []).append(m)
+            by_app_proj.setdefault((m.applicant_id, m.project_id), []).append(m)
 
-        top_projects = sorted(
-            by_project.items(),
+        top_pairs = sorted(
+            by_app_proj.items(),
             key=lambda kv: max((j.skill_coverage for j in kv[1]), default=0.0),
             reverse=True,
-        )[:10]
+        )[:15]
 
-        if run_llm_assessment and top_projects:
+        if run_llm_assessment and top_pairs:
             sem = asyncio.Semaphore(max(get_settings().JOB_MATCH_LLM_CONCURRENCY, 6))
 
-            async def _assess_one(pid: str, proj_matches: list[ClassifiedJobMatch]):
+            async def _assess_one(
+                app_id: str, pid: str, matches_list: list[ClassifiedApplicantMatch]
+            ):
                 async with sem:
                     proj_usage: dict[str, int] = {"tokens_in": 0, "tokens_out": 0}
+                    profile = matches_list[0].profile
                     proj_payload = {
                         "project_id": pid,
                         "jobs": [
                             {
                                 **m.raw_job,
                                 "job_id": m.job_id,
-                                "title": m.title,
+                                "title": m.job_title,
                                 "matched_skills": [
                                     ms.get("name", str(ms)) if isinstance(ms, dict) else str(ms)
                                     for ms in m.matched_skills
                                 ],
                                 "missing_skills": m.missing_skills,
                             }
-                            for m in proj_matches
+                            for m in matches_list
                         ],
                     }
                     assessed_proj, a_warnings = await assess_single_project(
                         project_item=proj_payload,
-                        profile=matching_output.profile,
+                        profile=profile,
                         lang=brief.lang,
                         parent_run_id=parent_run_id,
                         usage_out=proj_usage,
                     )
-                    return assessed_proj, a_warnings, proj_usage
+                    return app_id, assessed_proj, a_warnings, proj_usage
 
             results = await asyncio.gather(
-                *(_assess_one(pid, pms) for pid, pms in top_projects),
+                *(_assess_one(aid, pid, mlist) for (aid, pid), mlist in top_pairs),
                 return_exceptions=True,
             )
             for res in results:
                 if isinstance(res, Exception):
                     warnings.append({"code": "ASSESSMENT_FALLBACK", "message": str(res)})
                     continue
-                assessed_proj, a_warnings, proj_usage = res
+                app_id, assessed_proj, a_warnings, proj_usage = res
                 total_tokens_in += proj_usage.get("tokens_in", 0)
                 total_tokens_out += proj_usage.get("tokens_out", 0)
                 for aw in a_warnings:
@@ -125,11 +117,12 @@ class ExplainerAgent:
                 for aj in assessed_proj.get("jobs", []):
                     jid = aj.get("job_id") or aj.get("id")
                     if jid:
-                        assessments_by_job[jid] = aj
+                        assessments_by_pair[f"{jid}::{app_id}"] = aj
 
-        explanations_by_job: dict[str, JobExplanation] = {}
-        for item in matching_output.classified_matches:
-            asmt = assessments_by_job.get(item.job_id, {})
+        explanations: dict[str, ApplicantExplanation] = {}
+        for item in candidates:
+            pair_key = f"{item.job_id}::{item.applicant_id}"
+            asmt = assessments_by_pair.get(pair_key, {})
             matched_reqs, structured_reqs, double_check_ok, hallu_cnt = self._verify_requirements(
                 raw_reqs=item.raw_job.get("requirements") or [],
                 asmt=asmt,
@@ -145,7 +138,8 @@ class ExplainerAgent:
             )
             explanation = clean_output_pii(explanation)
 
-            explanations_by_job[item.job_id] = JobExplanation(
+            explanations[pair_key] = ApplicantExplanation(
+                applicant_id=item.applicant_id,
                 job_id=item.job_id,
                 project_id=item.project_id,
                 double_check_passed=double_check_ok,
@@ -157,13 +151,13 @@ class ExplainerAgent:
         log_step(
             "multi_agent.explainer.end",
             parent_run_id=parent_run_id,
-            explained_n=len(explanations_by_job),
+            explained_n=len(explanations),
             rejected_hallucinations=rejected_hallucinations,
             tokens_in=total_tokens_in,
             tokens_out=total_tokens_out,
         )
         return ExplainerAgentOutput(
-            explanations_by_job=explanations_by_job,
+            explanations=explanations,
             rejected_hallucinations=rejected_hallucinations,
             warnings=warnings,
             tokens_in=total_tokens_in,
@@ -214,7 +208,7 @@ class ExplainerAgent:
 
     @staticmethod
     def _build_explanation(
-        item: ClassifiedJobMatch,
+        item: ClassifiedApplicantMatch,
         asmt: dict[str, Any],
         matched_reqs: list[str],
         lang: str,
@@ -223,14 +217,18 @@ class ExplainerAgent:
         if summary:
             return summary
 
-        matched_str = ", ".join(matched_reqs[:5]) if matched_reqs else "—"
-        missing_str = ", ".join(item.missing_skills[:5]) if item.missing_skills else "Không có"
+        matched_str = ", ".join(matched_reqs[:5]) if matched_reqs else ""
+        missing_str = ", ".join(item.missing_skills[:5]) if item.missing_skills else ""
         if lang.lower() == "vi":
+            if not matched_str:
+                missing_part = f" Thiếu các kỹ năng: {missing_str}." if missing_str else ""
+                return f"Hồ sơ chưa đáp ứng các kỹ năng chính của vị trí này.{missing_part}"
+            missing_part = f" Cần bổ sung: {missing_str}." if missing_str else ""
+            return f"Đáp ứng các kỹ năng: {matched_str}.{missing_part}"
+        if not matched_str:
+            missing_part = f" Missing skills: {missing_str}." if missing_str else ""
             return (
-                f"Phân loại: {item.classification.value}. "
-                f"Đáp ứng: {matched_str}. Còn thiếu: {missing_str}."
+                f"Profile does not match the core skills required for this position.{missing_part}"
             )
-        return (
-            f"Classification: {item.classification.value}. "
-            f"Matched: {matched_str}. Missing: {missing_str}."
-        )
+        missing_part = f" Missing: {missing_str}." if missing_str else ""
+        return f"Matches skills: {matched_str}.{missing_part}"
