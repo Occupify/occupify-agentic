@@ -21,6 +21,9 @@ services:
       postgres-agentic: { condition: service_healthy }
       cv-compiler: { condition: service_healthy }
     restart: unless-stopped
+    mem_limit: ${AGENTIC_MEM_LIMIT:-3584m}
+    memswap_limit: ${AGENTIC_MEM_LIMIT:-3584m}
+    cpus: ${AGENTIC_CPUS:-2}
     networks: [occupify-network, cv-compiler-network]
 
   cv-compiler:
