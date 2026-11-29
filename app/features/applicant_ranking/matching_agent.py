@@ -318,12 +318,12 @@ class ApplicantMatchingAgent:
             owned_pids: list[str] = []
             if self.core_rpc is not None:
                 try:
-                    reply = await self.core_rpc.call(
-                        "core.project.search",
-                        {"ownerId": user.user_id, "status": "OPEN", "page": 0, "size": 5},
-                    )
+                    search_args: dict[str, Any] = {"status": "OPEN", "page": 0, "size": 50}
+                    if user.user_id:
+                        search_args["employerId"] = user.user_id
+                    reply = await self.core_rpc.call("core.project.search", search_args)
                     if reply and reply.get("ok"):
-                        for p in (reply.get("data", {}).get("data") or [])[:5]:
+                        for p in reply.get("data", {}).get("data") or []:
                             pid = str(p.get("id") or "")
                             if pid:
                                 owned_pids.append(pid)
@@ -351,7 +351,7 @@ class ApplicantMatchingAgent:
                         JobIndexRow.project_status == "OPEN",
                         JobIndexRow.job_status == "RECRUITING",
                     )
-                    .limit(10)
+                    .limit(50)
                 )
                 db_rows = (await self.db_session.execute(stmt)).scalars().all()
                 return [_index_row_to_spec(r) for r in db_rows], warnings
