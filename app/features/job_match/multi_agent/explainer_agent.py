@@ -6,7 +6,6 @@ from app.agents.role_policy import AgentRole, authorize_skill, authorize_tool
 from app.core.config import get_settings
 from app.core.logging import log_step
 from app.features.job_match.assessment import assess_single_project
-from app.features.job_match.criteria import matches as criteria_matches
 from app.features.job_match.multi_agent.schemas import (
     ClassifiedJobMatch,
     ExplainerAgentOutput,
@@ -14,7 +13,6 @@ from app.features.job_match.multi_agent.schemas import (
     MatchingAgentOutput,
     OrchestratorBrief,
 )
-from app.features.job_match.ports import MatchCriteria
 from app.features.job_match.validators import clean_output_pii
 
 logger = logging.getLogger(__name__)
@@ -36,22 +34,12 @@ class ExplainerAgent:
         brief: OrchestratorBrief | None = None,
         parent_run_id: str | None = None,
         run_llm_assessment: bool = True,
-        criteria: MatchCriteria | None = None,
     ) -> ExplainerAgentOutput:
         brief = brief or OrchestratorBrief()
-        candidates = (
-            [
-                m
-                for m in matching_output.classified_matches
-                if criteria_matches(criteria, dict(m.raw_job))
-            ]
-            if criteria is not None
-            else list(matching_output.classified_matches)
-        )
         log_step(
             "multi_agent.explainer.start",
             parent_run_id=parent_run_id,
-            candidates_n=len(candidates),
+            candidates_n=len(matching_output.classified_matches),
             lang=brief.lang,
         )
 
@@ -62,12 +50,10 @@ class ExplainerAgent:
         warnings: list[dict[str, str]] = []
         rejected_hallucinations = 0
         assessments_by_job: dict[str, dict[str, Any]] = {}
-        total_tokens_in = 0
-        total_tokens_out = 0
 
         # Group by project and assess top projects (by skill coverage) in parallel under concurrency cap
         by_project: dict[str, list[ClassifiedJobMatch]] = {}
-        for m in candidates:
+        for m in matching_output.classified_matches:
             by_project.setdefault(m.project_id, []).append(m)
 
         top_projects = sorted(
@@ -81,7 +67,6 @@ class ExplainerAgent:
 
             async def _assess_one(pid: str, proj_matches: list[ClassifiedJobMatch]):
                 async with sem:
-                    proj_usage: dict[str, int] = {"tokens_in": 0, "tokens_out": 0}
                     proj_payload = {
                         "project_id": pid,
                         "jobs": [
@@ -98,14 +83,12 @@ class ExplainerAgent:
                             for m in proj_matches
                         ],
                     }
-                    assessed_proj, a_warnings = await assess_single_project(
+                    return await assess_single_project(
                         project_item=proj_payload,
                         profile=matching_output.profile,
                         lang=brief.lang,
                         parent_run_id=parent_run_id,
-                        usage_out=proj_usage,
                     )
-                    return assessed_proj, a_warnings, proj_usage
 
             results = await asyncio.gather(
                 *(_assess_one(pid, pms) for pid, pms in top_projects),
@@ -115,9 +98,7 @@ class ExplainerAgent:
                 if isinstance(res, Exception):
                     warnings.append({"code": "ASSESSMENT_FALLBACK", "message": str(res)})
                     continue
-                assessed_proj, a_warnings, proj_usage = res
-                total_tokens_in += proj_usage.get("tokens_in", 0)
-                total_tokens_out += proj_usage.get("tokens_out", 0)
+                assessed_proj, a_warnings = res
                 for aw in a_warnings:
                     warnings.append({"code": aw, "message": aw})
                     if "INVALID" in aw or "UNVERIFIED" in aw:
@@ -130,7 +111,7 @@ class ExplainerAgent:
         explanations_by_job: dict[str, JobExplanation] = {}
         for item in matching_output.classified_matches:
             asmt = assessments_by_job.get(item.job_id, {})
-            matched_reqs, structured_reqs, double_check_ok, hallu_cnt = self._verify_requirements(
+            matched_reqs, double_check_ok, hallu_cnt = self._verify_requirements(
                 raw_reqs=item.raw_job.get("requirements") or [],
                 asmt=asmt,
                 matched_skills=item.matched_skills,
@@ -150,7 +131,6 @@ class ExplainerAgent:
                 project_id=item.project_id,
                 double_check_passed=double_check_ok,
                 matched_requirements=matched_reqs,
-                requirements=structured_reqs,
                 explanation=explanation,
             )
 
@@ -159,15 +139,11 @@ class ExplainerAgent:
             parent_run_id=parent_run_id,
             explained_n=len(explanations_by_job),
             rejected_hallucinations=rejected_hallucinations,
-            tokens_in=total_tokens_in,
-            tokens_out=total_tokens_out,
         )
         return ExplainerAgentOutput(
             explanations_by_job=explanations_by_job,
             rejected_hallucinations=rejected_hallucinations,
             warnings=warnings,
-            tokens_in=total_tokens_in,
-            tokens_out=total_tokens_out,
         )
 
     @staticmethod
@@ -175,13 +151,12 @@ class ExplainerAgent:
         raw_reqs: list[Any],
         asmt: dict[str, Any],
         matched_skills: list[dict[str, Any]],
-    ) -> tuple[list[str], list[dict[str, Any]], bool, int]:
+    ) -> tuple[list[str], bool, int]:
         hallu_cnt = 0
         double_check_ok = True
         matched_reqs: list[str] = []
-        structured_reqs: list[dict[str, Any]] = []
 
-        asmt_reqs = asmt.get("requirement_checks") or asmt.get("requirements") or []
+        asmt_reqs = asmt.get("requirements") or []
         valid_texts = {str(r).strip().lower() for r in raw_reqs if str(r).strip()}
 
         for r in asmt_reqs:
@@ -189,19 +164,10 @@ class ExplainerAgent:
                 status = str(r.get("status", "")).upper()
                 text = str(r.get("text") or r.get("requirement") or "").strip()
                 ref = str(r.get("ref") or r.get("id") or "").strip()
-                evidence = str(r.get("evidence") or r.get("reason") or "").strip()
                 if valid_texts and text and text.lower() not in valid_texts and not ref:
                     hallu_cnt += 1
                     double_check_ok = False
                     continue
-                if text:
-                    structured_reqs.append(
-                        {
-                            "text": text,
-                            "status": status.lower() if status else "unclear",
-                            "evidence": clean_output_pii(evidence),
-                        }
-                    )
                 if status == "MET" and text:
                     matched_reqs.append(text)
 
@@ -210,7 +176,7 @@ class ExplainerAgent:
                 ms.get("name", str(ms)) if isinstance(ms, dict) else str(ms)
                 for ms in matched_skills
             ]
-        return matched_reqs, structured_reqs, double_check_ok, hallu_cnt
+        return matched_reqs, double_check_ok, hallu_cnt
 
     @staticmethod
     def _build_explanation(
