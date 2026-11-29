@@ -35,6 +35,7 @@ ROLE_TOOL_ALLOWLIST: dict[AgentRole, frozenset[str]] = {
     AgentRole.MATCHER: frozenset(
         {
             "ensure_project_in_db",
+            "load_target_jobs",
             "retrieve_candidate_jobs",
             "search_more",
             "classify_cv_jd_match",
@@ -45,6 +46,7 @@ ROLE_TOOL_ALLOWLIST: dict[AgentRole, frozenset[str]] = {
             "rerank_candidates",
             "verify_requirement_evidence",
             "compute_final_ranking",
+            "compute_applicant_ranking",
         }
     ),
     AgentRole.EXPLAINER: frozenset(
