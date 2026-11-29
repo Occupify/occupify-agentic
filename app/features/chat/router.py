@@ -94,9 +94,13 @@ async def get_session_messages(
     messages, total = await service.chat_repo.get_messages(
         sessionId, user.user_id, page=page, limit=limit
     )
+    from app.features.project_drafts.actions import actions_for_messages
+
+    actions = await actions_for_messages(db, user, sessionId, [m.id for m in messages])
     items = [
         ChatMessageItem(
             id=m.id,
+            draftActions=actions.get(m.id, []),
             sessionId=m.session_id,
             seq=m.seq,
             role=m.role,

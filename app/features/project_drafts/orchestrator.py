@@ -379,9 +379,16 @@ class ProjectDraftOrchestrator:
             )
             log_step("uc5_v2.turn.replayed", committed_revision=previous.revision_after)
             return await self._persist(previous, message, client_id, attachments)
-        from app.features.project_drafts.creation import creation_command
+        from app.features.project_drafts.creation import creation_command, offer_command
         from app.features.project_drafts.preview import confirmation_command
 
+        offer_code = offer_command(message)
+        if offer_code:
+            from app.features.project_drafts.creation import request_offer
+
+            return await request_offer(
+                self, before, message, client_id, digest, attachments, run_id, offer_code
+            )
         create_code = creation_command(message)
         if create_code:
             from app.features.project_drafts.creation import command

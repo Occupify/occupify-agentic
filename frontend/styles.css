@@ -1421,3 +1421,9 @@ body {
 .btn-outline-danger:hover {
   background-color: #ef444425;
 }
+
+/* Server-owned UC5 chat affordances, separate from the composer and trace panel. */
+.draft-actions { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-top: 1rem; }
+.draft-action-note { flex-basis: 100%; margin: 0; font-size: 0.9rem; }
+.draft-action-button:disabled { opacity: 0.55; cursor: default; }
+.draft-action-button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

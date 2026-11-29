@@ -732,7 +732,8 @@
         chatMessagesEl.appendChild(emptyStateEl);
       } else {
         messages.forEach((m) => {
-          appendMessageCard(m.role, m.displayText || m.content || "", m.status, m.model, m.tokensIn, m.tokensOut, m.attachments);
+          const rendered = appendMessageCard(m.role, m.displayText || m.content || "", m.status, m.model, m.tokensIn, m.tokensOut, m.attachments);
+          if (m.role === "assistant") renderDraftActions(rendered.card, m.draftActions, sessionId, m.id);
         });
       }
       chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
@@ -864,6 +865,112 @@
     return { card, bodyText };
   }
 
+  const draftActionLabels = {
+    confirm_draft: "Xác nhận bản nháp",
+    request_creation: "Tiếp tục tạo Project",
+    create_project: "Tạo Project thật",
+  };
+  const draftCommandPrefixes = {
+    confirm_draft: "XÁC NHẬN BẢN NHÁP ",
+    request_creation: "YÊU CẦU TẠO PROJECT ",
+    create_project: "TẠO PROJECT THẬT ",
+  };
+
+  function disableDraftActions() {
+    chatMessagesEl.querySelectorAll(".draft-action-button").forEach(button => { button.disabled = true; });
+    chatMessagesEl.querySelectorAll(".draft-recovery-button").forEach(button => { button.disabled = true; });
+  }
+
+  function renderDraftActions(card, actions, sessionId, messageId) {
+    if (!Array.isArray(actions) || sessionId !== currentSessionId) return;
+    const owner = getUserId(), navigation = sessionNavigation;
+    const valid = actions.filter(a => a && Object.hasOwn(draftActionLabels, a.kind)
+      && a.sessionId === sessionId && a.messageId === messageId
+      && typeof a.command === "string" && a.command.startsWith(draftCommandPrefixes[a.kind])
+      && /^[A-Z2-7]{16}$/.test(a.command.slice(draftCommandPrefixes[a.kind].length))
+      && typeof a.previewHash === "string" && /^[a-f0-9]{64}$/.test(a.previewHash)
+      && Number.isInteger(a.revision) && Number.isInteger(a.previewVersion));
+    if (!valid.length) return;
+    const group = document.createElement("div");
+    group.className = "draft-actions";
+    if (valid.some(a => a.kind === "create_project")) {
+      const note = document.createElement("p");
+      note.className = "draft-action-note";
+      note.textContent = "Bước này gửi yêu cầu tạo Project thật từ bản nháp đã xác nhận.";
+      group.appendChild(note);
+    }
+    // The server exposes only the current eligible action. Never derive one from prose or tokens.
+    valid.slice(0, 1).forEach(action => {
+      const button = document.createElement("button");
+      button.className = "btn btn-primary draft-action-button";
+      button.setAttribute("type", "button");
+      button.textContent = draftActionLabels[action.kind];
+      button.setAttribute("aria-label", draftActionLabels[action.kind]);
+      const invoke = async (recover = false) => {
+        if ((!recover && button.disabled) || isStreaming || owner !== getUserId()
+          || navigation !== sessionNavigation || sessionId !== currentSessionId) return;
+        disableDraftActions();
+        isStreaming = true;
+        button.setAttribute("aria-busy", "true");
+        currentAbortController = new AbortController();
+        sendBtn.disabled = true;
+        clearError();
+        const data = new FormData();
+        data.append("message", action.command);
+        data.append("sessionId", sessionId);
+        // Stable for this persisted action, including reload/recovery after an ambiguous response.
+        data.append("clientMessageId", `uc5-action:${action.kind}:${action.messageId}`);
+        appendMessageCard("user", draftActionLabels[action.kind]);
+        let replyData = null, rendered = null;
+        try {
+          const res = await fetch("/ai/chat/messages", {
+            method: "POST", headers: getHeaders(), body: data, signal: currentAbortController.signal,
+          });
+          const envelope = await res.json();
+          if (owner !== getUserId() || navigation !== sessionNavigation || sessionId !== currentSessionId) return;
+          if (!res.ok) {
+            if (res.status >= 400 && res.status < 500) {
+              showError(envelope.message || "Yêu cầu chưa được chấp nhận. Hãy tải lại cuộc trò chuyện.");
+              return;
+            }
+            throw new Error("Chưa hoàn tất thao tác.");
+          }
+          replyData = envelope.data;
+          if (!replyData || replyData.sessionId !== sessionId || !replyData.messageId) throw new Error("Phản hồi chưa đầy đủ.");
+          rendered = appendMessageCard("assistant", replyData.reply || "", "complete", replyData.model,
+            replyData.usage?.tokensIn, replyData.usage?.tokensOut, replyData.attachments);
+          refreshStateAndMemory(sessionId);
+        } catch (_) {
+          if (owner === getUserId() && navigation === sessionNavigation && sessionId === currentSessionId) {
+            showError("Chưa xác định kết quả thao tác. Tải lại cuộc trò chuyện để kiểm tra; không gửi lại yêu cầu tạo mới.");
+            const recovery = document.createElement("button");
+            recovery.className = "btn draft-recovery-button";
+            recovery.setAttribute("type", "button");
+            recovery.textContent = "Kiểm tra lại kết quả";
+            recovery.addEventListener("click", () => {
+              if (recovery.disabled || isStreaming || owner !== getUserId()
+                || navigation !== sessionNavigation || sessionId !== currentSessionId) return;
+              recovery.disabled = true;
+              invoke(true); // identical command and request ID; durable receipts/claim decide recovery
+            });
+            group.appendChild(recovery);
+          }
+        } finally {
+          isStreaming = false;
+          currentAbortController = null;
+          button.setAttribute("aria-busy", "false");
+          sendBtn.disabled = false;
+          if (rendered && replyData && owner === getUserId() && navigation === sessionNavigation && sessionId === currentSessionId) {
+            renderDraftActions(rendered.card, replyData.draftActions, sessionId, replyData.messageId);
+          }
+        }
+      };
+      button.addEventListener("click", () => invoke());
+      group.appendChild(button);
+    });
+    card.appendChild(group);
+  }
+
   // Chat Form Submit (Streaming Send)
   chatFormEl.addEventListener("submit", async function (e) {
     e.preventDefault();
@@ -883,6 +990,7 @@
     }
 
     clearError();
+    disableDraftActions();
     isStreaming = true;
     currentAbortController = new AbortController();
     sendBtn.style.display = "none";
@@ -919,6 +1027,8 @@
     let finalUsage = null;
     let lastDoneState = null;
     let lastDoneMemory = null;
+    let lastDoneActions = null, persistedMessageId = null;
+    let successfulDone = false, streamHadError = false;
 
     try {
       const res = await fetch("/ai/chat/messages?stream=true", {
@@ -976,6 +1086,7 @@
           if (eventName === "meta" && dataStr) {
             try {
               const meta = JSON.parse(dataStr);
+              persistedMessageId = meta.messageId || null;
               if (meta.sessionId && !currentSessionId && requestOwner === getUserId() && requestNavigation === sessionNavigation) {
                 currentSessionId = meta.sessionId;
                 if (sessionLogs) sessionLogs.setSession(currentSessionId);
@@ -1003,8 +1114,11 @@
               finalUsage = doneData.usage || null;
               lastDoneState = doneData.state || null;
               lastDoneMemory = doneData.memory || null;
+              lastDoneActions = doneData.draftActions || null;
+              successfulDone = true;
             } catch (_) { }
           } else if (eventName === "error" && dataStr) {
+            streamHadError = true;
             try {
               const errPayload = JSON.parse(dataStr);
               const errMsg = errPayload.message || "Failed to generate reply.";
@@ -1053,6 +1167,7 @@
       loadSessions();
 
     } catch (err) {
+      streamHadError = true;
       if (cursor.parentNode) {
         cursor.parentNode.removeChild(cursor);
       }
@@ -1075,6 +1190,9 @@
       if (chatStatusEl.textContent !== "Đã dừng") {
         chatStatusEl.textContent = "Ready";
         chatStatusEl.className = "chat-status-badge";
+      }
+      if (successfulDone && !streamHadError && requestOwner === getUserId() && requestNavigation === sessionNavigation) {
+        renderDraftActions(asstElements.card, lastDoneActions, currentSessionId, persistedMessageId);
       }
       messageInputEl.focus();
     }

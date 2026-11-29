@@ -36,6 +36,46 @@ def creation_command(message):
     return match[1] if match else None
 
 
+def offer_command(message):
+    match = re.fullmatch(
+        r"YÊU CẦU TẠO PROJECT ([A-Z2-7]{16})", unicodedata.normalize("NFC", message).strip()
+    )
+    return match[1] if match else None
+
+
+async def request_offer(o, before, message, client_id, digest, attachments, run_id, code):
+    """A displayed chat button requests the existing offer, never publication."""
+    if attachments or o.confirmation_context_supplied:
+        raise DraftConflict("Gửi yêu cầu tạo Project riêng, không kèm file hoặc context")
+    repo = repository(o)
+    repo.identity()
+    await o.service.export_confirmed_payload(o.session_id)
+    if not before.active_preview or not hmac.compare_digest(
+        before.active_preview.confirmation_code or "", code
+    ):
+        raise DraftConflict("Yêu cầu tạo không khớp bản nháp hiện tại")
+    receipt = await o.repo.commit_conversation(
+        before,
+        before,
+        [],
+        str(uuid.uuid4()),
+        client_id,
+        digest,
+        {
+            "run_id": run_id,
+            "cleaned_message": message,
+            "model": "uc5-backend",
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "model_output_completed": True,
+            "pending_reply": "Đã nhận yêu cầu chuẩn bị tạo Project.",
+            "core_creation_operation": "prepare_offer",
+        },
+    )
+    receipt = await offer(o, receipt, run_id)
+    return await o._persist(receipt, message, client_id, attachments)
+
+
 def status_text(meta):
     ref = f"Yêu cầu {meta['creation_id']} · Preview #{meta['core_preview_version']}. "
     if meta["core_status"] == "SENT":

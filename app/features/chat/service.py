@@ -85,6 +85,12 @@ class ChatService:
         self.settings = get_settings()
         self._draft_trace = None
 
+    async def _draft_actions(self, user, session_id, message_id):
+        from app.features.project_drafts.actions import actions_for_messages
+
+        actions = await actions_for_messages(self.db, user, session_id, [message_id])
+        return actions.get(message_id, [])
+
     async def _workflow_kind(self, user: CurrentUser, session_id: str) -> WorkflowKind:
         return await SessionWorkflowResolver(self.db, user.user_id).resolve(session_id)
 
@@ -98,12 +104,13 @@ class ChatService:
     ) -> None:
         if not session_id or not (context and context.strip() or files):
             return
-        from app.features.project_drafts.creation import creation_command
+        from app.features.project_drafts.creation import creation_command, offer_command
         from app.features.project_drafts.preview import confirmation_command
 
         if (
             not confirmation_command(message)
             and not creation_command(message)
+            and not offer_command(message)
             and unicodedata.normalize("NFC", message).strip() != "XUẤT PAYLOAD"
         ):
             return
@@ -676,6 +683,9 @@ class ChatService:
                         tokensIn=direct_reply.tokens_in, tokensOut=direct_reply.tokens_out
                     ),
                     state=direct_reply.state,
+                    draftActions=await self._draft_actions(
+                        user, active_session_id, direct_reply.message_id
+                    ),
                 )
             if direct_reply is not None:
                 final_reply, model = direct_reply
@@ -856,7 +866,10 @@ class ChatService:
             if isinstance(direct_reply, DraftChatResult):
                 yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': direct_reply.message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"
                 yield f"event: delta\ndata: {json.dumps({'text': direct_reply.reply})}\n\n"
-                yield f"event: done\ndata: {json.dumps({'model': direct_reply.model, 'usage': {'tokensIn': direct_reply.tokens_in, 'tokensOut': direct_reply.tokens_out}, 'state': direct_reply.state})}\n\n"
+                actions = await self._draft_actions(
+                    user, active_session_id, direct_reply.message_id
+                )
+                yield f"event: done\ndata: {json.dumps({'model': direct_reply.model, 'usage': {'tokensIn': direct_reply.tokens_in, 'tokensOut': direct_reply.tokens_out}, 'state': direct_reply.state, 'draftActions': [a.model_dump() for a in actions]})}\n\n"
                 return
             if direct_reply is not None:
                 final_reply, model = direct_reply
