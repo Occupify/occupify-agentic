@@ -6,7 +6,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError, SessionNotFoundError
-from app.db.models import ChatSession, ProjectDraft, UC5RequirementSession
+from app.db.models import ChatSession, ProjectDraft
+from app.features.project_drafts.legacy import legacy_session_owner
+
+
+class LegacyWorkflowRetired(AppError):
+    def __init__(self):
+        super().__init__(
+            410,
+            "Luồng SRS/Specification cũ đã ngừng hỗ trợ. Lịch sử vẫn được giữ; hãy mở chat mới để dùng Project Draft V2.",
+            "UC5_V1_RETIRED",
+        )
 
 
 class DraftConflict(AppError):
@@ -28,7 +38,7 @@ class DraftUnavailable(AppError):
 class WorkflowKind(StrEnum):
     UNMARKED = "unmarked"
     ELIGIBLE = "eligible"
-    LEGACY = "legacy_v1"
+    LEGACY = "legacy_v1"  # Metadata-only retirement classification; never a runtime dispatch.
     DRAFT = "project_draft_v2"
 
 
@@ -50,13 +60,7 @@ class SessionWorkflowResolver:
         if chat is None:
             raise SessionNotFoundError()
         # Only after owned ChatSession lookup may any workflow metadata be read.
-        legacy = (
-            await self.db.execute(
-                select(UC5RequirementSession.user_id).where(
-                    UC5RequirementSession.session_id == session_id
-                )
-            )
-        ).one_or_none()
+        legacy_owner = await legacy_session_owner(self.db, session_id)
         draft = (
             await self.db.execute(
                 select(ProjectDraft.owner_id, ProjectDraft.schema_version).where(
@@ -65,10 +69,10 @@ class SessionWorkflowResolver:
             )
         ).one_or_none()
         generation, binding = chat
-        if legacy and draft:
+        if legacy_owner is not None and draft:
             raise DraftConflict()
-        if legacy:
-            if generation is not None or binding is not None or legacy.user_id != self.user_id:
+        if legacy_owner is not None:
+            if generation is not None or binding is not None or legacy_owner != self.user_id:
                 raise DraftConflict()
             return WorkflowKind.LEGACY
         if draft:

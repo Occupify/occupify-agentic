@@ -23,7 +23,14 @@
   const filesInputEl = document.getElementById("files-input");
   const filesSelectedCountEl = document.getElementById("files-selected-count");
   const sendBtn = document.getElementById("send-btn");
+  const stopBtn = document.getElementById("stop-btn");
+  const attachBtn = document.getElementById("attach-btn");
+  const attachmentsPreviewEl = document.getElementById("attachments-preview");
+  const composerBoxEl = document.getElementById("composer-box");
   const formErrorEl = document.getElementById("form-error");
+
+  let currentAbortController = null;
+  let selectedFiles = [];
 
   // Trace & Log Panel Elements
   const togglePanelBtn = document.getElementById("toggle-panel-btn");
@@ -34,6 +41,10 @@
   const logWatchInput = document.getElementById("log-watch-input");
   const logPauseBtn = document.getElementById("log-pause-btn");
   const logClearBtn = document.getElementById("log-clear-btn");
+  const rawLogViewEl = document.getElementById("raw-log-view");
+  const logTableBodyEl = document.getElementById("log-table-body");
+  const tabTraceBtn = document.getElementById("tab-trace-btn");
+  const tabRawBtn = document.getElementById("tab-raw-btn");
   const statTokensInEl = document.getElementById("stat-tokens-in");
   const statTokensOutEl = document.getElementById("stat-tokens-out");
   const statTokensReasoningEl = document.getElementById("stat-tokens-reasoning");
@@ -47,13 +58,16 @@
   const stateBlockersEl = document.getElementById("state-blockers");
   const stateMemoryCountEl = document.getElementById("state-memory-count");
   const stateMemoryItemsEl = document.getElementById("state-memory-items");
+  const clearMemoryBtn = document.getElementById("clear-memory-btn");
 
   async function refreshStateAndMemory(sessionId) {
     const targetSession = sessionId || "new";
+    const owner = getUserId(), navigation = sessionNavigation;
     try {
       const res = await fetch(`/ai/dev/state/${targetSession}`, { headers: getHeaders() });
       if (!res.ok) return;
       const json = await res.json();
+      if (owner !== getUserId() || navigation !== sessionNavigation) return;
       const data = json.data || {};
       const cp = data.latest_checkpoint;
       const mem = data.active_user_memory || [];
@@ -78,15 +92,40 @@
         } else {
           stateMemoryItemsEl.innerHTML = "";
           mem.forEach(it => {
-            const pill = document.createElement("span");
+            const pill = document.createElement("div");
             pill.className = `memory-pill ${it.is_confirmed ? "confirmed" : "inferred"}`;
             pill.title = `Source: ${it.source} | Confidence: ${it.confidence}`;
-            pill.textContent = `[${it.category}] ${it.key}: ${typeof it.value === "object" ? JSON.stringify(it.value) : it.value} (${it.is_confirmed ? "✓" : "?"})`;
+
+            const textSpan = document.createElement("span");
+            textSpan.className = "memory-pill-text";
+            textSpan.textContent = `[${it.category}] ${it.key}: ${typeof it.value === "object" ? JSON.stringify(it.value) : it.value} (${it.is_confirmed ? "✓" : "?"})`;
+
+            const removeBtn = document.createElement("button");
+            removeBtn.type = "button";
+            removeBtn.className = "memory-pill-remove";
+            removeBtn.innerHTML = "&times;";
+            removeBtn.title = `Xóa fact [${it.category}] ${it.key}`;
+            removeBtn.addEventListener("click", async (e) => {
+              e.stopPropagation();
+              if (!confirm(`Xóa ghi nhớ [${it.category}] ${it.key}?`)) return;
+              try {
+                const delRes = await fetch(`/ai/chat/memory?category=${encodeURIComponent(it.category)}&key=${encodeURIComponent(it.key)}`, {
+                  method: "DELETE",
+                  headers: getHeaders(),
+                });
+                if (delRes.ok) {
+                  await refreshStateAndMemory(sessionId);
+                }
+              } catch (_) {}
+            });
+
+            pill.appendChild(textSpan);
+            pill.appendChild(removeBtn);
             stateMemoryItemsEl.appendChild(pill);
           });
         }
       }
-    } catch (_) {}
+    } catch (_) { }
   }
 
   function renderStateProofDetails(card, state, memory) {
@@ -159,6 +198,275 @@
     card.appendChild(details);
   }
 
+  function escapeHtml(str) {
+    if (!str) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
+
+  function formatMessageText(str) {
+    if (!str) return "";
+    let escaped = escapeHtml(str);
+
+    // Bold: **text**
+    escaped = escaped.replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
+
+    // Markdown links: [Title](URL)
+    escaped = escaped.replace(/\[(.*?)\]\((.*?)\)/g, function (match, title, url) {
+      const cleanUrl = url.replace(/&amp;/g, "&");
+      const isDownload = cleanUrl.includes("/ai/cv-improvement/download/") || cleanUrl.endsWith(".pdf") || cleanUrl.endsWith(".tex");
+      if (isDownload) {
+        return `<a href="${cleanUrl}" download target="_blank" class="chat-download-btn">📥 ${title}</a>`;
+      }
+      return `<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer" class="chat-inline-link">${title}</a>`;
+    });
+
+    return escaped;
+  }
+
+  function renderCvSuggestions(card, bodyText, rawText) {
+    if (!rawText || !rawText.includes("<!-- CV_SUGGESTIONS_START")) return;
+    if (card.querySelector(".cv-suggestions-container")) return; // Prevent duplicate render
+
+    const match = rawText.match(/<!-- CV_SUGGESTIONS_START\s*([\s\S]*?)\s*CV_SUGGESTIONS_END -->/);
+    if (!match) return;
+
+    let payload = null;
+    try {
+      payload = JSON.parse(match[1]);
+    } catch (e) {
+      console.error("Failed to parse CV suggestions payload", e);
+      return;
+    }
+
+    const { sessionId, targetRole, suggestions } = payload;
+    if (!sessionId || !suggestions || suggestions.length === 0) return;
+
+    // Clean comment from displayed text
+    if (bodyText) {
+      const cleanText = rawText.replace(/<!-- CV_SUGGESTIONS_START[\s\S]*?CV_SUGGESTIONS_END -->/, "").trim();
+      bodyText.innerHTML = formatMessageText(cleanText);
+    }
+
+    const container = document.createElement("div");
+    container.className = "cv-suggestions-container";
+    container.dataset.sessionId = sessionId;
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "cv-suggestions-title";
+    titleEl.innerHTML = `<span>🎯 Đề Xuất Cải Thiện CV</span> <span class="badge-role">${escapeHtml(targetRole || "Mục tiêu")}</span>`;
+    container.appendChild(titleEl);
+
+    const subhint = document.createElement("div");
+    subhint.className = "cv-suggestions-hint";
+    subhint.textContent = "Bạn hãy xem xét từng đề xuất bên dưới và đưa ra quyết định duyệt trước khi xuất CV:";
+    container.appendChild(subhint);
+
+    const listEl = document.createElement("div");
+    listEl.className = "cv-suggestions-list";
+
+    suggestions.forEach((sug, idx) => {
+      const sugId = sug.id || `sug-${idx + 1}`;
+      const cardEl = document.createElement("div");
+      cardEl.className = "suggestion-card";
+      cardEl.dataset.suggestionId = sugId;
+
+      const header = document.createElement("div");
+      header.className = "suggestion-header";
+      header.innerHTML = `<strong>#${escapeHtml(sugId)} [${escapeHtml(sug.section || "Mục CV")}]</strong> <span class="suggestion-status-badge pending">Chờ duyệt</span>`;
+      cardEl.appendChild(header);
+
+      const origEl = document.createElement("div");
+      origEl.className = "suggestion-orig";
+      origEl.innerHTML = `<span class="label">Văn bản gốc:</span> <em>"${escapeHtml(sug.target_original_text || "")}"</em>`;
+      cardEl.appendChild(origEl);
+
+      const revEl = document.createElement("div");
+      revEl.className = "suggestion-revised";
+      revEl.innerHTML = `<span class="label">Đề xuất cải thiện:</span> <strong>"${escapeHtml(sug.suggested_revised_text || "")}"</strong>`;
+      cardEl.appendChild(revEl);
+
+      if (sug.reason) {
+        const reasonEl = document.createElement("div");
+        reasonEl.className = "suggestion-reason";
+        reasonEl.innerHTML = `<span class="label">Lý do:</span> ${escapeHtml(sug.reason)}`;
+        cardEl.appendChild(reasonEl);
+      }
+
+      // Inline edit box
+      const editBox = document.createElement("div");
+      editBox.className = "suggestion-edit-box";
+      editBox.style.display = "none";
+      const editArea = document.createElement("textarea");
+      editArea.className = "suggestion-edit-textarea";
+      editArea.rows = 2;
+      editArea.value = sug.suggested_revised_text || "";
+      const saveEditBtn = document.createElement("button");
+      saveEditBtn.className = "btn btn-sm btn-primary";
+      saveEditBtn.textContent = "Lưu sửa đổi";
+      editBox.appendChild(editArea);
+      editBox.appendChild(saveEditBtn);
+      cardEl.appendChild(editBox);
+
+      // Actions row
+      const actions = document.createElement("div");
+      actions.className = "suggestion-actions";
+
+      const approveBtn = document.createElement("button");
+      approveBtn.type = "button";
+      approveBtn.className = "btn btn-sm btn-outline-success btn-approve";
+      approveBtn.textContent = "✓ Chấp thuận";
+
+      const rejectBtn = document.createElement("button");
+      rejectBtn.type = "button";
+      rejectBtn.className = "btn btn-sm btn-outline-danger btn-reject";
+      rejectBtn.textContent = "✕ Từ chối";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-sm btn-outline btn-edit";
+      editBtn.textContent = "Chỉnh sửa";
+
+      actions.appendChild(approveBtn);
+      actions.appendChild(rejectBtn);
+      actions.appendChild(editBtn);
+      cardEl.appendChild(actions);
+
+      const statusBadge = header.querySelector(".suggestion-status-badge");
+
+      approveBtn.addEventListener("click", async () => {
+        approveBtn.disabled = true;
+        try {
+          const res = await fetch(`/ai/cv-improvement/${sessionId}/decide`, {
+            method: "POST",
+            headers: { ...getHeaders(), "Content-Type": "application/json" },
+            body: JSON.stringify({ suggestion_id: sugId, decision: "APPROVED" })
+          });
+          if (res.ok) {
+            statusBadge.textContent = "✓ Đã duyệt";
+            statusBadge.className = "suggestion-status-badge approved";
+            editBox.style.display = "none";
+          }
+        } catch (e) {
+          console.error("Failed to approve suggestion", e);
+        } finally {
+          approveBtn.disabled = false;
+        }
+      });
+
+      rejectBtn.addEventListener("click", async () => {
+        rejectBtn.disabled = true;
+        try {
+          const res = await fetch(`/ai/cv-improvement/${sessionId}/decide`, {
+            method: "POST",
+            headers: { ...getHeaders(), "Content-Type": "application/json" },
+            body: JSON.stringify({ suggestion_id: sugId, decision: "REJECTED" })
+          });
+          if (res.ok) {
+            statusBadge.textContent = "✕ Đã từ chối";
+            statusBadge.className = "suggestion-status-badge rejected";
+            editBox.style.display = "none";
+          }
+        } catch (e) {
+          console.error("Failed to reject suggestion", e);
+        } finally {
+          rejectBtn.disabled = false;
+        }
+      });
+
+      editBtn.addEventListener("click", () => {
+        editBox.style.display = editBox.style.display === "none" ? "block" : "none";
+        if (editBox.style.display === "block") {
+          editArea.focus();
+        }
+      });
+
+      saveEditBtn.addEventListener("click", async () => {
+        const newText = editArea.value.trim();
+        if (!newText) return;
+        saveEditBtn.disabled = true;
+        try {
+          const res = await fetch(`/ai/cv-improvement/${sessionId}/decide`, {
+            method: "POST",
+            headers: { ...getHeaders(), "Content-Type": "application/json" },
+            body: JSON.stringify({ suggestion_id: sugId, decision: "EDITED", user_text: newText })
+          });
+          if (res.ok) {
+            statusBadge.textContent = "✎ Đã sửa";
+            statusBadge.className = "suggestion-status-badge edited";
+            revEl.querySelector("strong").textContent = `"${newText}"`;
+            editBox.style.display = "none";
+          }
+        } catch (e) {
+          console.error("Failed to save edited suggestion", e);
+        } finally {
+          saveEditBtn.disabled = false;
+        }
+      });
+
+      listEl.appendChild(cardEl);
+    });
+
+    container.appendChild(listEl);
+
+    // Bottom action bar
+    const footerBar = document.createElement("div");
+    footerBar.className = "cv-suggestions-footer";
+
+    const finalizeBtn = document.createElement("button");
+    finalizeBtn.type = "button";
+    finalizeBtn.className = "btn btn-primary btn-finalize-cv";
+    finalizeBtn.innerHTML = "Xuất File PDF";
+
+    const downloadContainer = document.createElement("div");
+    downloadContainer.className = "cv-download-result";
+    downloadContainer.style.display = "none";
+
+    finalizeBtn.addEventListener("click", async () => {
+      finalizeBtn.disabled = true;
+      finalizeBtn.textContent = "Đang tạo file PDF & tải lên...";
+      try {
+        const res = await fetch(`/ai/cv-improvement/${sessionId}/generate`, {
+          method: "POST",
+          headers: getHeaders(),
+        });
+        const json = await res.json();
+        if (res.ok && json.data && json.data.pdf_url) {
+          const pdfUrl = json.data.pdf_url;
+          downloadContainer.style.display = "block";
+          downloadContainer.innerHTML = `
+            <div style="background-color: #064e3b; border: 1px solid #059669; border-radius: 4px; padding: 0.6rem; color: #a7f3d0; margin-top: 0.4rem;">
+              <strong>Xuất CV thành công!</strong><br/>
+              <a href="${pdfUrl}" target="_blank" class="btn btn-sm btn-outline-success" style="margin-top:0.4rem; display:inline-block; text-decoration:none; font-weight:600;">📥 Tải File PDF CV</a>
+            </div>
+          `;
+          finalizeBtn.style.display = "none";
+        } else {
+          const errMsg = (json && json.message) || "Không thể tạo file PDF.";
+          alert(`Lỗi xuất CV: ${errMsg}`);
+          finalizeBtn.textContent = "Thử Xuất PDF Lại";
+          finalizeBtn.disabled = false;
+        }
+      } catch (e) {
+        console.error("Failed to generate CV", e);
+        alert("Đã xảy ra lỗi khi kết nối tới máy chủ.");
+        finalizeBtn.textContent = "Thử Xuất PDF Lại";
+        finalizeBtn.disabled = false;
+      }
+    });
+
+    footerBar.appendChild(finalizeBtn);
+    footerBar.appendChild(downloadContainer);
+    container.appendChild(footerBar);
+
+    card.appendChild(container);
+  }
+
+
   // User ID setup
   function getUserId() {
     return userIdInput.value.trim() || "dev-user-1";
@@ -172,21 +480,130 @@
       localStorage.setItem("occupify_user_id", val);
       currentSessionId = null;
       sessionNavigation++;
+      if (currentAbortController) currentAbortController.abort();
+      chatMessagesEl.textContent = "";
+      chatMessagesEl.appendChild(emptyStateEl);
+      currentChatTitleEl.textContent = "New Conversation";
+      stateMemoryItemsEl.textContent = "";
+      stateMemoryCountEl.textContent = "0";
       if (sessionLogs) sessionLogs.setSession(null);
       loadSessions();
       refreshStateAndMemory(null);
     });
   }
 
-  // File selection indicator
-  filesInputEl.addEventListener("change", function () {
-    const count = filesInputEl.files.length;
-    if (count > 0) {
-      filesSelectedCountEl.textContent = `${count} PDF${count > 1 ? "s" : ""} selected`;
-    } else {
-      filesSelectedCountEl.textContent = "";
+  // File selection & preview
+  function updateFilesPreview() {
+    if (!attachmentsPreviewEl) return;
+    attachmentsPreviewEl.innerHTML = "";
+    if (selectedFiles.length === 0) {
+      attachmentsPreviewEl.style.display = "none";
+      if (filesSelectedCountEl) filesSelectedCountEl.textContent = "";
+      return;
     }
+    attachmentsPreviewEl.style.display = "flex";
+    if (filesSelectedCountEl) {
+      filesSelectedCountEl.textContent = `${selectedFiles.length}/3`;
+    }
+
+    selectedFiles.forEach((file, index) => {
+      const chip = document.createElement("div");
+      chip.className = "file-preview-chip";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "file-chip-name";
+      nameSpan.title = file.name;
+      nameSpan.textContent = `📄 ${file.name}`;
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "file-chip-remove";
+      removeBtn.title = "Bỏ file này";
+      removeBtn.innerHTML = "&times;";
+      removeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        selectedFiles.splice(index, 1);
+        updateFilesPreview();
+      });
+
+      chip.appendChild(nameSpan);
+      chip.appendChild(removeBtn);
+      attachmentsPreviewEl.appendChild(chip);
+    });
+  }
+
+  if (attachBtn) {
+    attachBtn.addEventListener("click", () => {
+      filesInputEl.click();
+    });
+  }
+
+  filesInputEl.addEventListener("change", function () {
+    const newFiles = Array.from(filesInputEl.files);
+    for (const f of newFiles) {
+      if (selectedFiles.length >= 3) {
+        showError("Chỉ được đính kèm tối đa 3 file PDF.");
+        break;
+      }
+      if (!selectedFiles.some((existing) => existing.name === f.name && existing.size === f.size)) {
+        selectedFiles.push(f);
+      }
+    }
+    filesInputEl.value = "";
+    updateFilesPreview();
   });
+
+  // Drag & drop files onto composer box
+  if (composerBoxEl) {
+    composerBoxEl.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      composerBoxEl.classList.add("drag-over");
+    });
+    composerBoxEl.addEventListener("dragleave", () => {
+      composerBoxEl.classList.remove("drag-over");
+    });
+    composerBoxEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      composerBoxEl.classList.remove("drag-over");
+      if (e.dataTransfer && e.dataTransfer.files) {
+        const dropped = Array.from(e.dataTransfer.files).filter((f) =>
+          f.name.toLowerCase().endsWith(".pdf")
+        );
+        if (dropped.length === 0) {
+          showError("Chỉ chấp nhận file định dạng PDF.");
+          return;
+        }
+        for (const f of dropped) {
+          if (selectedFiles.length >= 3) {
+            showError("Chỉ được đính kèm tối đa 3 file PDF.");
+            break;
+          }
+          if (!selectedFiles.some((existing) => existing.name === f.name && existing.size === f.size)) {
+            selectedFiles.push(f);
+          }
+        }
+        updateFilesPreview();
+      }
+    });
+  }
+
+  // Auto-resize textarea
+  function autoResizeTextarea() {
+    messageInputEl.style.height = "auto";
+    messageInputEl.style.height = Math.min(messageInputEl.scrollHeight, 180) + "px";
+  }
+  messageInputEl.addEventListener("input", autoResizeTextarea);
+
+  // Stop button listener
+  if (stopBtn) {
+    stopBtn.addEventListener("click", function () {
+      if (currentAbortController) {
+        currentAbortController.abort();
+        chatStatusEl.textContent = "Đã dừng";
+        chatStatusEl.className = "chat-status-badge interrupted";
+      }
+    });
+  }
 
   // Enter to send in textarea
   messageInputEl.addEventListener("keydown", function (e) {
@@ -283,6 +700,7 @@
   async function selectSession(sessionId, title) {
     if (isStreaming) return;
     sessionNavigation++;
+    const navigation = sessionNavigation, owner = getUserId();
     currentSessionId = sessionId;
     currentChatTitleEl.textContent = title || "Conversation";
     resetTokenStats();
@@ -308,6 +726,7 @@
       });
       if (!res.ok) return;
       const data = await res.json();
+      if (owner !== getUserId() || navigation !== sessionNavigation || currentSessionId !== sessionId) return;
       const messages = data.data || [];
       if (messages.length === 0) {
         chatMessagesEl.appendChild(emptyStateEl);
@@ -409,7 +828,11 @@
 
     const bodyText = document.createElement("div");
     bodyText.className = "message-body";
-    bodyText.textContent = text;
+    if (role === "assistant") {
+      bodyText.innerHTML = formatMessageText(text);
+    } else {
+      bodyText.textContent = text;
+    }
     card.appendChild(bodyText);
 
     if (role === "assistant" && (model || tokensIn || tokensOut)) {
@@ -432,6 +855,10 @@
       renderAttachments(card, attachments);
     }
 
+    if (role === "assistant" && text) {
+      renderCvSuggestions(card, bodyText, text);
+    }
+
     chatMessagesEl.appendChild(card);
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
     return { card, bodyText };
@@ -450,20 +877,23 @@
     const requestOwner = getUserId();
     const requestNavigation = sessionNavigation;
 
-    if (files.length > 3) {
-      showError("Maximum 3 PDF attachments allowed.");
+    if (selectedFiles.length > 3) {
+      showError("Chỉ được đính kèm tối đa 3 file PDF.");
       return;
     }
 
     clearError();
     isStreaming = true;
-    sendBtn.disabled = true;
+    currentAbortController = new AbortController();
+    sendBtn.style.display = "none";
+    if (stopBtn) stopBtn.style.display = "inline-flex";
     chatStatusEl.textContent = "Streaming...";
     chatStatusEl.className = "chat-status-badge streaming";
 
     // 1. Append user bubble
     const userElements = appendMessageCard("user", messageText);
     messageInputEl.value = "";
+    messageInputEl.style.height = "auto";
 
     // 2. Prepare assistant bubble with live streaming cursor
     const asstElements = appendMessageCard("assistant", "");
@@ -480,8 +910,8 @@
     if (contextText) {
       formData.append("context", contextText);
     }
-    for (let i = 0; i < files.length; i++) {
-      formData.append("files", files[i]);
+    for (let i = 0; i < selectedFiles.length; i++) {
+      formData.append("files", selectedFiles[i]);
     }
 
     let fullReply = "";
@@ -495,13 +925,15 @@
         method: "POST",
         headers: getHeaders(),
         body: formData,
+        signal: currentAbortController.signal,
       });
+      if (requestOwner !== getUserId() || requestNavigation !== sessionNavigation) return;
 
       if (!res.ok) {
         let errJson = null;
         try {
           errJson = await res.json();
-        } catch (_) {}
+        } catch (_) { }
         const errMsg = (errJson && errJson.message) || `Request failed with status ${res.status}`;
         throw new Error(errMsg);
       }
@@ -513,6 +945,10 @@
 
       while (true) {
         const { done, value } = await reader.read();
+        if (requestOwner !== getUserId() || requestNavigation !== sessionNavigation) {
+          if (reader.cancel) await reader.cancel();
+          return;
+        }
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -549,7 +985,7 @@
               if (meta.attachments && meta.attachments.length > 0) {
                 renderAttachments(userElements.card, meta.attachments);
               }
-            } catch (_) {}
+            } catch (_) { }
           } else if (eventName === "delta" && dataStr) {
             try {
               const delta = JSON.parse(dataStr);
@@ -559,7 +995,7 @@
                 asstElements.bodyText.appendChild(cursor);
                 chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
               }
-            } catch (_) {}
+            } catch (_) { }
           } else if (eventName === "done" && dataStr) {
             try {
               const doneData = JSON.parse(dataStr);
@@ -567,15 +1003,15 @@
               finalUsage = doneData.usage || null;
               lastDoneState = doneData.state || null;
               lastDoneMemory = doneData.memory || null;
-            } catch (_) {}
+            } catch (_) { }
           } else if (eventName === "error" && dataStr) {
             try {
               const errPayload = JSON.parse(dataStr);
               const errMsg = errPayload.message || "Failed to generate reply.";
               showError(errMsg);
               fullReply += `\n[${errMsg}]`;
-              asstElements.bodyText.textContent = fullReply;
-            } catch (_) {}
+              asstElements.bodyText.innerHTML = formatMessageText(fullReply);
+            } catch (_) { }
           }
         }
       }
@@ -584,7 +1020,7 @@
       if (cursor.parentNode) {
         cursor.parentNode.removeChild(cursor);
       }
-      asstElements.bodyText.textContent = fullReply;
+      asstElements.bodyText.innerHTML = formatMessageText(fullReply);
 
       if (responseModel || finalUsage) {
         const footer = document.createElement("div");
@@ -606,28 +1042,40 @@
       if (lastDoneState || (lastDoneMemory && lastDoneMemory.length > 0)) {
         renderStateProofDetails(asstElements.card, lastDoneState, lastDoneMemory);
       }
+      renderCvSuggestions(asstElements.card, asstElements.bodyText, fullReply);
       if (currentSessionId) {
         refreshStateAndMemory(currentSessionId);
       }
 
       // Clear file selection
-      filesInputEl.value = "";
-      filesSelectedCountEl.textContent = "";
+      selectedFiles = [];
+      updateFilesPreview();
       loadSessions();
 
     } catch (err) {
       if (cursor.parentNode) {
         cursor.parentNode.removeChild(cursor);
       }
-      const msg = err.message || "Failed to send message.";
-      showError(msg);
-      asstElements.bodyText.textContent = fullReply ? (fullReply + `\n[${msg}]`) : `[${msg}]`;
-      asstElements.card.classList.add("interrupted");
+      if (err.name === "AbortError") {
+        fullReply += (fullReply ? "\n\n" : "") + "*⏹ Phản hồi đã được dừng bởi người dùng.*";
+        asstElements.bodyText.textContent = fullReply;
+        asstElements.card.classList.add("interrupted");
+      } else {
+        const msg = err.message || "Failed to send message.";
+        showError(msg);
+        asstElements.bodyText.textContent = fullReply ? (fullReply + `\n[${msg}]`) : `[${msg}]`;
+        asstElements.card.classList.add("interrupted");
+      }
     } finally {
       isStreaming = false;
+      currentAbortController = null;
+      sendBtn.style.display = "inline-flex";
       sendBtn.disabled = false;
-      chatStatusEl.textContent = "Ready";
-      chatStatusEl.className = "chat-status-badge";
+      if (stopBtn) stopBtn.style.display = "none";
+      if (chatStatusEl.textContent !== "Đã dừng") {
+        chatStatusEl.textContent = "Ready";
+        chatStatusEl.className = "chat-status-badge";
+      }
       messageInputEl.focus();
     }
   });
@@ -665,12 +1113,27 @@
   function initLogs() {
     sessionLogs = OccupifySessionLogs.createViewer({
       doc: document, feed: traceFeedEl, status: logStatusEl, scroller: traceViewEl,
-      onEntries: resetTokenStats,
+      onEntries(entries) { resetTokenStats(entries); renderRawLogs(entries); },
+      renderEntry(entry) {
+        return !entry.event?.startsWith("uc5") && isHighSignalTraceEvent(entry)
+          ? createTraceStepElement(entry) : null;
+      },
       getHeaders,
     });
     sessionLogs.setEnabled(logWatchInput.checked);
     logPauseBtn.disabled = !logWatchInput.checked;
     sessionLogs.setSession(currentSessionId);
+    function selectLogTab(raw) {
+      traceViewEl.style.display = raw ? "none" : "";
+      rawLogViewEl.style.display = raw ? "" : "none";
+      tabTraceBtn.classList.toggle("active", !raw);
+      tabRawBtn.classList.toggle("active", raw);
+      tabTraceBtn.setAttribute("aria-selected", String(!raw));
+      tabRawBtn.setAttribute("aria-selected", String(raw));
+    }
+    tabTraceBtn.addEventListener("click", () => selectLogTab(false));
+    tabRawBtn.addEventListener("click", () => selectLogTab(true));
+    selectLogTab(false);
     togglePanelBtn.addEventListener("click", function () {
       const collapsed = logPanelEl.classList.toggle("collapsed");
       togglePanelBtn.classList.toggle("active", !collapsed);
@@ -694,6 +1157,267 @@
       else sessionLogs.dispose();
     });
     window.addEventListener("pageshow", () => sessionLogs.setOpen(!logPanelEl.classList.contains("collapsed")));
+
+    // Clear active user memory & checkpoints
+    if (clearMemoryBtn) {
+      clearMemoryBtn.addEventListener("click", async function () {
+        if (!confirm("Bạn có chắc chắn muốn xóa toàn bộ memory facts và checkpoints của user này không?")) {
+          return;
+        }
+        try {
+          const res = await fetch("/ai/chat/memory", {
+            method: "DELETE",
+            headers: getHeaders(),
+          });
+          if (res.ok) {
+            await refreshStateAndMemory(currentSessionId);
+          } else {
+            alert("Không thể xóa user memory. Vui lòng thử lại.");
+          }
+        } catch (err) {
+          console.error("Failed to clear memory:", err);
+          alert("Lỗi kết nối khi xóa user memory.");
+        }
+      });
+    }
+  }
+
+  // --- High-Signal Activity Trace ---
+  function renderRawLogs(entries) {
+    const follow = rawLogViewEl.scrollHeight - rawLogViewEl.clientHeight - rawLogViewEl.scrollTop < 48;
+    const top = rawLogViewEl.scrollTop;
+    logTableBodyEl.textContent = "";
+    entries.slice(-500).forEach(appendLogRowToTable);
+    rawLogViewEl.scrollTop = follow ? rawLogViewEl.scrollHeight : top;
+  }
+
+  function isHighSignalTraceEvent(entry) {
+    if (!entry || !entry.event) return false;
+    if (entry.level === "WARNING" || entry.level === "ERROR") return true;
+    const ev = entry.event;
+    if (
+      ev.startsWith("run.") ||
+      ev.startsWith("llm.") ||
+      ev.startsWith("state.") ||
+      ev.startsWith("memory.") ||
+      ev.startsWith("job_match.") ||
+      ev.startsWith("multi_agent.") ||
+      ev.startsWith("job_sync.") ||
+      ev.startsWith("role_policy.") ||
+      ev.startsWith("tool.")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function createTraceStepElement(entry) {
+    const el = document.createElement("div");
+    el.className = "trace-step";
+
+    let badgeText = "EVENT";
+    let titleText = entry.event || "action";
+    let subText = "";
+
+    const tsStr = entry.ts || "";
+    let timeFormatted = "";
+    if (tsStr) {
+      const d = new Date(tsStr);
+      timeFormatted = d.toTimeString().split(" ")[0];
+    }
+
+    const ev = entry.event || "";
+    if (ev === "run.start") {
+      badgeText = "RUN";
+      titleText = "Turn started";
+      if (entry.model) subText = `Model: ${entry.model}`;
+    } else if (ev === "run.end") {
+      badgeText = "DONE";
+      titleText = `Turn completed${entry.ms ? ` (${entry.ms}ms)` : ""}`;
+      subText = `Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`;
+    } else if (ev === "llm.request") {
+      badgeText = "LLM";
+      titleText = `Prompt sent to ${entry.model || "model"}`;
+    } else if (ev === "llm.response") {
+      badgeText = "LLM";
+      titleText = "LLM response received";
+      subText = `${entry.tokens_out ?? "—"} tokens${entry.ms ? ` · ${entry.ms}ms` : ""}`;
+    } else if (ev.startsWith("state.")) {
+      badgeText = "STATE";
+      titleText = `State: ${ev.replace("state.", "").replace("_", " ")}`;
+    } else if (ev.startsWith("memory.")) {
+      badgeText = "MEMORY";
+      titleText = ev === "memory.recorded" ? "Recorded new user memory" : "Loaded active memory";
+    } else if (ev.startsWith("multi_agent.coordinator.")) {
+      el.classList.add("trace-coordinator");
+      badgeText = "COORDINATOR";
+      const action = ev.replace("multi_agent.coordinator.", "");
+      if (action === "start") {
+        titleText = "Orchestrator started";
+        subText = entry.trace_id ? `trace: ${String(entry.trace_id).slice(0, 8)} · lang: ${entry.lang || "vi"}` : "";
+      } else if (action === "allocate") {
+        titleText = `Allocated → ${entry.target_agent || "subagent"}`;
+      } else if (action === "parallel_fanout") {
+        const targets = Array.isArray(entry.targets) ? entry.targets.join(" || ") : "ranker || explainer";
+        titleText = `Parallel fan-out → ${targets}`;
+        if (entry.lang) subText = `shared brief lang: ${entry.lang}`;
+      } else if (action === "aggregated") {
+        titleText = `Aggregated ${entry.ranked_n ?? 0} ranked items`;
+        if (entry.rejected_hallucinations) subText = `rejected hallucinations: ${entry.rejected_hallucinations}`;
+      } else if (action === "end") {
+        titleText = `Orchestrator finished (${entry.ranked_n ?? 0} ranked)`;
+        if (entry.tokens_in || entry.tokens_out) {
+          subText = `Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`;
+        } else if (entry.outcome) {
+          subText = `Outcome: ${entry.outcome}`;
+        }
+      } else {
+        titleText = `Coordinator: ${action}`;
+      }
+    } else if (ev.startsWith("multi_agent.matcher.")) {
+      el.classList.add("trace-matcher");
+      badgeText = "MATCHER";
+      const action = ev.replace("multi_agent.matcher.", "");
+      if (action === "profile") {
+        titleText = `Extracted profile (${entry.skills_n ?? 0} skills)`;
+      } else if (action === "retrieve") {
+        titleText = `Retrieved ${entry.projects_n ?? 0} candidate projects`;
+      } else if (action === "classify") {
+        titleText = `Classified ${entry.classified_n ?? 0} jobs`;
+      } else if (action === "end") {
+        titleText = `Matcher done (${entry.stop_reason || "ok"})`;
+      } else {
+        titleText = `Matcher: ${action}`;
+      }
+    } else if (ev.startsWith("multi_agent.ranker.")) {
+      el.classList.add("trace-ranker");
+      badgeText = "RANKER";
+      const action = ev.replace("multi_agent.ranker.", "");
+      if (action === "rerank") {
+        titleText = `Reranked ${entry.filtered_n ?? 0} jobs`;
+        subText = `cross-encoder: ${entry.reranker_available ? "active" : "degraded"}`;
+      } else if (action === "end") {
+        titleText = `Ranker finished (${entry.ranked_n ?? 0} ranked)`;
+      } else {
+        titleText = `Ranker: ${action}`;
+      }
+    } else if (ev.startsWith("multi_agent.explainer.")) {
+      el.classList.add("trace-explainer");
+      badgeText = "EXPLAINER";
+      const action = ev.replace("multi_agent.explainer.", "");
+      if (action === "end") {
+        titleText = `Explainer finished (${entry.explained_n ?? 0} explained)`;
+        if (entry.rejected_hallucinations) {
+          subText = `rejected hallucinations: ${entry.rejected_hallucinations}`;
+        }
+      } else {
+        titleText = `Explainer: ${action}`;
+      }
+    } else if (ev.startsWith("job_sync.")) {
+      el.classList.add("trace-sync");
+      badgeText = "SYNC";
+      const action = ev.replace("job_sync.", "").replace(/_/g, " ");
+      titleText = `Job Sync: ${action}`;
+      const parts = [];
+      if (entry.project_id) parts.push(`project: ${String(entry.project_id).slice(0, 8)}`);
+      if (typeof entry.jobs_n === "number") parts.push(`jobs: ${entry.jobs_n}`);
+      if (entry.routing_key) parts.push(`route: ${entry.routing_key}`);
+      subText = parts.join(" · ");
+    } else if (ev.startsWith("role_policy.")) {
+      el.classList.add("trace-policy");
+      badgeText = "POLICY";
+      titleText = `Role denied: ${entry.role || "?"} → ${entry.target_name || "?"}`;
+    } else if (ev.startsWith("job_match.") || ev.startsWith("tool.")) {
+      badgeText = "TOOL";
+      titleText = `Tool: ${ev}`;
+      if (entry.ms) subText = `${entry.ms}ms`;
+    } else {
+      badgeText = (entry.level || "INFO").toUpperCase();
+      titleText = ev;
+      if (entry.ms) subText = `${entry.ms}ms`;
+    }
+
+    const top = document.createElement("div");
+    top.className = "trace-step-top";
+
+    const badge = document.createElement("span");
+    badge.className = "trace-badge";
+    badge.textContent = badgeText;
+    top.appendChild(badge);
+
+    const time = document.createElement("span");
+    time.className = "trace-time";
+    time.textContent = timeFormatted;
+    top.appendChild(time);
+
+    el.appendChild(top);
+
+    const text = document.createElement("div");
+    text.className = "trace-text";
+    text.textContent = titleText;
+    el.appendChild(text);
+
+    if (subText) {
+      const sub = document.createElement("div");
+      sub.className = "trace-subtext";
+      sub.textContent = subText;
+      el.appendChild(sub);
+    }
+
+    return el;
+  }
+
+  function appendLogRowToTable(entry) {
+    const tr = document.createElement("tr");
+
+    // 1. Time (HH:MM:SS)
+    const tdTime = document.createElement("td");
+    const tsStr = entry.ts || "";
+    let timeFormatted = "";
+    if (tsStr) {
+      const d = new Date(tsStr);
+      timeFormatted = d.toTimeString().split(" ")[0];
+    }
+    tdTime.textContent = timeFormatted;
+    tr.appendChild(tdTime);
+
+    // 2. Level Badge
+    const tdLevel = document.createElement("td");
+    const badge = document.createElement("span");
+    const lvl = (entry.level || "INFO").toUpperCase();
+    badge.className = `badge-level badge-${lvl.toLowerCase()}`;
+    badge.textContent = lvl;
+    tdLevel.appendChild(badge);
+    tr.appendChild(tdLevel);
+
+    // 3. Event
+    const tdEvent = document.createElement("td");
+    tdEvent.className = "event-name";
+    tdEvent.textContent = entry.event || "log";
+    tr.appendChild(tdEvent);
+
+    // 4. Tokens (In/Out)
+    const tdTokens = document.createElement("td");
+    if (typeof entry.tokens_in === "number" || typeof entry.tokens_out === "number") {
+      tdTokens.textContent = `${entry.tokens_in ?? "—"}/${entry.tokens_out ?? "—"}`;
+    } else {
+      tdTokens.className = "text-muted";
+      tdTokens.textContent = "-";
+    }
+    tr.appendChild(tdTokens);
+
+    // 5. Latency ms
+    const tdLatency = document.createElement("td");
+    if (typeof entry.ms === "number") {
+      tdLatency.textContent = `${entry.ms}`;
+    } else {
+      tdLatency.className = "text-muted";
+      tdLatency.textContent = "-";
+    }
+    tr.appendChild(tdLatency);
+
+    logTableBodyEl.appendChild(tr);
+
   }
 
   // Initialization

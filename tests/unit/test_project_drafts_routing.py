@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select, text, update
 
-from app.core.security import CurrentUser
 from app.db.models import ChatSession
 
 
@@ -16,7 +15,7 @@ async def test_trusted_new_session_enrollment_bootstraps_only_enabled_uc5(
     from pydantic_ai.models.test import TestModel
 
     from app.core.config import get_settings
-    from app.db.models import ProjectDraft, UC5RequirementSession
+    from app.db.models import ProjectDraft
     from app.features.chat.intent_router import ChatIntent, IntentDecision, RoutingResult
     from app.features.project_drafts.agent import draft_agent
 
@@ -38,7 +37,10 @@ async def test_trusted_new_session_enrollment_bootstraps_only_enabled_uc5(
     assert rows[0].uc5_generation == (2 if enabled else None)
     assert rows[0].uc5_binding == ("project_draft_v2" if enabled else None)
     assert len((await test_db.scalars(select(ProjectDraft))).all()) == int(enabled)
-    assert not (await test_db.scalars(select(UC5RequirementSession))).all()
+    assert (
+        "uc5_requirement_sessions"
+        not in __import__("app.db.models", fromlist=["Base"]).Base.metadata.tables
+    )
     if enabled:
         assert "COLLECTING" in response.text and "not available" not in response.text.lower()
     else:
@@ -78,7 +80,7 @@ async def test_supplied_unmarked_session_cannot_retrofit_from_client_or_model(
 
 async def test_resolver_matrix_and_owner_order_on_real_db(test_db):
     from app.core.errors import AppError
-    from app.db.models import ProjectDraft, UC5RequirementSession
+    from app.db.models import ProjectDraft
     from app.features.project_drafts.routing import SessionWorkflowResolver, WorkflowKind
     from app.features.project_drafts.schemas import DraftState
 
@@ -108,12 +110,10 @@ async def test_resolver_matrix_and_owner_order_on_real_db(test_db):
                 state=state.model_dump(mode="json"),
             )
         )
+    from tests.legacy_metadata import seed_legacy_metadata
+
     for session in ("v1", "mixed"):
-        test_db.add(
-            UC5RequirementSession(
-                session_id=session, user_id="owner", state={"opaque": "legacy"}, revision=1
-            )
-        )
+        await seed_legacy_metadata(test_db, session, "owner")
     await test_db.commit()
     resolver = SessionWorkflowResolver(test_db, "owner")
     for session, want in [
@@ -154,22 +154,6 @@ async def test_foreign_or_conflicting_session_cannot_replay_cached_success(
         assert "404" in response.text or "CHAT_SESSION_NOT_FOUND" in response.text
 
 
-async def test_legacy_initialize_rejects_no_row_and_marked_session(test_db):
-    from app.db.repositories.project_requirements import UC5AccessDenied
-    from app.features.project_requirements.service import UC5Service
-
-    test_db.add_all(
-        [
-            ChatSession(id="old", user_id="owner", title="Old"),
-            ChatSession(id="eligible", user_id="owner", title="New", uc5_generation=2),
-        ]
-    )
-    await test_db.commit()
-    for session in ("old", "eligible"):
-        with pytest.raises(UC5AccessDenied):
-            await UC5Service(test_db, CurrentUser(user_id="owner", role="USER")).initialize(session)
-
-
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     "invalid", ["orphan", "mixed", "unknown_marker", "wrong_schema", "unbound_row"]
@@ -177,7 +161,7 @@ async def test_legacy_initialize_rejects_no_row_and_marked_session(test_db):
 async def test_conflicting_metadata_blocks_cached_success_before_delivery(
     client, test_db, mock_user, stream, invalid
 ):
-    from app.db.models import ProjectDraft, UC5RequirementSession
+    from app.db.models import ProjectDraft
     from app.db.repositories.chat import ChatRepository
     from app.features.project_drafts.schemas import DraftState
 
@@ -213,11 +197,9 @@ async def test_conflicting_metadata_blocks_cached_success_before_delivery(
             )
         )
     if invalid == "mixed":
-        test_db.add(
-            UC5RequirementSession(
-                session_id="corrupt", user_id=mock_user.user_id, state={}, revision=1
-            )
-        )
+        from tests.legacy_metadata import seed_legacy_metadata
+
+        await seed_legacy_metadata(test_db, "corrupt", mock_user.user_id)
     await test_db.commit()
     if invalid == "unbound_row":
         await test_db.execute(update(ChatSession).values(uc5_binding=None))
@@ -277,7 +259,6 @@ async def test_bound_v2_rejects_generic_cache_without_authoritative_draft_receip
         raise AssertionError("No classifier or legacy Agent for bound V2")
 
     monkeypatch.setattr("app.features.chat.service.classify_intent", forbidden)
-    monkeypatch.setattr("app.features.chat.service.UC5Orchestrator.handle", forbidden)
     monkeypatch.setattr("app.features.project_drafts.orchestrator.draft_agent.run", forbidden)
     response = await client.post(
         f"/ai/chat/messages?stream={str(stream).lower()}",

@@ -12,11 +12,6 @@ import yaml
 from pydantic import BaseModel
 
 ALLOWED_TOOLS = {"search_more", "search_filter_projects", "get_project_detail"}
-VERSIONED_CONTRACT_SKILLS = {
-    "analyze-project-requirements",
-    "design-clarification-questions",
-    "build-project-specification",
-}
 
 
 class SkillValidationError(Exception):
@@ -63,26 +58,6 @@ def _resolve_model(model_str: str) -> type[BaseModel]:
     if not isinstance(cls, type) or not issubclass(cls, BaseModel):
         raise TypeError(f"{model_str} is not a Pydantic BaseModel")
     return cls
-
-
-def _validate_uc5_example_pair(
-    name: str,
-    input_data: BaseModel,
-    result: BaseModel,
-) -> None:
-    """Run the UC5 cross-input rules after each side passes its own schema."""
-    from app.skill_schemas.project_requirements import (
-        validate_clarification_result,
-        validate_requirement_analysis_result,
-        validate_specification_builder_result,
-    )
-
-    validators = {
-        "analyze-project-requirements": validate_requirement_analysis_result,
-        "design-clarification-questions": validate_clarification_result,
-        "build-project-specification": validate_specification_builder_result,
-    }
-    validators[name](input_data, result)
 
 
 def assemble_skill_prompt(
@@ -218,11 +193,10 @@ def validate_skills_directory(skills_dir: Path) -> list[str]:
 
         version = fm.get("version")
         input_str = fm.get("input")
-        input_cls = None
         versioned_contract = bool(version)
         if input_str:
             try:
-                input_cls = _resolve_model(input_str)
+                _resolve_model(input_str)
             except Exception as e:
                 errors.append(f"Input model '{input_str}' in {sf} cannot be imported: {e}")
         if versioned_contract:
@@ -279,53 +253,7 @@ def validate_skills_directory(skills_dir: Path) -> list[str]:
         if versioned_contract and not (has_input_examples and has_output_examples):
             errors.append(f"Versioned skill {sf} must include input and output examples")
 
-        if versioned_contract and name in VERSIONED_CONTRACT_SKILLS:
-            expected_scenarios = {"normal", "incomplete", "ambiguous"}
-            input_files = (
-                {
-                    path.name.removesuffix(".input.json"): path
-                    for path in examples_dir.glob("*.input.json")
-                }
-                if examples_dir.exists()
-                else {}
-            )
-            output_files = (
-                {
-                    path.name.removesuffix(".output.json"): path
-                    for path in examples_dir.glob("*.output.json")
-                }
-                if examples_dir.exists()
-                else {}
-            )
-            for unexpected in sorted(set(input_files) - expected_scenarios):
-                errors.append(f"Unexpected structured input example '{unexpected}' in {sf}")
-            for unexpected in sorted(set(output_files) - expected_scenarios):
-                errors.append(f"Unexpected output example '{unexpected}' in {sf}")
-            if examples_dir.exists() and list(examples_dir.glob("*.input.md")):
-                errors.append(f"UC5 examples in {sf} must use structured .input.json files")
-            for scenario in sorted(expected_scenarios):
-                input_file = input_files.get(scenario)
-                output_file = output_files.get(scenario)
-                if input_file is None:
-                    errors.append(f"Missing structured {scenario} input example in {sf}")
-                if output_file is None:
-                    errors.append(f"Missing {scenario} output example in {sf}")
-                if (
-                    input_file is None
-                    or output_file is None
-                    or input_cls is None
-                    or out_cls is None
-                ):
-                    continue
-                try:
-                    input_json = json.loads(input_file.read_text(encoding="utf-8"))
-                    output_json = json.loads(output_file.read_text(encoding="utf-8"))
-                    input_data = input_cls.model_validate(input_json)
-                    result = out_cls.model_validate(output_json)
-                    _validate_uc5_example_pair(name, input_data, result)
-                except Exception as e:
-                    errors.append(f"Example pair {scenario} in {sf} failed validation: {e}")
-        elif out_cls and examples_dir.exists() and examples_dir.is_dir():
+        if out_cls and examples_dir.exists() and examples_dir.is_dir():
             for out_file in examples_dir.glob("*.output.json"):
                 try:
                     ex_data = json.loads(out_file.read_text(encoding="utf-8"))

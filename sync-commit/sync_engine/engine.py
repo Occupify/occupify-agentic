@@ -870,6 +870,9 @@ class SyncEngine:
             author_date=author_date,
             commit_message=commit_message,
             co_authors=co_authors,
+            source_dir=self.source_dir,
+            source_commit_sha=record.merge_commit_sha,
+            changed_files=record.changed_files,
         )
 
         if not success:

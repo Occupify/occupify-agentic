@@ -307,66 +307,6 @@ class TaskCheckpoint(Base):
     )
 
 
-class UC5RequirementSession(Base):
-    """One authoritative requirement workflow per existing chat session."""
-
-    __tablename__ = "uc5_requirement_sessions"
-
-    session_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("chat_sessions.id", ondelete="CASCADE"), primary_key=True
-    )
-    user_id: Mapped[str] = mapped_column(String(100), nullable=False)
-    state: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    created_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
-
-
-class UC5RequirementChange(Base):
-    """Append-only accepted business operations, separate from chat messages."""
-
-    __tablename__ = "uc5_requirement_changes"
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    session_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("uc5_requirement_sessions.session_id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    revision: Mapped[int] = mapped_column(Integer, nullable=False)
-    operation: Mapped[str] = mapped_column(String(50), nullable=False)
-    field_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    actor_type: Mapped[str] = mapped_column(String(20), nullable=False)
-    actor_id: Mapped[str] = mapped_column(String(100), nullable=False)
-    old_value: Mapped[Any] = mapped_column(JSON, nullable=True)
-    new_value: Mapped[Any] = mapped_column(JSON, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
-
-    __table_args__ = (Index("ix_uc5_changes_session_revision", "session_id", "revision"),)
-
-
-class UC5SpecificationVersion(Base):
-    """Immutable snapshot. Approval is recorded in state and business history."""
-
-    __tablename__ = "uc5_specification_versions"
-
-    session_id: Mapped[str] = mapped_column(
-        String(36),
-        ForeignKey("uc5_requirement_sessions.session_id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    version: Mapped[int] = mapped_column(Integer, primary_key=True)
-    specification: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
-
-
-@event.listens_for(UC5SpecificationVersion, "before_update")
-@event.listens_for(UC5RequirementChange, "before_update")
-def _reject_uc5_history_update(mapper: Any, connection: Any, target: Any) -> None:
-    raise ValueError("UC5 review snapshots and business history are immutable")
-
-
 class ProjectDraft(Base):
     __tablename__ = "project_drafts"
 
@@ -461,3 +401,33 @@ def _reject_marker_retrofit(mapper: Any, connection: Any, target: ChatSession) -
     attrs = inspect(target).attrs
     if attrs.uc5_generation.history.has_changes() or attrs.uc5_binding.history.has_changes():
         raise ValueError("Enrollment is INSERT-only; binding requires the owned CAS repository")
+
+
+class CvImprovementSession(Base):
+    __tablename__ = "cv_improvement_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    chat_session_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="INIT")
+    # INIT -> ANALYZING -> WAITING_USER_REVIEW -> REVISING -> PDF_GENERATED -> COMPLETED (or CANCELLED)
+    original_cv_text: Mapped[str] = mapped_column(Text, nullable=False)
+    target_jd_text: Mapped[str] = mapped_column(Text, nullable=False)
+    proposals: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    user_decisions: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    revised_resume_data: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    pdf_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+    __table_args__ = (Index("ix_cv_improvement_sessions_user_updated", "user_id", "updated_at"),)
+
+    @property
+    def step(self) -> str:
+        return self.status
+
+    @step.setter
+    def step(self, value: str) -> None:
+        self.status = value

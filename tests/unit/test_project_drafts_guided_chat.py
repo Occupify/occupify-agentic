@@ -624,7 +624,7 @@ async def test_identical_noop_does_not_hide_conflicting_update_same_field(
 async def test_synthetic_trace_links_understanding_validation_and_committed_state(
     test_db, mock_user, monkeypatch
 ):
-    from app.features.project_requirements.diagnostics import synthetic_evidence
+    from app.features.project_drafts.diagnostics import synthetic_evidence
 
     await seed(test_db, mock_user, monkeypatch)
     evidence = []

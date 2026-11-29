@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.agents.runner import AgentRunOutput, AgentStreamDelta, AgentStreamDone, AgentStreamMeta
-from app.db.models import ChatMessage, ChatSession, ProjectDraft, UC5RequirementSession
+from app.db.models import Base, ChatMessage, ChatSession, ProjectDraft
 from app.db.repositories.chat import ChatRepository
 from app.features.chat.intent_router import IntentDecision, RoutingResult
 
@@ -69,9 +69,6 @@ async def eligible(test_db, mock_user, monkeypatch):
         yield AgentStreamDelta(FAKE_GENERAL)
         yield AgentStreamDone(FAKE_GENERAL, [], [], 2, 3, 1, "synthetic-run", "scripted")
 
-    async def legacy(*args, **kwargs):
-        raise AssertionError("An eligible session must never invoke legacy SRS")
-
     async def pdf(content, **kwargs):
         counts["pdf"].append(content)
         return SimpleNamespace(text="Synthetic document", removed={})
@@ -79,7 +76,6 @@ async def eligible(test_db, mock_user, monkeypatch):
     monkeypatch.setattr("app.features.chat.service.classify_intent", classify)
     monkeypatch.setattr("app.features.chat.service.run_agent", run)
     monkeypatch.setattr("app.features.chat.service.stream_agent", stream)
-    monkeypatch.setattr("app.features.chat.service.UC5Orchestrator.handle", legacy)
     monkeypatch.setattr("app.features.chat.service.prepare_cv_text", pdf)
     monkeypatch.setattr("app.features.chat.service.validate_pdf_bytes", lambda *args: 1)
     return counts
@@ -110,7 +106,7 @@ async def test_eligible_legacy_cache_cannot_substitute_fake_general_for_new_uc5_
     assert eligible["model"] == eligible["route"] == 0
     assert await test_db.scalar(select(func.count()).select_from(ChatMessage)) == 2
     assert await test_db.scalar(select(func.count()).select_from(ProjectDraft)) == 0
-    assert await test_db.scalar(select(func.count()).select_from(UC5RequirementSession)) == 0
+    assert "uc5_requirement_sessions" not in Base.metadata.tables
 
 
 @pytest.mark.parametrize(
@@ -390,35 +386,6 @@ async def test_duplicate_stored_client_identity_is_ambiguous_not_a_cached_succes
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_owned_existing_v1_replays_its_id_only_pair(
-    client, test_db, mock_user, eligible, monkeypatch, stream
-):
-    from evals.uc5.legacy_fixture import seed_historical_v1
-
-    test_db.add(ChatSession(id="v1-cache", user_id=mock_user.user_id, title="Historical V1"))
-    await test_db.commit()
-    await seed_historical_v1(test_db, mock_user, "v1-cache")
-    legacy_calls = []
-
-    async def legacy(*args, **kwargs):
-        legacy_calls.append(1)
-        return "Historical V1 scripted response"
-
-    monkeypatch.setattr("app.features.chat.service.UC5Orchestrator.handle", legacy)
-    body = {"sessionId": "v1-cache", "clientMessageId": "v1", "message": "Continue"}
-    first = await client.post("/ai/chat/messages", data=body)
-    assert first.status_code == 200
-    replay = await client.post(f"/ai/chat/messages?stream={str(stream).lower()}", data=body)
-    assert replay.status_code == 200
-    assert message_id(replay, stream) == message_id(first, False)
-    assert "Historical V1 scripted response" in replay.text
-    assert len(legacy_calls) == 1
-    assert eligible["model"] == eligible["route"] == 0
-    user_message = await test_db.scalar(select(ChatMessage).where(ChatMessage.role == "user"))
-    assert user_message.request_identity is None
-
-
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("enrollment", [False, True])
 @pytest.mark.parametrize(
     "old_input,old_reply",
@@ -526,42 +493,6 @@ async def test_default_off_new_general_cache_keeps_base_contract(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_existing_v1_old_cache_replays_without_metadata_or_body_revalidation(
-    client, test_db, mock_user, eligible, monkeypatch, stream
-):
-    from app.core.config import get_settings
-    from evals.uc5.legacy_fixture import seed_historical_v1
-
-    monkeypatch.setattr(get_settings(), "UC5_V2_ENROLLMENT_ENABLED", False)
-    test_db.add(ChatSession(id="v1-old-cache", user_id=mock_user.user_id, title="Old V1"))
-    await test_db.commit()
-    await seed_historical_v1(test_db, mock_user, "v1-old-cache")
-    _, assistant = await ChatRepository(test_db).save_turn(
-        "v1-old-cache",
-        mock_user.user_id,
-        "Continue",
-        "Previous V1 response",
-        [],
-        [],
-        client_message_id="old-v1",
-    )
-    response = await client.post(
-        f"/ai/chat/messages?stream={str(stream).lower()}",
-        data={
-            "sessionId": "v1-old-cache",
-            "clientMessageId": "old-v1",
-            "message": "Duplicate call",
-        },
-    )
-    assert response.status_code == 200
-    assert message_id(response, stream) == assistant.id
-    assert "Previous V1 response" in response.text
-    assert eligible["model"] == eligible["route"] == 0
-    assert (await test_db.get(UC5RequirementSession, "v1-old-cache")).revision == 1
-    assert await test_db.scalar(select(func.count()).select_from(ChatMessage)) == 2
-
-
-@pytest.mark.parametrize("stream", [False, True])
 async def test_persisted_eligible_marker_keeps_strict_guard_when_flag_is_off(
     client, test_db, eligible, monkeypatch, stream
 ):
@@ -592,7 +523,7 @@ async def test_owner_role_and_marker_guards_precede_cached_message_reads(
     from sqlalchemy import event
 
     from app.features.project_drafts.schemas import DraftState
-    from evals.uc5.legacy_fixture import seed_historical_v1
+    from tests.legacy_metadata import seed_legacy_metadata
 
     owner = "foreign-owner" if invalid == "foreign" else mock_user.user_id
     bound = invalid in {"marker_conflict", "v2_role"}
@@ -607,7 +538,7 @@ async def test_owner_role_and_marker_guards_precede_cached_message_reads(
     )
     await test_db.commit()
     if invalid == "v1_role":
-        await seed_historical_v1(test_db, mock_user, "guard-cache")
+        await seed_legacy_metadata(test_db, "guard-cache", mock_user.user_id)
     if invalid == "v2_role":
         state = DraftState.new("guard-draft", "guard-cache", owner)
         test_db.add(

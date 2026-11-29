@@ -42,7 +42,6 @@ from app.core.security import CurrentUser
 from app.db.models import ChatMessage
 from app.db.repositories.chat import ChatRepository
 from app.db.repositories.documents import DocumentRepository
-from app.db.repositories.project_requirements import UC5ConcurrentUpdate
 from app.documents.cv_text import prepare_cv_text
 from app.documents.extract import validate_pdf_bytes
 from app.features.chat.agent import chat_agent
@@ -60,28 +59,17 @@ from app.features.chat.schemas import (
     TokenUsage,
 )
 from app.features.project_drafts.orchestrator import DraftChatResult, ProjectDraftOrchestrator
-from app.features.project_drafts.routing import DraftConflict, SessionWorkflowResolver, WorkflowKind
+from app.features.project_drafts.routing import (
+    DraftConflict,
+    LegacyWorkflowRetired,
+    SessionWorkflowResolver,
+    WorkflowKind,
+)
 from app.features.project_drafts.trace import new_trace, trace_scope
-from app.features.project_requirements.orchestrator import UC5Orchestrator
 from app.memory.service import MemoryService
 from app.privacy.gate import clean
 from app.state.compactor import ContextCompactor
 from app.state.task_progress import TaskProgressManager
-
-
-def _log_uc5_persistence(event: str, deps: AgentDeps, **fields: Any) -> None:
-    with log_context(
-        trace_id=deps.run_id,
-        correlation_id=deps.run_id,
-        run_id=deps.run_id,
-        case_id=deps.case_id,
-        case_run_id=deps.case_run_id,
-        parent_run_id=None,
-        use_case="uc5",
-        user_id=None,
-        session_id=None,
-    ):
-        log_step(event, correlation_id=deps.run_id, run_id=deps.run_id, **fields)
 
 
 class AgentStreamProgress:
@@ -201,7 +189,9 @@ class ChatService:
         )
         if cached is None:
             return None
-        if kind in {WorkflowKind.UNMARKED, WorkflowKind.LEGACY}:
+        if kind == WorkflowKind.LEGACY:
+            raise LegacyWorkflowRetired()
+        if kind == WorkflowKind.UNMARKED:
             # Preserve pre-V2 ID-only replay, including old records without
             # metadata and retries whose body differs. Never infer V2 scope from
             # a record's metadata. Pair lookup remains owner/role/seq bound.
@@ -396,29 +386,17 @@ class ChatService:
                             "failed", phase="orchestrator_entry", error_type=type(exc).__name__
                         )
                     raise
-            if kind != WorkflowKind.LEGACY:
-                if kind == WorkflowKind.UNMARKED and self.settings.UC5_V2_ENROLLMENT_ENABLED:
-                    return (
-                        "Please start a new chat to use Project Draft V2. This historical session cannot be upgraded.",
-                        "uc5-v2-unavailable",
-                    )
-                # M2 has no Agent V2. Eligibility is not a saved Draft or success.
+            if kind == WorkflowKind.LEGACY:
+                raise LegacyWorkflowRetired()
+            if kind == WorkflowKind.UNMARKED and self.settings.UC5_V2_ENROLLMENT_ENABLED:
                 return (
-                    "Project Draft V2 is not available yet. This turn saved no new Draft facts; existing data is preserved.",
+                    "Please start a new chat to use Project Draft V2. This historical session cannot be upgraded.",
                     "uc5-v2-unavailable",
                 )
-            try:
-                deps.run_id = deps.run_id or str(uuid.uuid4())
-                orchestrator = UC5Orchestrator(self.db, deps.user, deps.session_id)
-                orchestrator.deps = deps
-                reply = await orchestrator.handle(message)
-            except UC5ConcurrentUpdate as exc:
-                raise AppError(
-                    409,
-                    "The project requirements changed while this message was being processed. Reload the session and send your choice again.",
-                    "UC5_STALE_REVISION",
-                ) from exc
-            return reply, "uc5-agent"
+            return (
+                "Project Draft V2 is not available yet. This turn saved no new Draft facts; existing data is preserved.",
+                "uc5-v2-unavailable",
+            )
         return None
 
     async def _prepare_turn(
@@ -699,44 +677,26 @@ class ChatService:
                 )
             if direct_reply is not None:
                 final_reply, model = direct_reply
-                message_run_id = deps.run_id if model == "uc5-agent" else str(uuid.uuid4())
-                try:
-                    user_msg, asst_msg = await self.chat_repo.save_turn(
-                        session_id=active_session_id,
-                        user_id=user.user_id,
-                        user_display_text=message,
-                        assistant_display_text=final_reply,
-                        user_model_messages=ModelMessagesTypeAdapter.dump_python(
-                            [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
-                        ),
-                        assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
-                            [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
-                        ),
-                        attachments=persisted_attachments,
-                        client_message_id=client_message_id,
-                        run_id=message_run_id,
-                        tokens_in=deps.pipeline_tokens_in,
-                        tokens_out=deps.pipeline_tokens_out,
-                        status="complete",
-                        request_identity=cache_metadata(digest, route.decision.intent, model),
-                    )
-                except Exception as exc:
-                    if model == "uc5-agent":
-                        _log_uc5_persistence(
-                            "uc5.chat_message.persistence_failed",
-                            deps,
-                            error_type=type(exc).__name__,
-                        )
-                        raise ChatPersistenceError() from exc
-                    raise
-                if model == "uc5-agent":
-                    _log_uc5_persistence(
-                        "uc5.chat_message.persisted",
-                        deps,
-                        messages=2,
-                        tokens_in=deps.pipeline_tokens_in,
-                        tokens_out=deps.pipeline_tokens_out,
-                    )
+                message_run_id = str(uuid.uuid4())
+                user_msg, asst_msg = await self.chat_repo.save_turn(
+                    session_id=active_session_id,
+                    user_id=user.user_id,
+                    user_display_text=message,
+                    assistant_display_text=final_reply,
+                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                    ),
+                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                    ),
+                    attachments=persisted_attachments,
+                    client_message_id=client_message_id,
+                    run_id=message_run_id,
+                    tokens_in=deps.pipeline_tokens_in,
+                    tokens_out=deps.pipeline_tokens_out,
+                    status="complete",
+                    request_identity=cache_metadata(digest, route.decision.intent, model),
+                )
                 return ChatReplyData(
                     sessionId=active_session_id,
                     newSession=new_session,
@@ -898,45 +858,27 @@ class ChatService:
                 return
             if direct_reply is not None:
                 final_reply, model = direct_reply
-                message_run_id = deps.run_id if model == "uc5-agent" else str(uuid.uuid4())
-                try:
-                    await self.chat_repo.save_turn(
-                        session_id=active_session_id,
-                        user_id=user.user_id,
-                        user_display_text=message,
-                        assistant_display_text=final_reply,
-                        user_model_messages=ModelMessagesTypeAdapter.dump_python(
-                            [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
-                        ),
-                        assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
-                            [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
-                        ),
-                        attachments=persisted_attachments,
-                        client_message_id=client_message_id,
-                        run_id=message_run_id,
-                        tokens_in=deps.pipeline_tokens_in,
-                        tokens_out=deps.pipeline_tokens_out,
-                        status="complete",
-                        request_identity=cache_metadata(digest, route.decision.intent, model),
-                        asst_message_id=turn_message_id,
-                    )
-                except Exception as exc:
-                    if model == "uc5-agent":
-                        _log_uc5_persistence(
-                            "uc5.chat_message.persistence_failed",
-                            deps,
-                            error_type=type(exc).__name__,
-                        )
-                        raise ChatPersistenceError() from exc
-                    raise
-                if model == "uc5-agent":
-                    _log_uc5_persistence(
-                        "uc5.chat_message.persisted",
-                        deps,
-                        messages=2,
-                        tokens_in=deps.pipeline_tokens_in,
-                        tokens_out=deps.pipeline_tokens_out,
-                    )
+                message_run_id = str(uuid.uuid4())
+                await self.chat_repo.save_turn(
+                    session_id=active_session_id,
+                    user_id=user.user_id,
+                    user_display_text=message,
+                    assistant_display_text=final_reply,
+                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                    ),
+                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                    ),
+                    attachments=persisted_attachments,
+                    client_message_id=client_message_id,
+                    run_id=message_run_id,
+                    tokens_in=deps.pipeline_tokens_in,
+                    tokens_out=deps.pipeline_tokens_out,
+                    status="complete",
+                    request_identity=cache_metadata(digest, route.decision.intent, model),
+                    asst_message_id=turn_message_id,
+                )
                 yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': turn_message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"
                 yield f"event: delta\ndata: {json.dumps({'text': final_reply})}\n\n"
                 yield f"event: done\ndata: {json.dumps({'model': model, 'usage': {'tokensIn': deps.pipeline_tokens_in, 'tokensOut': deps.pipeline_tokens_out}})}\n\n"
@@ -951,6 +893,10 @@ class ChatService:
                         use_case="chat",
                         history=history,
                     ):
+                        if isinstance(item, AgentStreamDelta) and deps.job_match_block:
+                            # Suppress post-tool LLM text at yield time so it cannot emit
+                            # duplicate/invented job lists above the deterministic job_match_block.
+                            continue
                         await queue.put(item)
                 except Exception as exc:
                     log_step(
@@ -1002,10 +948,9 @@ class ChatService:
                     if deps.job_match_block:
                         full_output_chunks.append(deps.job_match_block)
                         yield f"event: delta\ndata: {json.dumps({'text': deps.job_match_block})}\n\n"
-
-                    final_assistant_text = item.output
-                    if deps.job_match_block:
-                        final_assistant_text += deps.job_match_block
+                        final_assistant_text = "".join(full_output_chunks)
+                    else:
+                        final_assistant_text = item.output
 
                     tokens_in = item.tokens_in + deps.pipeline_tokens_in
                     tokens_out = item.tokens_out + deps.pipeline_tokens_out

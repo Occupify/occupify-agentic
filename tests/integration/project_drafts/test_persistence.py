@@ -42,7 +42,6 @@ async def draft_maker(request, tmp_path, monkeypatch):
         "chat_sessions",
         "chat_messages",
         "task_checkpoints",
-        "uc5_requirement_sessions",
         "project_drafts",
         "project_draft_changes",
         "project_draft_previews",

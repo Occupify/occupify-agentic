@@ -15,16 +15,18 @@
     "uc5.tool.started": "Bắt đầu công cụ", "uc5.tool.completed": "Công cụ đã trả kết quả",
   };
   // Intentionally no message/exception/arguments/prompt/headers/env/user_id/raw output.
-  const STRINGS = ["ts", "event", "level", "session_id", "run_id", "correlation_id", "trace_id", "parent_run_id", "use_case", "agent_role", "mode", "operation", "error_type", "error_code", "tool_name", "trace_event", "trace_status", "capture_status"];
-  const NUMBERS = ["tokens_in", "tokens_out", "tokens_reasoning", "tokens_total", "requests", "request_limit", "latency_ms", "ms", "revision_before", "revision_after", "committed_revision", "change_count", "issue_count", "messages", "status_code", "trace_seq"];
+  const STRINGS = ["ts", "event", "level", "session_id", "run_id", "correlation_id", "trace_id", "parent_run_id", "use_case", "agent_role", "mode", "operation", "error_type", "error_code", "tool_name", "trace_event", "trace_status", "capture_status", "model", "lang", "target_agent", "stop_reason", "outcome", "project_id", "routing_key", "role", "target_name"];
+  const NUMBERS = ["tokens_in", "tokens_out", "tokens_reasoning", "tokens_total", "requests", "request_limit", "latency_ms", "ms", "revision_before", "revision_after", "committed_revision", "change_count", "issue_count", "messages", "status_code", "trace_seq", "ranked_n", "rejected_hallucinations", "skills_n", "projects_n", "classified_n", "filtered_n", "explained_n", "jobs_n"];
   function safeEntry(raw) {
     const entry = {};
     for (const key of STRINGS) if (typeof raw[key] === "string") entry[key] = raw[key];
     for (const key of NUMBERS) if (typeof raw[key] === "number" && Number.isFinite(raw[key])) entry[key] = raw[key];
+    if (typeof raw.reranker_available === "boolean") entry.reranker_available = raw.reranker_available;
+    if (Array.isArray(raw.targets)) entry.targets = raw.targets.filter(v => typeof v === "string").slice(0, 16);
     return entry;
   }
 
-  function createViewer({ doc, feed, status, scroller, fetchImpl = root.fetch.bind(root), EventSourceImpl = root.EventSource, onEntries = () => {}, getHeaders = () => ({}) }) {
+  function createViewer({ doc, feed, status, scroller, fetchImpl = root.fetch.bind(root), EventSourceImpl = root.EventSource, onEntries = () => {}, renderEntry = () => null, getHeaders = () => ({}) }) {
     let session = null, enabled = true, paused = false, open = true, disposed = false;
     let source = null, pending = null, epoch = 0, requestId = 0;
     let entries = new Map(), rows = new Map(), suppressed = new Set();
@@ -164,7 +166,7 @@
         for (const [key, entry] of entries) {
           if(entry.event==="uc5_v2.trace.event" && entry.run_id) continue;
           let node = rows.get(key);
-          if (!node) { node = row(entry); rows.set(key, node); }
+          if (!node) { node = renderEntry(entry) || row(entry); rows.set(key, node); }
           if (feed.children[index] !== node) feed.insertBefore(node, feed.children[index] || null);
           index++;
         }

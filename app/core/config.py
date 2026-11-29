@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,8 +25,6 @@ class Settings(BaseSettings):
     GLM_TIMEOUT_S: int = 120
     GLM_MAX_REQUESTS_PER_RUN: int = 10
 
-    UC5_MAX_REQUESTS_PER_TURN: int = Field(default=8, ge=1)
-    UC5_MAX_TOOL_CALLS_PER_TURN: int = Field(default=20, ge=1)
     # Server-only enrollment. Keep OFF through M2 audit/integration gates.
     UC5_V2_ENROLLMENT_ENABLED: bool = False
 
@@ -41,6 +39,18 @@ class Settings(BaseSettings):
     PDF_MAX_PAGES: int = 20
     PDF_EXTRACTOR: str = "doctr"
     OCR_LANGS: str = "vie,eng"
+
+    # File Storage
+    CV_GENERATOR_ENABLED: bool = False
+    CV_GENERATOR_TIMEOUT_S: int = Field(default=90, ge=45, le=240)
+    CV_GENERATOR_LINK_TTL_S: int = Field(default=86400, ge=60, le=604800)
+    CV_COMPILER_URL: str = "http://cv-compiler:8190"
+    S3_ACCESS_KEY: str = ""
+    S3_SECRET_KEY: SecretStr = SecretStr("")
+    S3_ENDPOINT: str = ""
+    OCI_REGION: str = ""
+    OCI_NAMESPACE: str = ""
+    OCI_BUCKET: str = ""
 
     # Database
     DATABASE_URL: str = (
@@ -69,6 +79,7 @@ class Settings(BaseSettings):
     JOB_MATCH_MAX_INPUT_TOKENS: int = 2000000
     JOB_MATCH_MAX_OUTPUT_TOKENS: int = 300000
     JOB_MATCH_LLM_CONCURRENCY: int = 4
+    JOB_MATCH_MULTI_AGENT: bool = True
 
     def model_post_init(self, __context: Any) -> None:
         assert self.JOB_MATCH_TOOL_TIMEOUT_S <= 240, "JOB_MATCH_TOOL_TIMEOUT_S must be <= 240"

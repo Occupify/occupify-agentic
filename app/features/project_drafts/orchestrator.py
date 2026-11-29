@@ -36,6 +36,11 @@ from app.features.project_drafts.conversation import (
     render_reply,
 )
 from app.features.project_drafts.dates import DatePolicy
+from app.features.project_drafts.diagnostics import (
+    current_evidence,
+    model_message_evidence,
+    record_evidence,
+)
 from app.features.project_drafts.guidance import optional_offer_fields
 from app.features.project_drafts.history import prepare_history
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
@@ -50,11 +55,6 @@ from app.features.project_drafts.trace import (
     trace_scope,
 )
 from app.features.project_drafts.understanding import Understanding
-from app.features.project_requirements.diagnostics import (
-    current_evidence,
-    model_message_evidence,
-    record_evidence,
-)
 from app.llm.glm import get_model_settings
 from app.privacy.gate import clean
 

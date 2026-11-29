@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from app.agents.runner import AgentRunOutput, AgentStreamDone
 from app.core.errors import AppError, SessionNotFoundError
 from app.core.security import CurrentUser
-from app.db.models import ChatMessage, ChatSession, UC5RequirementSession
+from app.db.models import ChatMessage, ChatSession, ProjectDraft
 from app.db.repositories.chat import ChatRepository
 from app.features.chat.intent_router import (
     ChatIntent,
@@ -155,7 +155,7 @@ def routing_service(monkeypatch):
 @pytest.mark.parametrize("answer", ["Có", "yes", "Vue", "Bỏ qua", "hi"])
 async def test_existing_uc5_bypasses_classification_for_short_answers(routing_service, answer):
     service, classifier = routing_service
-    service._workflow_kind.return_value = WorkflowKind.LEGACY
+    service._workflow_kind.return_value = WorkflowKind.DRAFT
     result = await service._route_turn(CurrentUser(user_id="owner"), "session", answer, [])
     assert result.decision.intent == ChatIntent.UC5
     classifier.assert_not_awaited()
@@ -173,7 +173,7 @@ async def test_foreign_session_is_rejected_before_routing(routing_service):
 @pytest.mark.parametrize("existing", [False, True])
 async def test_classification_cannot_grant_uc5_role(routing_service, existing):
     service, classifier = routing_service
-    service._workflow_kind.return_value = WorkflowKind.LEGACY if existing else WorkflowKind.UNMARKED
+    service._workflow_kind.return_value = WorkflowKind.DRAFT if existing else WorkflowKind.UNMARKED
     classifier.return_value = RoutingResult(IntentDecision(intent=ChatIntent.UC5))
     with pytest.raises(AppError) as rejected:
         await service._route_turn(CurrentUser(user_id="admin", role="ADMIN"), "session", "idea", [])
@@ -215,8 +215,6 @@ async def test_chat_dispatches_semantic_routes_consistently(
         return SimpleNamespace(id="user"), SimpleNamespace(id="assistant")
 
     service.chat_repo.save_turn = save
-    workflow = AsyncMock(return_value="UC5 question")
-    monkeypatch.setattr("app.features.chat.service.UC5Orchestrator.handle", workflow)
     monkeypatch.setattr(
         "app.features.chat.service.TaskProgressManager.get_latest_checkpoint",
         AsyncMock(return_value=None),
@@ -271,18 +269,15 @@ async def test_chat_dispatches_semantic_routes_consistently(
     if intent == "uc5":
         assert "not available" in persisted[0]["assistant_display_text"]
         assert not regular_calls
-        workflow.assert_not_awaited()
     elif intent == "ambiguous":
         assert persisted[0]["assistant_display_text"] == question
         assert persisted[0]["user_model_messages"]
         assert persisted[0]["assistant_model_messages"]
         assert not regular_calls
-        workflow.assert_not_awaited()
     else:
         assert persisted[0]["assistant_display_text"] == "Existing agent reply"
         assert len(regular_calls) == 1
         assert regular_calls[0]["prompt"] == message
-        workflow.assert_not_awaited()
 
 
 async def test_routing_context_is_bounded_and_never_uses_client_context(routing_service):
@@ -408,7 +403,7 @@ async def test_uc2_short_answer_survives_a_new_service_instance(test_db, monkeyp
     ]
     assert len(observed) == 3
     assert replay.messageId == third.messageId
-    assert not (await test_db.execute(select(UC5RequirementSession))).scalars().all()
+    assert not (await test_db.execute(select(ProjectDraft))).scalars().all()
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -442,6 +437,4 @@ async def test_uncertain_or_invalid_routing_creates_no_uc5_state(
     else:
         result = await service.send_message(user, "Tư vấn giúp tôi")
         assert result.reply == "Bạn muốn tư vấn dự án hay CV?"
-    assert (
-        await test_db.execute(select(func.count()).select_from(UC5RequirementSession))
-    ).scalar() == 0
+    assert (await test_db.execute(select(func.count()).select_from(ProjectDraft))).scalar() == 0

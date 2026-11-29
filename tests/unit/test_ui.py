@@ -15,9 +15,12 @@ async def test_ui_serves_page_and_assets(client):
 
     res_js = await client.get("/ui/app.js")
     assert res_js.status_code == 200
+    assert "multi_agent.coordinator." in res_js.text
+    assert "job_sync." in res_js.text
 
     res_css = await client.get("/ui/styles.css")
     assert res_css.status_code == 200
+    assert ".trace-coordinator" in res_css.text
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,28 @@ hình, không business tools/nested skills). Backend kiểm catalogue/types/owne
 batch, commit receipt rồi persist ChatMessages trước khi trả HTTP hoặc SSE delta.
 M2 migration prerequisites vẫn giữ nguyên; M3 không thêm bảng/cột/migration.
 
+## Retirement của UC5 SRS/Specification V1
+
+Owner đã bỏ runtime SRS/Specification cũ. UC5 hiện chỉ dùng Project Draft V2;
+không còn legacy Agent/tools/nested skills, Specification builder hay route
+`/ai/chat/specifications/approve`. Không tự chuyển JSON/history V1 thành Draft.
+
+Ba ORM models/tables V1 không còn trong Base.metadata; **không DROP/migrate/xóa
+dữ liệu bảng cũ**. Resolver chỉ kiểm owner/session metadata bằng SQL read-only sau
+owned ChatSession guard, có kiểm table tồn tại để fresh DB không cần bảng V1.
+Session V1/mixed/unknown vẫn chặn bootstrap/retrofit; valid historical V1 khi gửi
+lượt mới hoặc retry cache trả `UC5_V1_RETIRED` (HTTP410/SSE error), không chạy lại
+SRS hay phát success cũ. GET lịch sử chat vẫn owner-bound và nguyên văn. General/
+UC2/UC4 UNMARKED cache giữ contract cũ; marker V2 phải do server INSERT.
+
+Synthetic evidence helpers chuyển sang `project_drafts/diagnostics.py`, giữ
+case/run correlation và attestation/redaction policy; không bật bằng HTTP/model.
+Archived #72 artifacts/runner/tests V1 được giữ như lịch sử, không còn runtime
+supported; unit collection loại riêng các module archive, không gọi eval. Rollback
+binary phải xét JSON M3/M4 compatibility như phần dưới, không tái bật V1 pipeline.
+Patch retirement không stage/commit hoặc finish merge đang thuộc Owner; không
+producer/Core integration (bước riêng sau Auditor review), không restart/enrollment.
+
 ## Contract hiện tại
 
 - Understanding contract v2: mode collect/select/clarify/advice/explain/progress/preview,
@@ -54,12 +76,13 @@ M2 migration prerequisites vẫn giữ nguyên; M3 không thêm bảng/cột/mig
 - Commit state, output completion, ChatMessage persistence và receipt linking là các
   bước riêng. Lỗi chat-save trả `UC5_V2_DELIVERY_FAILED`, giữ facts đã commit; retry
   cùng identity khôi phục reply. SSE không phát success delta/done trước các bước này.
-- UNMARKED/V1 giữ route/cache cũ; ELIGIBLE giữ strict canonical cache; chỉ UC5 ở
-  ELIGIBLE có flag hoặc DRAFT đã bound vào M3. General/UC2/UC4 không tự tạo Draft.
+- UNMARKED giữ route/cache general cũ; V1 retired không còn Agent/cache execution.
+  ELIGIBLE giữ strict canonical cache; chỉ UC5 ở ELIGIBLE có flag hoặc DRAFT đã
+  bound vào V2. General/UC2/UC4 không tự tạo Draft.
   Tắt enrollment không tắt reader/handler của session đã bound.
 - D1 đã chốt 2026-11-28: business day theo `Asia/Ho_Chi_Minh`, clock injectable;
   date grammar/partial precision theo phần dưới. M4 description/preview/confirmation/export-data có ở phần cuối. Không Core
-  Project/Job, READY/CONFIRMED producer. Attachments/context chưa là nguồn facts của
+  Project/Job; READY/CONFIRMED chỉ theo backend M4. Attachments/context chưa là nguồn facts của
   understanding M3: manual checkpoint ưu tiên text-only.
 
 ## Hướng dẫn manual cho Owner/Lead (chưa thực thi)

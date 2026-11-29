@@ -25,11 +25,11 @@ from app.db.models import (
     ProjectDraft,
     ProjectDraftChange,
     ProjectDraftTurnReceipt,
-    UC5RequirementSession,
     utc_now,
 )
 from app.features.project_drafts.dates import DatePolicy
 from app.features.project_drafts.domain import DraftWorkflow
+from app.features.project_drafts.legacy import legacy_session_owner
 from app.features.project_drafts.routing import (
     DraftConflict,
     DraftUnavailable,
@@ -267,15 +267,11 @@ class ProjectDraftRepository:
             )
             if cas.rowcount != 1:
                 raise DraftConflict()
-            legacy = await self.db.scalar(
-                select(UC5RequirementSession.session_id).where(
-                    UC5RequirementSession.session_id == session_id
-                )
-            )
+            legacy_owner = await legacy_session_owner(self.db, session_id)
             draft = await self.db.scalar(
                 select(ProjectDraft.draft_id).where(ProjectDraft.session_id == session_id)
             )
-            if legacy or draft:
+            if legacy_owner is not None or draft:
                 raise DraftConflict()
             state = DraftState.new(str(uuid.uuid4()), session_id, self.user_id)
             receipt_id = str(uuid.uuid4())

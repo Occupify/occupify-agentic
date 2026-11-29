@@ -1,70 +1,20 @@
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import SessionNotFoundError
 from app.core.responses import page_response, success_response
 from app.core.security import CurrentUser, get_current_user
-from app.db.repositories.project_requirements import UC5AccessDenied, UC5ConcurrentUpdate
 from app.db.session import get_db_session
 from app.features.chat.schemas import (
     ChatMessageItem,
     ChatSessionItem,
 )
 from app.features.chat.service import ChatService
-from app.features.project_requirements.service import UC5Service
+from app.memory.service import MemoryService
+from app.state.task_progress import TaskProgressManager
 
 router = APIRouter(prefix="/ai/chat", tags=["chat"])
-
-
-class SpecificationApprovalRequest(BaseModel):
-    session_id: str = Field(min_length=1)
-    expected_revision: int = Field(ge=1)
-    specification_version: int = Field(ge=1)
-    expected_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
-@router.post("/specifications/approve")
-async def approve_specification(
-    body: SpecificationApprovalRequest,
-    user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db_session),
-):
-    if not user.user_id or user.role not in {"USER", "ROLE_USER"}:
-        from app.core.errors import AppError
-
-        raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
-    service = UC5Service(db, user)
-    try:
-        state = await service.approve(
-            body.session_id,
-            body.expected_revision,
-            body.specification_version,
-            body.expected_content_hash,
-        )
-        recovery = await service.recover(body.session_id)
-        return success_response(
-            {
-                "workflow": state.model_dump(mode="json"),
-                "approved": True,
-                "specification": recovery.specification.model_dump(mode="json")
-                if recovery.specification
-                else None,
-            }
-        )
-    except UC5AccessDenied as exc:
-        from app.core.errors import AppError
-
-        raise AppError(404, "UC5 session unavailable.", "UC5_SESSION_NOT_FOUND") from exc
-    except UC5ConcurrentUpdate as exc:
-        from app.core.errors import AppError
-
-        raise AppError(409, str(exc), "UC5_STALE_REVISION") from exc
-    except ValueError as exc:
-        from app.core.errors import AppError
-
-        raise AppError(409, str(exc), "UC5_APPROVAL_REJECTED") from exc
 
 
 @router.post("/messages")
@@ -173,3 +123,42 @@ async def delete_chat_session(
     if not deleted:
         raise SessionNotFoundError()
     return success_response({"deleted": True})
+
+
+@router.delete("/memory")
+async def clear_user_memory(
+    include_checkpoints: bool = Query(
+        True, description="Also clear task checkpoints for this user"
+    ),
+    category: str | None = Query(None, description="Optional category to delete specific fact"),
+    key: str | None = Query(None, description="Optional key to delete specific fact"),
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+):
+    mem_svc = MemoryService(db)
+    state_mgr = TaskProgressManager(db)
+
+    if category and key:
+        deleted = await mem_svc.delete_fact(user.user_id, category, key)
+        return success_response(
+            {
+                "deleted": deleted,
+                "user_id": user.user_id,
+                "category": category,
+                "key": key,
+            }
+        )
+
+    mem_count = await mem_svc.clear_user_memory(user.user_id)
+    cp_count = 0
+    if include_checkpoints:
+        cp_count = await state_mgr.clear_user_checkpoints(user.user_id)
+
+    return success_response(
+        {
+            "deleted": True,
+            "user_id": user.user_id,
+            "memory_cleared_count": mem_count,
+            "checkpoints_cleared_count": cp_count,
+        }
+    )
