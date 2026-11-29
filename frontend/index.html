@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>Occupify AI Agent Console</title>
-  <link rel="stylesheet" href="/ui/styles.css?v=20261129merge1">
+  <link rel="stylesheet" href="/ui/styles.css?v=20261129ui1">
 </head>
 <body>
   <!-- Fixed Header -->
@@ -120,7 +120,7 @@
     <aside id="log-panel" class="log-panel" lang="vi" aria-labelledby="log-panel-title">
       <div class="log-panel-header">
         <div class="log-title-row">
-          <h2 id="log-panel-title">Log xử lý UC5</h2>
+          <h2 id="log-panel-title">Activity & Logs</h2>
           <label class="log-watch-label"><input type="checkbox" id="log-watch-input" checked> Theo dõi</label>
         </div>
         <div class="panel-tab-group" role="tablist" aria-label="Chế độ xem log">
@@ -131,9 +131,8 @@
         <div class="log-controls">
           <button type="button" id="log-pause-btn" class="btn btn-xs" aria-pressed="false">Tạm dừng</button>
           <button type="button" id="log-clear-btn" class="btn btn-xs btn-outline" title="Chỉ xóa hiển thị trên thiết bị này">Xóa hiển thị</button>
-          <button type="button" id="trace-runs-btn" class="btn btn-xs btn-outline">Các lượt trace</button>
         </div>
-        <p class="log-notice">Metadata của phiên hiện tại; mở nhóm Lượt để tải input/output, validation, diff và receipt có kiểm tra owner. Không reasoning/credentials. Log tối đa1.000 dòng; detail giữ32 lượt/process, có giới hạn và mất sau restart. NOT_CAPTURED/partial nghĩa là trace chưa đầy đủ.</p>
+        <p class="log-notice">Metadata của phiên hiện tại, không chứa prompt/nội dung hội thoại. Xóa chỉ ảnh hưởng hiển thị trên thiết bị này. Bộ đệm tối đa 1.000 sự kiện; Raw Logs hiển thị tối đa 500 dòng.</p>
 
         <div id="token-stats" class="token-stats-bar" title="Token quan sát được trong bộ đệm của phiên, không phải tổng chi phí">
           <span class="stat-item">In: <strong id="stat-tokens-in">—</strong></span>
@@ -184,7 +183,7 @@
         </div>
       </div>
 
-      <!-- Safe session metadata only; full UC5 content stays in owned trace details. -->
+      <!-- Safe session metadata only; no private chat or model content is fetched here. -->
       <div id="raw-log-view" class="raw-log-container" role="region" aria-label="Raw Logs của phiên" tabindex="0" style="display: none;">
         <table class="log-table">
           <thead><tr><th>Time</th><th>Level</th><th>Event</th><th>Tokens</th><th>ms</th></tr></thead>
@@ -195,7 +194,7 @@
     </aside>
   </div>
 
-  <script src="/ui/session-logs.js?v=20261129merge1"></script>
-  <script src="/ui/app.js?v=20261129merge1"></script>
+  <script src="/ui/session-logs.js?v=20261129ui1"></script>
+  <script src="/ui/app.js?v=20261129ui1"></script>
 </body>
 </html>

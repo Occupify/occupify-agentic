@@ -2,9 +2,7 @@
 
 import hashlib
 import json
-import subprocess
 import uuid
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -96,14 +94,6 @@ async def test_success_actual_output_changes_receipt_final_and_safe_feed(
     public = json.dumps(get_recent_logs(1000, session_id=sid))
     assert "Synthetic Secret-Free" not in public and "INVALID_PERIOD" not in public
     assert trace["run_id"] in public
-    rendered = subprocess.run(
-        ["node", str(Path(__file__).resolve().parents[1] / "frontend/trace_fixture.cjs")],
-        input=json.dumps(trace),
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert rendered.returncode == 0, rendered.stderr
 
 
 async def test_retry_official_output_no_reasoning_secrets_and_cross_owner_guard(

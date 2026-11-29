@@ -1095,7 +1095,7 @@
     const byRun = new Map();
     for (const entry of entries || (sessionLogs ? sessionLogs.getEntries() : [])) {
       if (entry.session_id !== currentSessionId) continue;
-      if (entry.event !== "run.end" && entry.event !== "uc5_v2.model.completed") continue;
+      if (entry.event !== "run.end") continue;
       const key = entry.run_id || JSON.stringify(entry);
       if (!byRun.has(key) || entry.event === "run.end") byRun.set(key, entry);
     }
@@ -1115,8 +1115,7 @@
       doc: document, feed: traceFeedEl, status: logStatusEl, scroller: traceViewEl,
       onEntries(entries) { resetTokenStats(entries); renderRawLogs(entries); },
       renderEntry(entry) {
-        return !entry.event?.startsWith("uc5") && isHighSignalTraceEvent(entry)
-          ? createTraceStepElement(entry) : null;
+        return isHighSignalTraceEvent(entry) ? createTraceStepElement(entry) : null;
       },
       getHeaders,
     });
@@ -1151,7 +1150,6 @@
       sessionLogs.setPaused(isLogPaused);
     });
     logClearBtn.addEventListener("click", () => sessionLogs.clear());
-    document.getElementById("trace-runs-btn").addEventListener("click", () => sessionLogs.loadRuns());
     window.addEventListener("pagehide", event => {
       if (event.persisted) sessionLogs.setOpen(false);
       else sessionLogs.dispose();

@@ -111,7 +111,7 @@ test("actual watch/pause/clear and page lifecycle stop subscriptions without mod
   assert.ok(h.requests.every(r=>!r.options?.method));
 });
 
-test("merged Activity/Raw tabs keep UC4 badges and UC5 owned run groups on one scoped stream", async () => {
+test("Activity/Raw tabs preserve UC4 while definite UC5 data has no UI or private API fetch", async () => {
   const h=await loadUI([{id:"a",title:"A"}]), source=h.sources[0];
   const emit=e=>source.listeners.log({data:JSON.stringify({session_id:"a",ts:"2026-11-29T12:00:00Z",level:"INFO",...e})});
   emit({event:"multi_agent.coordinator.aggregated",ranked_n:7,run_id:"uc4"});
@@ -122,20 +122,27 @@ test("merged Activity/Raw tabs keep UC4 badges and UC5 owned run groups on one s
   assert.ok(feed.querySelector(".trace-coordinator"));
   assert.match(feed.textContent,/Aggregated 7 ranked items/);
   assert.match(feed.textContent,/6 skills/);
-  const group=feed.querySelector(".trace-run");assert.ok(group);
-  group.open=true;group.dispatchEvent({type:"toggle"});await tick();
-  assert.ok(h.requests.some(r=>r.url==="/ai/dev/uc5-traces/uc5?sessionId=a"&&r.options.headers["x-user-id"]));
+  assert.equal(feed.querySelector(".trace-run"),null);
+  assert.equal(h.doc.getElementById("trace-runs-btn"),null);
+  assert.ok(!h.doc.getElementById("log-panel-title").textContent.includes("UC5"));
   h.doc.getElementById("tab-raw-btn").click();
   assert.equal(h.doc.getElementById("trace-view").style.display,"none");
   assert.notEqual(h.doc.getElementById("raw-log-view").style.display,"none");
   const raw=h.doc.getElementById("log-table-body");
   assert.match(raw.textContent,/multi_agent.coordinator.aggregated/);
-  assert.match(raw.textContent,/uc5_v2.trace.event/); // Item91 hiding is NOT approved/applied.
+  assert.ok(!raw.textContent.includes("uc5_v2.trace.event"));
   assert.match(raw.textContent,/12\/—/); // Missing counters stay unknown, not fabricated zero.
   assert.equal(h.doc.getElementById("stat-tokens-out").textContent,"—");
   h.doc.getElementById("tab-trace-btn").click();
   assert.equal(h.doc.getElementById("raw-log-view").style.display,"none");
   assert.equal(h.sources.filter(s=>!s.closed).length,1);
+  emit({event:"run.end",run_id:"uc5-model",use_case:"uc5_v2",tokens_in:9000,tokens_out:9000});
+  emit({event:"generic.error",run_id:"uc5",level:"ERROR"});
+  emit({event:"custom.progress",run_id:"unclassified"});
+  assert.equal(h.doc.getElementById("stat-tokens-in").textContent,"12");
+  assert.ok(!raw.textContent.includes("generic.error"));
+  assert.match(raw.textContent,/custom.progress/); // No blanket suppression of generic metadata.
+  assert.ok(h.requests.every(r=>!r.url.includes("uc5-traces")));
   h.doc.getElementById("log-clear-btn").click();assert.equal(raw.children.length,0);
 });
 

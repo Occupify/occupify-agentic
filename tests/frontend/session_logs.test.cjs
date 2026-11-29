@@ -17,7 +17,7 @@ function setup() {
   const viewer = createViewer({ doc, feed, status, scroller, fetchImpl, EventSourceImpl: Source, getHeaders: () => ({"X-User-Id":"owner"}) });
   return { viewer, feed, status, scroller, sources, requests };
 }
-function event(session_id = "a", index = 1) { return { session_id, ts: `2026-11-28T12:00:${String(index % 60).padStart(2, "0")}.000Z`, level: "INFO", event: "uc5_v2.turn.started", run_id: `run-${index}` }; }
+function event(session_id = "a", index = 1) { return { session_id, ts: `2026-11-28T12:00:${String(index % 60).padStart(2, "0")}.000Z`, level: "INFO", event: "job_sync.project_upserted", run_id: `run-${index}` }; }
 
 test("waits for session, URL-encodes server filter, deduplicates snapshot/live and rejects foreign entries", async () => {
   const h = setup(); assert.equal(h.requests.length, 0); assert.equal(h.sources.length, 0);
@@ -89,54 +89,53 @@ test("native reconnect backfills only current session; malformed/errors do not a
   assert.equal(h.viewer.getEntries().length,1);
 });
 
-test("failed UC5 event is highlighted while retaining its actual INFO level", () => {
+test("generic failed event is highlighted while retaining its actual INFO level", () => {
   const h=setup();h.viewer.setSession("a");
-  h.sources[0].log({...event(),event:"uc5_v2.model.failed",error_type:"SyntheticError"});
+  h.sources[0].log({...event(),event:"job_sync.producer_error",error_type:"SyntheticError"});
   assert.equal(h.feed.querySelectorAll(".log-error").length,1);
   assert.ok(h.feed.textContent.includes("INFO"));
 });
 
-function traceMeta(seq=1) { return {...event(),event:"uc5_v2.trace.event",trace_seq:seq,trace_event:"step",trace_status:"observed"}; }
-test("trace groups load owner-checked details and order by actual seq, with explicit partial status", async () => {
+test("filters definite UC5 initial snapshots before display/stats, preserving nonUC5 and unclassified logs",async()=>{
   const h=setup();h.viewer.setSession("a");
-  h.sources[0].log(traceMeta(2));h.sources[0].log(traceMeta(1));h.sources[0].log(traceMeta(1));
-  const group=h.feed.querySelector(".trace-run"); assert.ok(group);
-  group.open=true;group.dispatchEvent({type:"toggle"});
-  const req=h.requests.find(r=>r.url.startsWith("/ai/dev/uc5-traces/"));assert.ok(req);
-  assert.equal(req.options.headers["X-User-Id"],"owner");assert.ok(!req.url.includes("owner"));
-  req.respond({run_id:"run-1",session_id:"a",last_seq:2,status:"failed",capture_status:"partial",events:[
-    {seq:2,event:"final.failed",status:"failed",payload:{error_type:"Synthetic"}},
-    {seq:1,event:"input.received",payload:{received:'<img onerror="boom()">'}}],persisted:{status:"COMMITTED"}});
-  await tick();
-  const text=group.textContent;assert.match(text,/partial/);assert.match(text,/failed/);
-  assert.ok(text.indexOf("input.received")<text.indexOf("final.failed"));
-  assert.equal(JSON.parse(group.querySelector(".log-metadata").textContent).received,'<img onerror="boom()">');
-  assert.equal(h.viewer.getEntries().length,2); // Stable run/seq identity, not JSON text/timestamp.
+  const sample=[
+    {...event(),event:"run.end",run_id:"linked",tokens_in:9000}, // Comes before the identifying marker.
+    {...event(),event:"uc5_v2.trace.event",run_id:"linked",trace_seq:1},
+    {...event(),event:"chat.route_selected",run_id:"route",intent:"uc5"},
+    {...event(),event:"job_sync.producer_returned",run_id:"send",use_case:"uc5_v2"},
+    {...event(),event:"uc5.tool.failed",run_id:"old-v1",level:"ERROR"},
+    {...event(),event:"unclassified.progress",run_id:"unknown"},
+    {...event(),event:"multi_agent.coordinator.start",run_id:"uc4"},
+    {...event(),event:"uc50.status",run_id:"neighbor"},
+  ];
+  h.requests[0].respond(sample);await tick();
+  assert.deepEqual(h.viewer.getEntries().map(e=>e.run_id).sort(),["neighbor","uc4","unknown"]);
+  assert.ok(!h.feed.textContent.includes("9000"));
+  assert.ok(h.feed.textContent.includes("unclassified.progress"));
+  assert.ok(h.requests.every(r=>!r.url.includes("uc5-traces")));
 });
 
-test("late owned trace detail is aborted and cannot render after session or owner switch", async () => {
-  const h=setup();h.viewer.setSession("a");h.sources[0].log(traceMeta());
-  const group=h.feed.querySelector(".trace-run");assert.ok(group);group.open=true;group.dispatchEvent({type:"toggle"});
-  const req=h.requests.at(-1);h.viewer.setSession(null);assert.ok(req.options.signal.aborted);
-  req.respond({run_id:"run-1",session_id:"a",events:[{seq:1,event:"input.received",payload:{received:"OLD_OWNER_CONTENT"}}]});await tick();
-  assert.ok(!h.feed.textContent.includes("OLD_OWNER_CONTENT"));
+for(const [metadata,hidden] of [
+  [{event:"generic.failed",level:"ERROR",error_code:"UC5_V2_CONFLICT"},true],
+  [{event:"generic.status",workflow:"project_draft_v2"},true],
+  [{event:"generic.status",use_case:"uc5"},true],
+  [{event:"generic.failed",level:"ERROR",error_code:"OTHER_FAILURE"},false],
+  [{event:"generic.status",use_case:"uc4"},false],
+]) test("structured metadata filter preserves unrelated logs: "+JSON.stringify(metadata),()=>{
+  const h=setup();h.viewer.setSession("a");h.sources[0].log({...event(),...metadata});
+  assert.equal(h.viewer.getEntries().length,hidden?0:1);
 });
 
-test("owner-checked run index can recover a retained run whose metadata fell out of global feed", async () => {
+test("live and reconnect filtering removes positively correlated UC5 entries without blanketing unknown logs",async()=>{
   const h=setup();h.viewer.setSession("a");
-  const pending=h.viewer.loadRuns();const req=h.requests.at(-1);
-  assert.equal(req.url,"/ai/dev/uc5-traces?sessionId=a");assert.equal(req.options.headers["X-User-Id"],"owner");
-  req.respond({runs:[{run_id:"retained",session_id:"a",last_seq:9,status:"completed",capture_status:"complete"}],retention:{durable:false}});
-  await pending;assert.match(h.feed.textContent,/retained/);assert.match(h.feed.textContent,/chưa tải/i);
-});
-
-test("live detail refresh preserves an opened event node while the user reads above bottom", async () => {
-  const h=setup();h.viewer.setSession("a");h.sources[0].log(traceMeta(1));
-  const g=h.feed.querySelector(".trace-run");g.open=true;g.dispatchEvent({type:"toggle"});
-  const fixture=events=>({run_id:"run-1",session_id:"a",last_seq:events.length,status:"running",capture_status:"complete",events,persisted:{status:"not_committed"}});
-  const first={seq:1,event:"input.received",payload:{received:"Reading"}};
-  h.requests.at(-1).respond(fixture([first]));await tick();
-  const node=g.querySelector(".trace-step");node.open=true;h.scroller.scrollHeight=2000;h.scroller.scrollTop=10;
-  h.sources[0].log(traceMeta(2));h.requests.at(-1).respond(fixture([first,{seq:2,event:"routing.resolved",payload:{}}]));await tick();
-  assert.equal(g.querySelector(".trace-step"),node);assert.ok(node.open);assert.equal(h.scroller.scrollTop,10);
+  h.sources[0].log({...event(),event:"run.end",run_id:"late",tokens_in:1234});
+  h.sources[0].log({...event(),event:"generic.progress",run_id:"keep"});
+  h.sources[0].log({...event(),event:"uc5_v2.turn.started",run_id:"late"});
+  assert.deepEqual(h.viewer.getEntries().map(e=>e.run_id),["keep"]);
+  h.sources[0].log({...event(),event:"generic.finished",correlation_id:"late",run_id:"child"});
+  assert.equal(h.viewer.getEntries().length,1);
+  const source=h.sources[0];source.onopen();source.onerror();source.onopen();
+  h.requests.at(-1).respond([{...event(),event:"generic.finished",run_id:"late"}, {...event(),event:"custom.info",run_id:"other"}]);await tick();
+  assert.deepEqual(h.viewer.getEntries().map(e=>e.run_id).sort(),["keep","other"]);
+  assert.ok(h.requests.every(r=>r.url.includes("sessionId=")&&!r.url.includes("uc5-traces")));
 });
