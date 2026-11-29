@@ -1316,20 +1316,36 @@
       el.classList.add("trace-coordinator");
       badgeText = "COORDINATOR";
       const action = ev.replace("multi_agent.coordinator.", "");
+      const isUc3 = entry.use_case === "applicant_ranking" || typeof entry.boards_n === "number";
       if (action === "start") {
         titleText = "Orchestrator started";
         subText = entry.trace_id ? `trace: ${String(entry.trace_id).slice(0, 8)} · lang: ${entry.lang || "vi"}` : "";
       } else if (action === "allocate") {
         titleText = `Allocated → ${entry.target_agent || "subagent"}`;
+        if (typeof entry.batches_n === "number" && entry.batches_n > 1) {
+          subText = `${entry.batches_n} batches · ${entry.applicants_n ?? 0} applicants`;
+        }
       } else if (action === "parallel_fanout") {
         const targets = Array.isArray(entry.targets) ? entry.targets.join(" || ") : "ranker || explainer";
         titleText = `Parallel fan-out → ${targets}`;
         if (entry.lang) subText = `shared brief lang: ${entry.lang}`;
       } else if (action === "aggregated") {
-        titleText = `Aggregated ${entry.ranked_n ?? 0} ranked items`;
+        if (isUc3) {
+          const appsN = entry.ranked_applicants_n ?? entry.ranked_n ?? 0;
+          const boardsN = entry.boards_n ?? 0;
+          titleText = `Aggregated ${appsN} ranked applicants (${boardsN} ${boardsN === 1 ? "board" : "boards"})`;
+        } else {
+          titleText = `Aggregated ${entry.ranked_n ?? 0} ranked items`;
+        }
         if (entry.rejected_hallucinations) subText = `rejected hallucinations: ${entry.rejected_hallucinations}`;
       } else if (action === "end") {
-        titleText = `Orchestrator finished (${entry.ranked_n ?? 0} ranked)`;
+        if (isUc3) {
+          const appsN = entry.ranked_applicants_n ?? entry.ranked_n ?? 0;
+          const boardsN = entry.boards_n ?? 0;
+          titleText = `Orchestrator finished (${appsN} ranked · ${boardsN} ${boardsN === 1 ? "board" : "boards"})`;
+        } else {
+          titleText = `Orchestrator finished (${entry.ranked_n ?? 0} ranked)`;
+        }
         if (entry.tokens_in || entry.tokens_out) {
           subText = `Tokens: ${entry.tokens_in ?? 0} in / ${entry.tokens_out ?? 0} out`;
         } else if (entry.outcome) {
@@ -1342,12 +1358,32 @@
       el.classList.add("trace-matcher");
       badgeText = "MATCHER";
       const action = ev.replace("multi_agent.matcher.", "");
+      const isUc3 =
+        entry.use_case === "applicant_ranking" ||
+        typeof entry.target_jobs_n === "number" ||
+        typeof entry.valid_applicants_n === "number";
       if (action === "profile") {
-        titleText = `Extracted profile (${entry.skills_n ?? 0} skills)`;
+        if (typeof entry.valid_applicants_n === "number") {
+          const n = entry.valid_applicants_n;
+          titleText = `Extracted ${n} applicant ${n === 1 ? "profile" : "profiles"}`;
+          if (entry.invalid_applicants_n) {
+            subText = `skipped invalid: ${entry.invalid_applicants_n}`;
+          }
+        } else {
+          titleText = `Extracted profile (${entry.skills_n ?? 0} skills)`;
+        }
       } else if (action === "retrieve") {
-        titleText = `Retrieved ${entry.projects_n ?? 0} candidate projects`;
+        if (typeof entry.target_jobs_n === "number") {
+          const n = entry.target_jobs_n;
+          titleText = `Retrieved ${n} target ${n === 1 ? "job" : "jobs"}`;
+        } else {
+          titleText = `Retrieved ${entry.projects_n ?? 0} candidate projects`;
+        }
       } else if (action === "classify") {
-        titleText = `Classified ${entry.classified_n ?? 0} jobs`;
+        const n = entry.classified_n ?? 0;
+        titleText = isUc3
+          ? `Classified ${n} applicant-job ${n === 1 ? "pair" : "pairs"}`
+          : `Classified ${n} jobs`;
       } else if (action === "end") {
         titleText = `Matcher done (${entry.stop_reason || "ok"})`;
       } else {
@@ -1358,7 +1394,12 @@
       badgeText = "RANKER";
       const action = ev.replace("multi_agent.ranker.", "");
       if (action === "rerank") {
-        titleText = `Reranked ${entry.filtered_n ?? 0} jobs`;
+        if (typeof entry.pairs_n === "number") {
+          const n = entry.pairs_n;
+          titleText = `Reranked ${n} applicant-job ${n === 1 ? "pair" : "pairs"}`;
+        } else {
+          titleText = `Reranked ${entry.filtered_n ?? 0} jobs`;
+        }
         subText = `cross-encoder: ${entry.reranker_available ? "active" : "degraded"}`;
       } else if (action === "end") {
         titleText = `Ranker finished (${entry.ranked_n ?? 0} ranked)`;

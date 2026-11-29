@@ -74,8 +74,17 @@ async def handle_project_event(message: dict[str, Any], raw_message: RabbitMessa
             )
 
     if project_data and isinstance(project_data, dict):
-        upserted = await sync_single_project(project_data)
-        log_step("job_sync.consumer_upserted", project_id=project_id, jobs_n=upserted)
+        try:
+            upserted = await sync_single_project(project_data)
+            log_step("job_sync.consumer_upserted", project_id=project_id, jobs_n=upserted)
+        except Exception as exc:
+            logger.exception("Poison-pill guard: project event sync failed for %s", project_id)
+            log_step(
+                "job_sync.consumer_fatal",
+                routing_key=routing_key,
+                project_id=project_id,
+                error_type=type(exc).__name__,
+            )
 
 
 @broker.subscriber(queue=job_item_queue, exchange=events_exchange)
