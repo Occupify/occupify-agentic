@@ -501,8 +501,11 @@ def render_reply(
             if not slot.pending_date and not slot.date_relation
         )
     lines.append(
-        "Đã xác nhận bản nháp trên Agent; chưa tạo Project/Job trên Core."
-        if state.stage == "CONFIRMED_DRAFT"
-        else "Chưa xác nhận bản nháp; chưa tạo Project/Job trên Core."
+        presentation.get("core_status_text")
+        or (
+            "Đã xác nhận bản nháp trên Agent; chưa tạo Project/Job trên Core."
+            if state.stage == "CONFIRMED_DRAFT"
+            else "Chưa xác nhận bản nháp; chưa tạo Project/Job trên Core."
+        )
     )
     return _reply_blocks(exchange, lines, steps), questions

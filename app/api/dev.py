@@ -113,7 +113,21 @@ async def uc5_trace(
                 receipt.outcome_metadata.get("preview_version")
                 or receipt.outcome_metadata.get("confirmed_preview_version")
                 or receipt.outcome_metadata.get("export_preview_version")
+                or receipt.outcome_metadata.get("core_preview_version")
             )
+            creation_id = receipt.outcome_metadata.get("core_creation_id")
+            if creation_id:
+                creation = await db.scalar(
+                    select(ProjectDraftTurnReceipt).where(
+                        ProjectDraftTurnReceipt.id == creation_id,
+                        ProjectDraftTurnReceipt.draft_id == receipt.draft_id,
+                        ProjectDraftTurnReceipt.request_key.like("core-create:%"),
+                    )
+                )
+                if creation:
+                    persisted["core_creation"] = {
+                        k: v for k, v in creation.outcome_metadata.items() if k != "creation_code"
+                    }
             if version:
                 preview = await db.get(ProjectDraftPreview, (receipt.draft_id, version))
                 if preview:

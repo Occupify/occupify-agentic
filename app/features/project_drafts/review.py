@@ -27,7 +27,7 @@ def review_repo(o):
 
 def export_text(exported):
     return (
-        "Payload CreateProject đã chuẩn bị từ đúng Preview được xác nhận; chưa gọi Core/chưa tạo Project/Job.\n"
+        "Payload CreateProject từ đúng Preview được xác nhận. Thao tác xem payload này không gửi yêu cầu tạo Project/Job.\n"
         + f"Preview #{exported.preview_version} · hash {exported.content_hash}\n```json\n{exported.request_body_json}\n```"
     )
 
@@ -40,7 +40,7 @@ async def command(o, before, message, client_id, digest, attachments, run_id, co
     try:
         if code:
             state, changes = await repo.confirm_state(before, code, receipt_id)
-            reply = "Đã xác nhận đúng Preview bản nháp trên Agent. Chưa tạo Project/Job trên Core. Có thể gửi riêng XUẤT PAYLOAD để xem body."
+            reply = "Đã xác nhận đúng Preview bản nháp trên Agent. Thao tác duyệt này không gửi yêu cầu tạo Project/Job. Có thể gửi riêng XUẤT PAYLOAD để xem body."
             operation = "confirmation"
             meta = {"confirmed_preview_version": state.active_preview.version}
             trace_event(
@@ -64,6 +64,12 @@ async def command(o, before, message, client_id, digest, attachments, run_id, co
         reply = "Hạn bàn giao đã quá ngày hiện tại ở Việt Nam. Preview/xác nhận cũ hết hiệu lực; dữ kiện vẫn giữ, hãy sửa hoặc chủ động bỏ qua hạn rồi xem và duyệt bản mới. Chưa xuất payload."
         operation, meta = "review_expired", {}
         trace_event("preview.invalidated", reason="DUE_DATE_IN_PAST")
+    from app.features.project_drafts.creation import repository, status_text
+
+    creation = await repository(o).latest(o.session_id)
+    if creation:
+        reply += "\n" + status_text(creation)
+        meta["core_creation_status"] = creation["core_status"]
     trace_event("final.prepared", status="prepared_not_committed", text=reply)
     receipt = await o.repo.commit_conversation(
         before,
@@ -96,6 +102,9 @@ async def complete(o, receipt, output, message, base_reply, run_id):
     repo = review_repo(o)
     rid = receipt.id
     source = await o.service.get_state(o.session_id)
+    from app.features.project_drafts.creation import repository
+
+    creation = await repository(o).latest(o.session_id)
     if source.revision != receipt.revision_after:
         raise DraftConflict("Facts changed after this turn committed; reload before review")
     if output.view_deferred:
@@ -165,6 +174,8 @@ async def complete(o, receipt, output, message, base_reply, run_id):
         or output.mode in {"preview", "rewrite"}
         or (output.mode == "progress" and source.active_preview is not None)
     )
+    if creation and output.mode == "progress" and not output.view_requested:
+        return receipt  # Progress already contains current facts and actual send status.
     if not wants_view:
         if (
             not source.active_preview
@@ -216,6 +227,14 @@ async def complete(o, receipt, output, message, base_reply, run_id):
             row.content_hash,
             source.active_preview.confirmation_code,
         )
+        if creation and creation["core_status"] != "OFFERED":
+            # Preserve the immutable review-time rendering used by display proof.
+            # Its old no-Core footer is explicitly historical, not current status.
+            text = (
+                "Bản Preview lưu tại thời điểm duyệt, trước yêu cầu tạo thật. "
+                "Dòng ‘chưa tạo’ dưới đây thuộc bản lưu đó; trạng thái gửi hiện tại ở phần Tiến độ phía trên.\n\n"
+                + text
+            )
         return await repo.finish(
             source,
             source,

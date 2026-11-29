@@ -24,8 +24,8 @@ case/run correlation và attestation/redaction policy; không bật bằng HTTP/
 Archived #72 artifacts/runner/tests V1 được giữ như lịch sử, không còn runtime
 supported; unit collection loại riêng các module archive, không gọi eval. Rollback
 binary phải xét JSON M3/M4 compatibility như phần dưới, không tái bật V1 pipeline.
-Patch retirement không stage/commit hoặc finish merge đang thuộc Owner; không
-producer/Core integration (bước riêng sau Auditor review), không restart/enrollment.
+Patch retirement không stage/commit hoặc finish merge đang thuộc Owner. Producer
+integration là bước riêng sau retirement review, được mô tả bên dưới.
 
 ## Contract hiện tại
 
@@ -393,5 +393,68 @@ durable, thiếu trace lịch sử không được khôi phục bằng suy đoá
 
 Owner chỉ tự refresh/restart theo Lead sau Auditor review; patch không thực thi
 rollout/enrollment/server/DB migration. Gửi yêu cầu mới/new clientMessageId để xem
-hành vi mới; retry ID cũ cố ý là replay. Đây chỉ payload, **không gọi Core/tạo
-Project/Job**, chưa eval set/runner/rubric/grader/pilot/live/M5.
+hành vi mới; retry ID cũ cố ý là replay. Xem/xuất payload và duyệt Draft không gửi
+yêu cầu tạo; chưa eval set/runner/rubric/grader/pilot/live/M5.
+
+## Tạo Project thật: xác nhận riêng và kết quả gửi
+
+Understanding có mode `create_project` để hiểu yêu cầu tạo thật. Mode này chỉ
+cấp lời mời xác nhận backend, không phải quyền publish, không thêm Agent/call/tool.
+Cần Preview hiện tại đã được duyệt đúng M4 và User UUID từ authenticated context
+(local-dev-user không đủ); Core phải có User tương ứng. Backend tạo code riêng và
+lưu lời mời trước khi chấp nhận nguyên câu **`TẠO PROJECT THẬT <16base32>`**.
+Lệnh phải đứng riêng, không file/context, quote/hypothetical hoặc substring.
+Đồng ý xem/duyệt Draft/model boolean không publish. Cả Preview và lời mời tạo phải
+có owned ChatMessage complete/run/hash và receipt link được kiểm; không khẳng
+định browser đã đọc. Revalidate current revision/hash/confirmation/date tại claim.
+
+Creation record dùng `ProjectDraftTurnReceipt` hiện có, key server-only
+`core-create:<preview_version>`; `id` UUID làm eventId ổn định. Metadata version1
+gồm bound_revision, core_preview_version/hash/confirmation receipt, owner, code,
+origin_run_id và trạng thái `OFFERED → ATTEMPTING → SENT|NOT_ROUTED|UNKNOWN`. Không State JSON
+keys/bảng/cột/DDL mới, không tăng fact revision/history stage chỉ để ghi gửi.
+Turn receipts giữ raw command + run và liên kết record; lời mời recovery không
+gọi model lại. `ATTEMPTING` commit bằng Draft CAS + conditional receipt update
+**trước side effect**, không giữ DB transaction qua broker I/O. Chỉ một invocation
+publisher cho mỗi immutable Preview; sửa facts/viết lại cần duyệt Preview mới,
+không hồi sinh code cũ. Kết quả gửi cũ vẫn được lưu dù facts sửa trong lúc gửi.
+
+Caller dùng `publish_create_project_and_jobs`, `jobs=[]`, exact approved body JSON
+trong envelope bytes `application/json`, persistent message, stable message_id và
+correlation_id từ run. Decimal vẫn JSON number exact; không float/currency/default
+fields/owner từ model. Default dict path của producer cũ không đổi.
+
+UC5 dùng `return_outcome=True`: `SENT` cần `Basic.Ack` từ SDK, **không phải Core đã
+tạo**. `DeliveredMessage(Basic.Return)` là `NOT_ROUTED`, không log published/không
+nói đã gửi, giữ safe reason `BASIC_RETURN` và numeric reply code (312/NO_ROUTE).
+Không dump returned body/header/reply_text. False/disconnected/exception/SDK None
+hoặc crash/result-write-failure sau claim là UNKNOWN/ATTEMPTING chưa rõ; không tự
+gửi lại, kể cả NOT_ROUTED hoặc replay/new client ID cùng code. Không đổi global
+mandatory/on_return_raises/publisher_confirms. Producer default vẫn trả boolean
+cho caller cũ; unconfirmed no-error return giữ bool contract cũ nhưng không log
+published. UC5 không coi boolean/truthy result là ACK trong detailed path.
+Same-ID retry phục hồi chat/link/status, không thêm model/publish. Nếu claim chưa
+commit thì chưa có side effect; cùng-ID replay vẫn không publish, User cần gửi
+lệnh mới sau khi kiểm tra trạng thái. Không có auto-retry/timeout-release. Muốn
+tạo thêm Project cần Preview/xác nhận tạo mới; không biến unknown thành retry.
+
+Contract đối chiếu Core **local ref** `397cf6a6db4c6bca1155a24a359fff5f4b803756`
+(`origin/feat/sync-agentic-created/closed-jobs/projects-event`): event
+eventId/userId/userEmail/traceId/project/jobs; routing `agentic.project.create`,
+exchange `occupify.core.exchange`. Listener chấp nhận empty jobs, không dedupe
+eventId/không trả kết quả. Core main `1272d8f` chưa có listener này. Trước manual
+Owner phải bảo đảm runtime có listener tương ứng; patch không sửa/checkout Core,
+không publish thật và không giả Core result/Project ID. Broker redelivery vẫn có
+thể tạo trùng do consumer không dedupe; không bảo đảm exactly-once end-to-end.
+
+Trace private owner-bound nối authorization/claim/publish/result/receipt; public
+feed giữ metadata, API detail thêm creation refs/status, không expose code. Record
+durable, trace volatile như trên. Response lịch sử có nhãn + current send status;
+Preview footer cũ giữ nguyên để bảo toàn display proof và được gắn nhãn thời điểm
+duyệt khi xem lại sau gửi, không coi là trạng thái Core hiện tại.
+
+Không migration cần chạy riêng cho integration. Reader mới đọc receipts cũ; reader
+cũ không hiểu send lifecycle và có thể nói thiếu trạng thái: **không downgrade về
+binary trước integration khi có creation records**. Rollback cần compatible reader,
+giữ receipts/claim và tắt caller mới theo quy trình riêng, không xóa record rồi gửi
+lại. Patch đang MERGING: không stage/commit/finish merge; chờ Auditor/Owner.

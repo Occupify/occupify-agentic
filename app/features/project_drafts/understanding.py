@@ -83,6 +83,7 @@ class Understanding(Contract):
         "rewrite",
         "reject_preview",
         "export",
+        "create_project",
     ] = "collect"
     facts: list[ExtractedFact] = Field(default_factory=list, max_length=12)
     proposal: Proposal | None = None

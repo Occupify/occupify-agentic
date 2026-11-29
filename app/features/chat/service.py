@@ -98,10 +98,12 @@ class ChatService:
     ) -> None:
         if not session_id or not (context and context.strip() or files):
             return
+        from app.features.project_drafts.creation import creation_command
         from app.features.project_drafts.preview import confirmation_command
 
         if (
             not confirmation_command(message)
+            and not creation_command(message)
             and unicodedata.normalize("NFC", message).strip() != "XUẤT PAYLOAD"
         ):
             return

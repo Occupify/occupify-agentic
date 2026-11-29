@@ -1,7 +1,7 @@
 """One understanding call, backend commit, then verified chat persistence.
 
-M4 adds persisted description/Preview/confirmation and data-only payload export.
-No Core operations, provider evaluation or automatic publishing.
+M4 review/export remains data-only; Core publication requires separate explicit
+backend-validated creation consent. No provider evaluation or automatic publishing.
 """
 
 import hashlib
@@ -193,13 +193,24 @@ class ProjectDraftOrchestrator:
                 ) from exc
         state = await self.service.get_state(self.session_id)
         reply = response.display_text
-        if metadata.get("m4_version") == 1 and committed_revision != state.revision:
+        from app.features.project_drafts.creation import repository, status_text
+
+        creation = await repository(self).latest(self.session_id)
+        publication_changed = bool(
+            creation
+            and creation["core_status"] != "OFFERED"
+            and metadata.get("core_creation_status") != creation["core_status"]
+        )
+        if (
+            metadata.get("m4_version") == 1 and committed_revision != state.revision
+        ) or publication_changed:
             reply = (
                 "Kết quả lịch sử của lượt trước, không phải xác nhận trạng thái hiện tại:\n"
                 + reply
                 + "\nTrạng thái hiện tại: "
                 + state.stage
                 + ". Nếu dữ kiện đã sửa, hãy xem và duyệt Preview mới."
+                + ("\n" + status_text(creation) if creation else "")
             )
             trace_event(
                 "final.historical_view",
@@ -328,6 +339,19 @@ class ProjectDraftOrchestrator:
         trace_event("draft.bound", draft_id=before.draft_id, revision=before.revision)
         previous = await self.repo.conversation_receipt(self.session_id, client_id, digest)
         if previous:
+            if (
+                previous.outcome_metadata.get("core_creation_operation") == "prepare_offer"
+                and not previous.message_id
+            ):
+                from app.features.project_drafts.creation import offer
+
+                previous = await offer(self, previous, run_id)
+            if previous.outcome_metadata.get("core_creation_operation") == "publish":
+                from app.features.project_drafts.creation import repository
+
+                previous = await repository(self).finish_turn(
+                    self.session_id, previous.id, previous.outcome_metadata["core_creation_id"]
+                )
             if previous.outcome_metadata.get("m4_operation") == "export":
                 await self.service.export_confirmed_payload(self.session_id)
             if (
@@ -355,7 +379,16 @@ class ProjectDraftOrchestrator:
             )
             log_step("uc5_v2.turn.replayed", committed_revision=previous.revision_after)
             return await self._persist(previous, message, client_id, attachments)
+        from app.features.project_drafts.creation import creation_command
         from app.features.project_drafts.preview import confirmation_command
+
+        create_code = creation_command(message)
+        if create_code:
+            from app.features.project_drafts.creation import command
+
+            return await command(
+                self, before, message, client_id, digest, attachments, run_id, create_code
+            )
 
         code = confirmation_command(message)
         if code or unicodedata.normalize("NFC", message).strip() == "XUẤT PAYLOAD":
@@ -378,6 +411,9 @@ class ProjectDraftOrchestrator:
         from app.features.project_drafts.review import review_repo
 
         view_offer_status = await review_repo(self).view_offer_status(before)
+        from app.features.project_drafts.creation import repository as creation_repo
+
+        creation_status = await creation_repo(self).latest(self.session_id)
         # Release the read transaction before provider I/O; CAS revalidates the
         # authoritative revision on commit. No unrelated writes belong here.
         await self.db.rollback()
@@ -437,6 +473,12 @@ class ProjectDraftOrchestrator:
             },
             "optional_offer_status": offer_status,
             "review_offer_status": view_offer_status,
+            "core_creation_status": {
+                k: creation_status[k]
+                for k in ("core_status", "core_preview_version", "creation_id")
+            }
+            if creation_status
+            else None,
             "business_date": {
                 "today": self.date_policy.today().isoformat(),
                 "zone": "Asia/Ho_Chi_Minh",
@@ -501,6 +543,11 @@ class ProjectDraftOrchestrator:
                     "các dữ kiện trước vẫn được giữ. Bạn có thể mở phiên mới để tiếp tục."
                 )
         offered_fields = optional_offer_fields(state, changes, presentation, offer_status)
+        if creation_status:
+            from app.features.project_drafts.creation import status_text
+
+            presentation["core_status_text"] = status_text(creation_status)
+            presentation["core_creation_status"] = creation_status["core_status"]
         if offered_fields:
             presentation |= {"optional_offer_version": 1, "optional_offer_fields": offered_fields}
         if output.optional_deferred:
@@ -558,6 +605,11 @@ class ProjectDraftOrchestrator:
                 "source_text_digest": hashlib.sha256(cleaned.encode()).hexdigest(),
                 "cleaned_message": cleaned,
                 **({"m4_operation": "export", "m4_version": 1} if output.mode == "export" else {}),
+                **(
+                    {"core_creation_operation": "prepare_offer"}
+                    if output.mode == "create_project" and not model_error
+                    else {}
+                ),
             },
         )
         if trace:
@@ -579,7 +631,12 @@ class ProjectDraftOrchestrator:
         if not model_error and receipt.outcome_metadata.get("run_id") == run_id:
             from app.features.project_drafts.review import complete
 
-            receipt = await complete(self, receipt, output, cleaned, reply, run_id)
+            if output.mode == "create_project":
+                from app.features.project_drafts.creation import offer
+
+                receipt = await offer(self, receipt, run_id)
+            else:
+                receipt = await complete(self, receipt, output, cleaned, reply, run_id)
         authoritative = await self.service.get_state(self.session_id)
         if authoritative.revision != receipt.revision_after:
             raise DraftConflict(
