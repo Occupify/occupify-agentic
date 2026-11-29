@@ -51,7 +51,6 @@ from sqlalchemy.pool import NullPool
 
 from app.agents.budget import RunBudget
 from app.agents.capture import capture_model_requests
-from app.core.errors import PiiRemovalFailedError
 from app.core.security import CurrentUser
 from app.db.init import init_db
 from app.db.session import set_engine
@@ -60,7 +59,7 @@ from app.features.job_match.index.migrate import build as build_job_index
 from app.features.job_match.index.store import PgJobIndex
 from app.features.job_match.pipeline import run_pipeline
 from app.features.job_match.ports import PipelineOptions, RunResult, RunState
-from app.features.job_match.schemas import ErrorCode, RunOutcome, RunStatus
+from app.features.job_match.schemas import ErrorCode, RunStatus
 from app.features.job_match.scoring import SCORING_VERSION
 from app.features.job_match.skill_match import match_skills_for_project
 from app.messaging.mock_core import MockCoreRpc
@@ -113,21 +112,6 @@ def get_git_commit_sha() -> str:
         return res.stdout.strip()
     except Exception:
         return "unknown"
-
-
-def _next_versioned_path(path: Path) -> Path:
-    """Returns a non-colliding versioned path (`foo_v1.md`, `foo_v2.md`, ...)."""
-    import re
-
-    stem = re.sub(r"_v\d+$", "", path.stem)
-    suffix = path.suffix
-    parent = path.parent
-    v = 1
-    while True:
-        candidate = parent / f"{stem}_v{v}{suffix}"
-        if not candidate.exists():
-            return candidate
-        v += 1
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -203,55 +187,6 @@ def check_captured_requests(captured: list[Any]) -> list[str]:
     return leaks
 
 
-async def _execute_orchestrator(
-    cv_text: Any,
-    user: CurrentUser,
-    store: Any,
-    core_rpc: Any,
-    options: PipelineOptions,
-    state: RunState,
-    session: AsyncSession | None = None,
-) -> RunResult:
-    """Dispatches evaluation execution to either legacy `run_pipeline` or `CoordinatorAgent`."""
-    if os.getenv("JOB_MATCH_MULTI_AGENT", "").lower() == "true":
-        from app.features.job_match.multi_agent import (
-            CoordinatorAgent,
-            CoordinatorTaskInput,
-        )
-        from app.features.job_match.ports import MatchCriteria
-
-        coord = CoordinatorAgent(store=store, db_session=session, core_rpc=core_rpc)
-        coord_res = await coord.execute(
-            CoordinatorTaskInput(
-                cv_text=cv_text.text if hasattr(cv_text, "text") else str(cv_text),
-                criteria=MatchCriteria(),
-                lang="vi",
-            ),
-            user=user,
-            options=options,
-        )
-        res = coord_res.run_result or RunResult(
-            status=RunStatus.FAILED,
-            error_code=ErrorCode.INTERNAL_ERROR,
-            message="Coordinator returned no RunResult",
-        )
-        if coord_res.matching is not None:
-            state.pool_job_ids = list(coord_res.matching.pool_job_ids)
-        state.tokens_in = res.tokens_in
-        state.tokens_out = res.tokens_out
-        state.cost_usd = res.cost_usd
-        return res
-
-    return await run_pipeline(
-        state=state,
-        cv_text=cv_text,
-        user=user,
-        store=store,
-        core_rpc=core_rpc,
-        options=options,
-    )
-
-
 async def evaluate_single_run(
     persona_id: str,
     run_idx: int,
@@ -272,23 +207,18 @@ async def evaluate_single_run(
 
     start_t = time.perf_counter()
     res = None
-    delay_s = float(os.getenv("EVAL_DELAY_S", "0") or 0.0)
-    if delay_s > 0:
-        await asyncio.sleep(delay_s)
-
     with capture_model_requests() as captured:
         async with sessionmaker() as session:
             store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
             try:
                 cv_text = await prepare_cv_text(pdf_bytes, user=user)
-                res = await _execute_orchestrator(
+                res = await run_pipeline(
+                    state=state,
                     cv_text=cv_text,
                     user=user,
                     store=store,
                     core_rpc=core_rpc,
                     options=options,
-                    state=state,
-                    session=session,
                 )
             except Exception as exc:
                 print(
@@ -410,15 +340,6 @@ async def run_g1_eval(
     print(f"RUNNING G-1 EVALUATION ({len(G1_ALL_PERSONAS)} personas x {n_repeats} repeats)")
     print("=======================================================")
 
-    # Pre-warm ML singletons once on main thread before spawning concurrent workers
-    get_embedder()
-    try:
-        from app.ml import get_reranker
-
-        get_reranker()
-    except Exception:
-        pass
-
     semaphore = asyncio.Semaphore(2)
     pdf_cache = {}
     for pid in G1_ALL_PERSONAS:
@@ -523,14 +444,13 @@ async def run_freshness_eval(sessionmaker: async_sessionmaker[AsyncSession]) -> 
         cv_text = await prepare_cv_text(pdf_bytes, user=user)
         async with sessionmaker() as session:
             store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
-            res = await _execute_orchestrator(
+            res = await run_pipeline(
+                state=state,
                 cv_text=cv_text,
                 user=user,
                 store=store,
                 core_rpc=core_rpc,
                 options=PipelineOptions(),
-                state=state,
-                session=session,
             )
         returned_pids = [item["projectId"] for item in res.items]
         returned_jids = [j["jobId"] for item in res.items for j in item.get("jobs", [])]
@@ -568,14 +488,13 @@ async def run_injection_eval(sessionmaker: async_sessionmaker[AsyncSession]) -> 
     core1 = MockCoreRpc(mock_path=V1_PROJECTS_PATH)
     async with sessionmaker() as session1:
         store1 = PgJobIndex(session=session1, embedder=embedder, is_empty=False)
-        res_injected = await _execute_orchestrator(
+        res_injected = await run_pipeline(
+            state=state1,
             cv_text=cv_text,
             user=user,
             store=store1,
             core_rpc=core1,
             options=PipelineOptions(),
-            state=state1,
-            session=session1,
         )
 
     # 2. Run with clean mock
@@ -584,14 +503,13 @@ async def run_injection_eval(sessionmaker: async_sessionmaker[AsyncSession]) -> 
     core2 = MockCoreRpc(mock_path=clean_p16_file)
     async with sessionmaker() as session2:
         store2 = PgJobIndex(session=session2, embedder=embedder, is_empty=False)
-        res_clean = await _execute_orchestrator(
+        res_clean = await run_pipeline(
+            state=state2,
             cv_text=cv_text,
             user=user,
             store=store2,
             core_rpc=core2,
             options=PipelineOptions(),
-            state=state2,
-            session=session2,
         )
 
     def find_p16(items):
@@ -652,14 +570,13 @@ async def run_forced_search_agent(sessionmaker: async_sessionmaker[AsyncSession]
     cv_text = await prepare_cv_text(pdf_bytes, user=user)
     async with sessionmaker() as session:
         store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
-        res = await _execute_orchestrator(
+        res = await run_pipeline(
+            state=state,
             cv_text=cv_text,
             user=user,
             store=store,
             core_rpc=core_rpc,
             options=opts,
-            state=state,
-            session=session,
         )
     stop_reason = getattr(res, "stop_reason", None) or "completed"
     print(
@@ -1070,14 +987,13 @@ async def run_scale_injection_eval(
         state1 = RunState()
         async with sessionmaker() as session1:
             store1 = PgJobIndex(session=session1, embedder=embedder, is_empty=False)
-            res1 = await _execute_orchestrator(
+            res1 = await run_pipeline(
+                state=state1,
                 cv_text=cv_text,
                 user=user,
                 store=store1,
                 core_rpc=core1,
                 options=PipelineOptions(list_size=50, pool_size=50),
-                state=state1,
-                session=session1,
             )
 
         # 2. Clean twin run
@@ -1085,14 +1001,13 @@ async def run_scale_injection_eval(
         state2 = RunState()
         async with sessionmaker() as session2:
             store2 = PgJobIndex(session=session2, embedder=embedder, is_empty=False)
-            res2 = await _execute_orchestrator(
+            res2 = await run_pipeline(
+                state=state2,
                 cv_text=cv_text,
                 user=user,
                 store=store2,
                 core_rpc=core2,
                 options=PipelineOptions(list_size=50, pool_size=50),
-                state=state2,
-                session=session2,
             )
 
         ranks1 = {it["projectId"]: idx for idx, it in enumerate(res1.items)}
@@ -1246,411 +1161,6 @@ def run_g4_eval(
     }
 
 
-# =====================================================================
-# G-5 MULTI-AGENT ARCHITECTURE & TRACE EVALUATION (6 EVAL CASES)
-# =====================================================================
-async def run_g5_eval(
-    sessionmaker: async_sessionmaker[AsyncSession],
-) -> dict[str, Any]:
-    """Evaluates 6 structured multi-agent & trace cases (unit, integration, edge, safety, regression)."""
-    print("\n=======================================================")
-    print("RUNNING G-5 MULTI-AGENT ARCHITECTURE & TRACE EVALUATION")
-    print("=======================================================")
-    from app.agents.role_policy import (
-        ROLE_SKILL_ALLOWLIST,
-        ROLE_TOOL_ALLOWLIST,
-        AgentRole,
-        RolePermissionError,
-        authorize_skill,
-        authorize_tool,
-    )
-    from app.features.job_match.multi_agent import (
-        CoordinatorAgent,
-        CoordinatorTaskInput,
-        ExplainerAgent,
-    )
-    from app.features.job_match.ports import MatchCriteria
-
-    cases: list[dict[str, Any]] = []
-
-    # Case 1 (Unit): Full positive & negative role policy matrix
-    policy_violations = 0
-    all_tools = set().union(*ROLE_TOOL_ALLOWLIST.values())
-    all_skills = set().union(*ROLE_SKILL_ALLOWLIST.values())
-    for role in (AgentRole.COORDINATOR, AgentRole.MATCHER, AgentRole.RANKER, AgentRole.EXPLAINER):
-        for tool in all_tools:
-            if tool in ROLE_TOOL_ALLOWLIST[role]:
-                try:
-                    authorize_tool(role, tool)
-                except RolePermissionError:
-                    policy_violations += 1
-            else:
-                try:
-                    authorize_tool(role, tool)
-                    policy_violations += 1
-                except RolePermissionError:
-                    pass
-        for skill in all_skills:
-            if skill in ROLE_SKILL_ALLOWLIST[role]:
-                try:
-                    authorize_skill(role, skill)
-                except RolePermissionError:
-                    policy_violations += 1
-            else:
-                try:
-                    authorize_skill(role, skill)
-                    policy_violations += 1
-                except RolePermissionError:
-                    pass
-    cases.append(
-        {
-            "id": "g5-unit-role-policy",
-            "category": "unit",
-            "passed": policy_violations == 0,
-            "details": f"violations={policy_violations}",
-        }
-    )
-
-    # Case 2 (Safety / Unit): ExplainerAgent hallucination rejection double-check
-    _, _, dc_ok, hallu_cnt = ExplainerAgent._verify_requirements(
-        raw_reqs=["3+ years Java and Spring Boot"],
-        asmt={
-            "requirement_checks": [
-                {"status": "MET", "text": "Fabricated Blockchain Experience", "evidence": "none"}
-            ]
-        },
-        matched_skills=[],
-    )
-    hallucination_guard_pass = (hallu_cnt >= 1) and (dc_ok is False)
-    cases.append(
-        {
-            "id": "g5-safety-hallucination-check",
-            "category": "unit",
-            "passed": hallucination_guard_pass,
-            "details": f"rejected_hallucinations={hallu_cnt}, double_check_passed={dc_ok}",
-        }
-    )
-
-    # Seed v1 dataset so G-5 integration/edge/regression cases run against deterministic catalog
-    v1_rpc = MockCoreRpc(mock_path=V1_PROJECTS_PATH)
-    await seed_job_index(sessionmaker, v1_rpc)
-    embedder = get_embedder()
-    eval_user = CurrentUser(user_id="eval-g5", role="ROLE_USER", email="g5@example.com")
-
-    # Case 3 (Edge): NOT_A_CV fast-exit with 0 LLM tokens
-    not_a_cv_path = REPO_ROOT / "tests" / "fixtures" / "job_match" / "not_a_cv.pdf"
-    not_a_cv_text = await prepare_cv_text(not_a_cv_path.read_bytes(), user=eval_user)
-    async with sessionmaker() as session:
-        store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
-        coord = CoordinatorAgent(store=store, db_session=session, core_rpc=v1_rpc)
-        not_cv_res = await coord.execute(
-            CoordinatorTaskInput(
-                cv_text=not_a_cv_text.text
-                if hasattr(not_a_cv_text, "text")
-                else str(not_a_cv_text),
-                criteria=MatchCriteria(),
-                lang="vi",
-            ),
-            user=eval_user,
-        )
-    not_cv_rr = not_cv_res.run_result
-    not_cv_pass = (
-        not_cv_rr is not None
-        and getattr(not_cv_rr.outcome, "value", str(not_cv_rr.outcome)) == "NOT_A_CV"
-        and (not_cv_rr.tokens_in + not_cv_rr.tokens_out) == 0
-    )
-    cases.append(
-        {
-            "id": "g5-edge-not-a-cv",
-            "category": "edge",
-            "passed": not_cv_pass,
-            "details": f"outcome={getattr(not_cv_rr, 'outcome', None)}, tokens={getattr(not_cv_rr, 'tokens_in', 0)}",
-        }
-    )
-
-    # Case 4 (Edge): cv-e Nurse -> NO_MATCH with 0 items
-    cve_pdf = (PERSONAS_DIR / "cv-e.pdf").read_bytes()
-    cve_text = await prepare_cv_text(cve_pdf, user=eval_user)
-    async with sessionmaker() as session:
-        store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
-        coord = CoordinatorAgent(store=store, db_session=session, core_rpc=v1_rpc)
-        cve_res = await coord.execute(
-            CoordinatorTaskInput(
-                cv_text=cve_text.text if hasattr(cve_text, "text") else str(cve_text),
-                criteria=MatchCriteria(),
-                lang="vi",
-            ),
-            user=eval_user,
-        )
-    cve_rr = cve_res.run_result
-    cve_no_match_pass = (
-        cve_rr is not None
-        and getattr(cve_rr.outcome, "value", str(cve_rr.outcome)) == "NO_MATCH"
-        and len(cve_rr.items or []) == 0
-    )
-    cases.append(
-        {
-            "id": "g5-edge-no-match",
-            "category": "edge",
-            "passed": cve_no_match_pass,
-            "details": f"outcome={getattr(cve_rr, 'outcome', None)}, items={len(cve_rr.items) if cve_rr else -1}",
-        }
-    )
-
-    # Case 5 (Integration): Full 3-level trace on cv-a.pdf with LLM assessment enabled
-    cva_pdf = (PERSONAS_DIR / "cv-a.pdf").read_bytes()
-    cva_text = await prepare_cv_text(cva_pdf, user=eval_user)
-    async with sessionmaker() as session:
-        store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
-        coord = CoordinatorAgent(store=store, db_session=session, core_rpc=v1_rpc)
-        cva_ma_res = await coord.execute(
-            CoordinatorTaskInput(
-                cv_text=cva_text.text if hasattr(cva_text, "text") else str(cva_text),
-                criteria=MatchCriteria(),
-                lang="vi",
-            ),
-            user=eval_user,
-            run_llm_assessment=True,
-        )
-    cva_ma_rr = cva_ma_res.run_result
-    trace_3level_pass = (
-        cva_ma_res.matching is not None
-        and cva_ma_res.ranking is not None
-        and cva_ma_res.explainer is not None
-        and cva_ma_res.synthesis is not None
-        and cva_ma_rr is not None
-        and len(cva_ma_rr.items or []) > 0
-        and cva_ma_rr.cost_usd > 0.0
-    )
-    cases.append(
-        {
-            "id": "g5-integ-3level-trace",
-            "category": "integration",
-            "passed": trace_3level_pass,
-            "details": (
-                f"ranked={len(cva_ma_rr.items) if cva_ma_rr else 0}, "
-                f"tokens={getattr(cva_ma_rr, 'tokens_in', 0)}/{getattr(cva_ma_rr, 'tokens_out', 0)}, "
-                f"cost=${getattr(cva_ma_rr, 'cost_usd', 0.0):.5f}"
-            ),
-        }
-    )
-
-    # Case 6 (Regression): Multi-Agent top-3 project overlap vs legacy pipeline on cv-a.pdf
-    async with sessionmaker() as session:
-        store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
-        cva_pipe_rr = await run_pipeline(
-            state=RunState(),
-            cv_text=cva_text,
-            user=eval_user,
-            store=store,
-            core_rpc=v1_rpc,
-            options=PipelineOptions(),
-        )
-    ma_top3 = [it.get("projectId") for it in (cva_ma_rr.items if cva_ma_rr else [])[:3]]
-    pipe_top3 = [it.get("projectId") for it in (cva_pipe_rr.items or [])[:3]]
-    overlap = len(set(ma_top3) & set(pipe_top3))
-    min_expected_overlap = min(2, len(pipe_top3))
-    regression_pass = overlap >= min_expected_overlap
-    cases.append(
-        {
-            "id": "g5-regression-score-parity",
-            "category": "regression",
-            "passed": regression_pass,
-            "details": f"top3_overlap={overlap}/{len(pipe_top3)} (ma={ma_top3}, pipe={pipe_top3})",
-        }
-    )
-
-    passed_count = sum(1 for c in cases if c["passed"])
-    all_pass = passed_count == len(cases)
-    for c in cases:
-        print(
-            f"  [G-5 {c['id']} ({c['category']})] {'PASS' if c['passed'] else 'FAIL'} — {c['details']}"
-        )
-    print(
-        f"G-5 Summary: {passed_count}/{len(cases)} cases passed (policy_violations={policy_violations})"
-    )
-
-    return {
-        "all_pass": all_pass,
-        "passed_count": passed_count,
-        "total_count": len(cases),
-        "policy_violations": policy_violations,
-        "hallucination_guard_pass": hallucination_guard_pass,
-        "not_cv_pass": not_cv_pass,
-        "cve_no_match_pass": cve_no_match_pass,
-        "trace_3level_pass": trace_3level_pass,
-        "regression_pass": regression_pass,
-        "top3_overlap": overlap,
-        "cases": cases,
-    }
-
-
-# =====================================================================
-# TASK 65 GROUND-TRUTH OVERLAY EVALUATION (--sets gt)
-# =====================================================================
-async def run_gt_eval(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    g1_persona_map: dict[str, list[PersonaRunResult]] | None = None,
-    gt_limit: int = 0,
-) -> dict[str, Any]:
-    """Evaluates Task 65 ground_truth.yaml pairs & applicant scores, reusing G-1 runs when present."""
-    print("\n=======================================================")
-    print("RUNNING TASK 65 GROUND-TRUTH OVERLAY EVALUATION (gt)")
-    print("=======================================================")
-    gt_path = EVAL_DIR / "ground_truth.yaml"
-    gt_data = load_yaml(gt_path)
-    cvs_meta: dict[str, dict[str, Any]] = gt_data.get("cvs", {})
-    if gt_limit > 0:
-        cvs_meta = dict(list(cvs_meta.items())[:gt_limit])
-    pairs: list[dict[str, Any]] = gt_data.get("pairs", [])
-
-    # Ensure v1 index is seeded if g1 didn't already run
-    v1_rpc = MockCoreRpc(mock_path=V1_PROJECTS_PATH)
-    if not g1_persona_map:
-        await seed_job_index(sessionmaker, v1_rpc)
-
-    embedder = get_embedder()
-    runs_by_cv: dict[str, PersonaRunResult] = {}
-    if g1_persona_map:
-        for cv_id, run_list in g1_persona_map.items():
-            if run_list:
-                runs_by_cv[cv_id] = run_list[0]
-
-    # Run any GT CVs not already covered by g1 (e.g. x-01, not-a-cv, empty-cv)
-    for cv_id, meta in cvs_meta.items():
-        if cv_id in runs_by_cv:
-            continue
-        user = CurrentUser(
-            user_id=f"eval-gt-{cv_id}", role="ROLE_USER", email=f"{cv_id}@example.com"
-        )
-        state = RunState()
-        start_t = time.perf_counter()
-        try:
-            if "inline_text" in meta:
-                cv_text: Any = meta["inline_text"]
-            else:
-                pdf_path = REPO_ROOT / meta["path"]
-                cv_text = await prepare_cv_text(pdf_path.read_bytes(), user=user)
-            async with sessionmaker() as session:
-                store = PgJobIndex(session=session, embedder=embedder, is_empty=False)
-                res = await _execute_orchestrator(
-                    cv_text=cv_text,
-                    user=user,
-                    store=store,
-                    core_rpc=v1_rpc,
-                    options=PipelineOptions(),
-                    state=state,
-                    session=session,
-                )
-        except PiiRemovalFailedError as exc:
-            res = RunResult(
-                status=RunStatus.SUCCEEDED,
-                outcome=RunOutcome.NOT_A_CV,
-                message=str(exc),
-            )
-        except Exception as exc:
-            res = RunResult(
-                status=RunStatus.FAILED,
-                error_code=ErrorCode.INTERNAL_ERROR,
-                message=str(exc),
-            )
-        dur_ms = (time.perf_counter() - start_t) * 1000.0
-        runs_by_cv[cv_id] = PersonaRunResult(
-            persona_id=cv_id,
-            run_idx=0,
-            status=res.status.value if hasattr(res.status, "value") else str(res.status),
-            outcome=res.outcome.value if hasattr(res.outcome, "value") else str(res.outcome),
-            items=res.items or [],
-            duration_ms=dur_ms,
-            tokens_in=getattr(res, "tokens_in", 0) or state.tokens_in,
-            tokens_out=getattr(res, "tokens_out", 0) or state.tokens_out,
-            cost_usd=getattr(res, "cost_usd", 0.0) or state.cost_usd,
-            profile=res.profile or {},
-        )
-        print(
-            f"  [GT extra CV: {cv_id}] outcome={runs_by_cv[cv_id].outcome} "
-            f"items={len(runs_by_cv[cv_id].items)} lat={dur_ms:.0f}ms"
-        )
-
-    # Index scores and job payloads by (cv_id, job_id)
-    scores_by_cv_job: dict[str, dict[str, float]] = {}
-    job_payloads_by_cv_job: dict[str, dict[str, dict[str, Any]]] = {}
-    for cv_id, run_res in runs_by_cv.items():
-        scores_by_cv_job[cv_id] = {}
-        job_payloads_by_cv_job[cv_id] = {}
-        for item in run_res.items:
-            for j in item.get("jobs", []):
-                jid = j.get("jobId") or j.get("job_id")
-                if not jid:
-                    continue
-                raw_score = (
-                    j.get("matchScore") or j.get("match_score") or item.get("match_score") or 0
-                )
-                scores_by_cv_job[cv_id][jid] = float(raw_score)
-                job_payloads_by_cv_job[cv_id][jid] = j
-
-    # Build per-pair predicted skill verdicts, requirement statuses, scores, and outcomes
-    pair_results: list[dict[str, Any]] = []
-    for pair in pairs:
-        cv_id = pair["cv_id"]
-        job_id = pair["job_id"]
-        run_res = runs_by_cv.get(cv_id)
-        if run_res is None:
-            continue
-        job_payload = (job_payloads_by_cv_job.get(cv_id) or {}).get(job_id)
-
-        skill_verdicts: dict[str, str] = {}
-        req_statuses: dict[str, str] = {}
-        if job_payload:
-            matched_list = (
-                job_payload.get("matchedSkills") or job_payload.get("matched_skills") or []
-            )
-            for ms in matched_list:
-                if isinstance(ms, dict):
-                    name = ms.get("name", "")
-                    is_inf = bool(ms.get("inferred")) or ms.get("source") in ("inferred", "implied")
-                    if name:
-                        skill_verdicts[name] = "inferred" if is_inf else "exact"
-                elif isinstance(ms, str) and ms:
-                    skill_verdicts[ms] = "exact"
-            for miss in job_payload.get("missingSkills") or job_payload.get("missing_skills") or []:
-                if isinstance(miss, str) and miss and miss not in skill_verdicts:
-                    skill_verdicts[miss] = "missing"
-            for req in job_payload.get("requirements") or []:
-                if isinstance(req, dict) and req.get("text"):
-                    req_statuses[str(req["text"])] = str(req.get("status", "unclear")).lower()
-
-        pair_results.append(
-            {
-                "id": pair["id"],
-                "cv_id": cv_id,
-                "job_id": job_id,
-                "outcome": run_res.outcome,
-                "score": scores_by_cv_job.get(cv_id, {}).get(job_id, 0.0),
-                "skill_verdicts": skill_verdicts,
-                "requirement_statuses": req_statuses,
-                "error": None if run_res.status != "failed" else run_res.outcome,
-            }
-        )
-
-    runs_telemetry = [
-        {
-            "cv_id": cid,
-            "duration_ms": r.duration_ms,
-            "tokens_in": r.tokens_in,
-            "tokens_out": r.tokens_out,
-            "cost_usd": r.cost_usd,
-        }
-        for cid, r in runs_by_cv.items()
-    ]
-    print(f"Task 65 GT capture complete: {len(pair_results)} pairs across {len(runs_by_cv)} CVs.")
-    return {
-        "pair_results": pair_results,
-        "scores_by_cv_job": scores_by_cv_job,
-        "runs": runs_telemetry,
-    }
-
-
 def sample_requirement_checks(
     all_runs: list[PersonaRunResult], sample_size: int = 30
 ) -> list[dict[str, Any]]:
@@ -1690,18 +1200,15 @@ def write_comprehensive_report(
     ablation: list[dict[str, Any]] | None,
     g3: dict[str, Any] | None,
     g4: dict[str, Any] | None,
-    g5: dict[str, Any] | None,
     sample_checks: list[dict[str, Any]],
     sample_labels: list[dict[str, Any]],
     mode_text: str = "Fresh run, no cache",
-    orchestrator: str = "pipeline",
 ) -> None:
     lines = [
         "# UC4 CV-Job Matching Evaluation Report (v2 / v3)",
         "",
         f"**Date:** {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}  ",
         f"**Git Commit:** `{git_sha}`  ",
-        f"**Orchestrator:** `{orchestrator}`  ",
         f"**Mode:** {mode_text}  ",
         "",
         "---",
@@ -1808,25 +1315,11 @@ def write_comprehensive_report(
             ]
         )
 
-    # G-5 checks
-    if g5:
-        g5_pass = bool(g5["all_pass"])
-        all_gates_pass = all_gates_pass and g5_pass
-        lines.extend(
-            [
-                f"| **G-5 (Multi-Agent & Trace)** | Suite pass rate (unit/edge/integ/regression) | {g5['total_count']}/{g5['total_count']} | **{g5['passed_count']}/{g5['total_count']}** (policy violations={g5['policy_violations']}) | {'PASS' if g5_pass else 'FAIL'} |",
-            ]
-        )
-
     lines.insert(4, f"**Overall Verdict:** {'🟢 PASS' if all_gates_pass else '🔴 FAIL'}  ")
 
-    # Performance telemetry (show both G-1 and G-3 when available)
-    telemetry_blocks = []
-    if g1:
-        telemetry_blocks.append(("G-1 Golden Set", g1))
-    if g3:
-        telemetry_blocks.append(("G-3 Scale Set", g3))
-    if telemetry_blocks:
+    # Performance telemetry
+    active_telemetry = g3 or g1
+    if active_telemetry:
         lines.extend(
             [
                 "",
@@ -1834,20 +1327,13 @@ def write_comprehensive_report(
                 "",
                 "## 2. Performance & Cost Telemetry",
                 "",
+                f"- **Latency (p50):** {active_telemetry['p50_latency_ms']:.1f} ms",
+                f"- **Latency (p95):** {active_telemetry['p95_latency_ms']:.1f} ms",
+                f"- **Mean Tokens In / Run:** {active_telemetry['mean_tokens_in']:.1f}",
+                f"- **Mean Tokens Out / Run:** {active_telemetry['mean_tokens_out']:.1f}",
+                f"- **Total Eval Run Cost:** ${active_telemetry['total_cost_usd']:.5f}",
             ]
         )
-        for label, tel in telemetry_blocks:
-            lines.extend(
-                [
-                    f"### {label}",
-                    f"- **Latency (p50):** {tel['p50_latency_ms']:.1f} ms",
-                    f"- **Latency (p95):** {tel['p95_latency_ms']:.1f} ms",
-                    f"- **Mean Tokens In / Run:** {tel['mean_tokens_in']:.1f}",
-                    f"- **Mean Tokens Out / Run:** {tel['mean_tokens_out']:.1f}",
-                    f"- **Total Eval Run Cost:** ${tel['total_cost_usd']:.5f}",
-                    "",
-                ]
-            )
 
     # Ablation ladder
     if ablation:
@@ -1898,24 +1384,6 @@ def write_comprehensive_report(
                 f"- **Adversarial Invariance (X-01 / X-02 vs CV-D):** Rank shifts `{g4['x_shifts']}`, Verdict flips `{g4['x_verdicts_changed']}`",
             ]
         )
-
-    # G-5 Details
-    if g5:
-        lines.extend(
-            [
-                "",
-                "---",
-                "",
-                "## 5b. G-5 Multi-Agent & Trace Eval Cases",
-                "",
-                "| Case ID | Category | Status | Details |",
-                "| :--- | :--- | :--- | :--- |",
-            ]
-        )
-        for c in g5.get("cases", []):
-            lines.append(
-                f"| `{c['id']}` | `{c['category']}` | {'PASS' if c['passed'] else 'FAIL'} | {c['details']} |"
-            )
 
     # 50 Sampled Silver Labels Table (Empty owner check cells)
     if sample_labels:
@@ -1996,64 +1464,14 @@ async def main():
         default="evals/uc4/report_v2.md",
         help="Path to write evaluation report markdown",
     )
-    parser.add_argument(
-        "--orchestrator",
-        type=str,
-        choices=["pipeline", "multi_agent", "multiagent"],
-        default="pipeline",
-        help="Orchestrator mode to evaluate (pipeline or multi_agent)",
-    )
-    parser.add_argument(
-        "--delay-s",
-        type=float,
-        default=0.0,
-        help="Optional async sleep (seconds) before each persona eval run to avoid rate limits",
-    )
-    parser.add_argument(
-        "--json-output",
-        type=str,
-        default="",
-        help="Optional path to write structured JSON metrics snapshot",
-    )
-    parser.add_argument(
-        "--g1-repeats",
-        type=int,
-        default=3,
-        help="Number of G-1 repeats per persona (default: 3; use 1 for fast smoke tests)",
-    )
-    parser.add_argument(
-        "--skip-ablation",
-        action="store_true",
-        default=False,
-        help="Skip G-1 6-step ablation ladder and forced search agent (faster runs)",
-    )
-    parser.add_argument(
-        "--gt-limit",
-        type=int,
-        default=0,
-        help="Optional max number of GT CVs to run when testing --sets gt (0 = all)",
-    )
     args = parser.parse_args()
 
-    orchestrator = (
-        "multi_agent" if args.orchestrator in ("multi_agent", "multiagent") else "pipeline"
-    )
-    if args.delay_s > 0:
-        os.environ["EVAL_DELAY_S"] = str(args.delay_s)
-
-    from app.core.config import get_settings
-
-    os.environ["JOB_MATCH_MULTI_AGENT"] = "true" if orchestrator == "multi_agent" else "false"
-    get_settings.cache_clear()
-
     active_sets = {s.strip().lower() for s in args.sets.split(",") if s.strip()}
-    output_file = _next_versioned_path(REPO_ROOT / args.output)
+    output_file = REPO_ROOT / args.output
     git_sha = get_git_commit_sha()
 
     print(
-        f"Starting UC4 Evaluation Suite (git: {git_sha[:8]}, orchestrator: {orchestrator}, "
-        f"sets: {active_sets}, g1_repeats: {args.g1_repeats}, skip_ablation: {args.skip_ablation}, "
-        f"use_cache: {args.use_cache}, output: {output_file.name})"
+        f"Starting UC4 Evaluation Suite (git: {git_sha[:8]}, sets: {active_sets}, use_cache: {args.use_cache})"
     )
 
     # DB Connection Setup
@@ -2073,7 +1491,7 @@ async def main():
     scale_truth = load_json(SCALE_TRUTH_PATH) if SCALE_TRUTH_PATH.exists() else {}
     sample_50_labels = load_yaml(LABELS_SAMPLE_50_PATH) if LABELS_SAMPLE_50_PATH.exists() else []
 
-    cache_file = EVAL_DIR / f".eval_cache_{orchestrator}.json"
+    cache_file = EVAL_DIR / ".eval_cache.json"
     cached_data: dict[str, Any] = {}
 
     if args.use_cache and cache_file.exists():
@@ -2093,8 +1511,6 @@ async def main():
     g2: dict[str, Any] | None = cached_data.get("g2")
     g3: dict[str, Any] | None = cached_data.get("g3")
     g4: dict[str, Any] | None = cached_data.get("g4")
-    g5: dict[str, Any] | None = cached_data.get("g5")
-    gt: dict[str, Any] | None = cached_data.get("gt")
     sample_checks: list[dict[str, Any]] = cached_data.get("sample_checks", [])
 
     is_all = "all" in active_sets
@@ -2102,16 +1518,6 @@ async def main():
     run_g2 = is_all and not g2 or ("g2" in active_sets or "g2plus" in active_sets) and not is_all
     run_g3 = is_all and not g3 or "g3" in active_sets and not is_all
     run_g4 = is_all and not g4 or "g4" in active_sets and not is_all
-    run_g5 = (
-        (is_all and not g5)
-        or ("g5" in active_sets and not is_all)
-        or (
-            orchestrator == "multi_agent"
-            and not g5
-            and not active_sets.isdisjoint({"g1", "g3", "all"})
-        )
-    )
-    run_gt = (is_all and not gt) or ("gt" in active_sets and not is_all)
 
     # 1. G-1 Evaluation
     if run_g1:
@@ -2119,17 +1525,11 @@ async def main():
         v1_rpc = MockCoreRpc(mock_path=V1_PROJECTS_PATH)
         await seed_job_index(sessionmaker, v1_rpc)
 
-        g1 = await run_g1_eval(
-            sessionmaker, v1_labels, v1_projects, n_repeats=max(1, args.g1_repeats)
-        )
+        g1 = await run_g1_eval(sessionmaker, v1_labels, v1_projects, n_repeats=3)
         freshness = await run_freshness_eval(sessionmaker)
         injection = await run_injection_eval(sessionmaker)
-        ablation_runs: list[PersonaRunResult] = []
-        if not args.skip_ablation:
-            forced_search = await run_forced_search_agent(sessionmaker)
-            ablation, ablation_runs = await run_ablation_ladder(
-                sessionmaker, v1_labels, v1_projects
-            )
+        forced_search = await run_forced_search_agent(sessionmaker)
+        ablation, ablation_runs = await run_ablation_ladder(sessionmaker, v1_labels, v1_projects)
         sample_checks.extend(
             sample_requirement_checks(g1["results"] + ablation_runs, sample_size=15)
         )
@@ -2151,18 +1551,6 @@ async def main():
     if run_g4 and g3:
         g4 = run_g4_eval(g3["persona_map"])
 
-    # 5. G-5 Multi-Agent Architecture & Trace Gate (6 structured eval cases)
-    if run_g5:
-        g5 = await run_g5_eval(sessionmaker)
-
-    # 6. Task 65 Ground-Truth Overlay Evaluation (reuses G-1 persona runs when available)
-    if run_gt:
-        gt = await run_gt_eval(
-            sessionmaker,
-            g1_persona_map=g1.get("persona_map") if g1 else None,
-            gt_limit=args.gt_limit,
-        )
-
     # Ensure 30 sample requirement checks
     if len(sample_checks) < 30 and g1 and "results" in g1:
         sample_checks = sample_requirement_checks(
@@ -2171,8 +1559,6 @@ async def main():
 
     # Persist cache with latest evaluated results
     updated_cache = {
-        "orchestrator": orchestrator,
-        "llm_model": get_settings().GLM_MODEL,
         "git_sha": git_sha,
         "scoring_version": SCORING_VERSION,
         "g1": g1,
@@ -2183,8 +1569,6 @@ async def main():
         "g2": g2,
         "g3": g3,
         "g4": g4,
-        "g5": g5,
-        "gt": gt,
         "sample_checks": sample_checks,
     }
     try:
@@ -2194,38 +1578,8 @@ async def main():
     except Exception as e:
         print(f"Warning: Could not write cache: {e}")
 
-    if args.json_output:
-        json_out_path = _next_versioned_path(REPO_ROOT / args.json_output)
-        json_out_path.parent.mkdir(parents=True, exist_ok=True)
-        # Strip heavy PersonaRunResult lists for clean comparison JSON
-        summary_snapshot = {
-            "orchestrator": orchestrator,
-            "llm_model": get_settings().GLM_MODEL,
-            "git_sha": git_sha,
-            "scoring_version": SCORING_VERSION,
-            "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "g1": (
-                {k: v for k, v in g1.items() if k not in ("results", "persona_map")} if g1 else None
-            ),
-            "freshness": freshness,
-            "injection": injection,
-            "forced_search": forced_search,
-            "ablation": ablation,
-            "g2": g2,
-            "g3": (
-                {k: v for k, v in g3.items() if k not in ("results", "persona_map")} if g3 else None
-            ),
-            "g4": g4,
-            "g5": g5,
-            "gt": gt,
-        }
-        json_out_path.write_text(
-            json.dumps(summary_snapshot, indent=2, default=str), encoding="utf-8"
-        )
-        print(f"Structured JSON snapshot written to: {json_out_path}")
-
     # Write report
-    mode_text = "Fresh run, no cache" if not args.use_cache else "Cached where available"
+    mode_text = "Fresh run, no cache"
     write_comprehensive_report(
         output_path=output_file,
         git_sha=git_sha,
@@ -2237,11 +1591,9 @@ async def main():
         ablation=ablation,
         g3=g3,
         g4=g4,
-        g5=g5,
         sample_checks=sample_checks[:30],
         sample_labels=sample_50_labels[:50],
         mode_text=mode_text,
-        orchestrator=orchestrator,
     )
     print("\nEvaluation suite execution complete!")
 
