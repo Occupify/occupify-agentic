@@ -31,11 +31,13 @@ async def test_offer_replay_and_new_readonly_turn_do_not_repeat_or_compose(
         first = await turn(test_db, mock_user, sid)
         replay = await turn(test_db, mock_user, sid)
     assert first.reply == replay.reply and len(calls) == 1 and not compositions
-    assert INVITATION in first.reply and first.state["stage"] == "COLLECTING"
+    assert INVITATION not in first.reply and first.state["stage"] == "COLLECTING"
+    assert "bổ sung giá khởi điểm" in first.reply
     assert all(first.state["slots"][f]["status"] == "SET" for f in FACTS)
     with models({"mode": "progress"}, inputs=compositions):
         progress = await turn(test_db, mock_user, sid, "Cho tôi xem tiến độ", "progress")
     assert INVITATION not in progress.reply and not compositions
+    assert "bổ sung mức kinh nghiệm" in progress.reply
     assert progress.state["revision"] == first.state["revision"]
     assert FACTS["title"] in progress.reply and progress.state["active_preview"] is None
 
@@ -68,6 +70,8 @@ async def test_model_interpreted_natural_view_request_uses_committed_facts_not_f
     test_db, mock_user, monkeypatch, message
 ):
     sid, before = await collected(test_db, mock_user, monkeypatch)
+    with models({"optional_deferred": True}):
+        await turn(test_db, mock_user, sid, "Phần bổ sung để sau nhé", "optional-defer")
     calls, compositions = [], []
     with models({"mode": "preview", "view_requested": True}, calls=calls, inputs=compositions):
         result = await turn(test_db, mock_user, sid, message, "view")
@@ -127,10 +131,12 @@ async def test_delivery_failure_reserves_offer_but_does_not_claim_delivered_or_r
             await turn(test_db, mock_user, sid)
         repo = ProjectDraftReviewRepository(test_db, mock_user)
         state = await repo.get(sid)
-        assert await repo.view_offer_status(state) == "pending"
+        assert (await repo.optional_walk_context(sid))["status"] == "pending"
+        assert await repo.view_offer_status(state) == "none"
         result = await turn(test_db, mock_user, sid)
-        assert INVITATION in result.reply and len(calls) == 1 and not inputs
-        assert await repo.view_offer_status(await repo.get(sid)) == "delivered"
+        assert INVITATION not in result.reply and len(calls) == 1 and not inputs
+        assert "bổ sung giá khởi điểm" in result.reply
+        assert (await repo.optional_walk_context(sid))["status"] == "delivered"
 
 
 async def test_fact_edit_invalidates_preview_and_renews_view_offer_without_composing(

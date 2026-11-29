@@ -41,7 +41,6 @@ from app.features.project_drafts.diagnostics import (
     model_message_evidence,
     record_evidence,
 )
-from app.features.project_drafts.guidance import optional_offer_fields
 from app.features.project_drafts.history import prepare_history
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
 from app.features.project_drafts.service import ProjectDraftService
@@ -54,6 +53,7 @@ from app.features.project_drafts.trace import (
     trace_event,
     trace_scope,
 )
+from app.features.project_drafts.turn_policy import plan_optional_walk, resolve_view
 from app.features.project_drafts.understanding import Understanding
 from app.llm.glm import get_model_settings
 from app.privacy.gate import clean
@@ -408,9 +408,11 @@ class ProjectDraftOrchestrator:
             self.session_id, active_choices(before)
         )
         offer_status = await self.repo.optional_offer_status(self.session_id)
+        walk_context = await self.repo.optional_walk_context(self.session_id)
         from app.features.project_drafts.review import review_repo
 
-        view_offer_status = await review_repo(self).view_offer_status(before)
+        view_offer = await review_repo(self).view_offer_context(before)
+        view_offer_status = view_offer["status"]
         from app.features.project_drafts.creation import repository as creation_repo
 
         creation_status = await creation_repo(self).latest(self.session_id)
@@ -473,6 +475,8 @@ class ProjectDraftOrchestrator:
             },
             "optional_offer_status": offer_status,
             "review_offer_status": view_offer_status,
+            "current_view_offer": view_offer,
+            "optional_walk": walk_context,
             "core_creation_status": {
                 k: creation_status[k]
                 for k in ("core_status", "core_preview_version", "creation_id")
@@ -526,6 +530,8 @@ class ProjectDraftOrchestrator:
                 skip_fields=[f.field_id for f in output.facts if f.status == "SKIPPED"],
                 authority="model_interpretation_only",
             )
+        output, view_decision = resolve_view(output, view_offer)
+        trace_event("view.intent_resolved", **view_decision)
         receipt_id = str(uuid.uuid4())
         state, changes, presentation = plan_turn(
             before, cleaned, output, receipt_id, display_ok, date_policy=self.date_policy
@@ -542,14 +548,25 @@ class ProjectDraftOrchestrator:
                     "Lịch sử hội thoại vượt giới hạn ngữ cảnh của model. Không cắt hay tóm tắt lịch sử; "
                     "các dữ kiện trước vẫn được giữ. Bạn có thể mở phiên mới để tiếp tục."
                 )
-        offered_fields = optional_offer_fields(state, changes, presentation, offer_status)
+        if view_decision["reason"] == "offer_not_current_or_delivered":
+            presentation["warning"] = (
+                "Lời mời xem chưa khớp bản hiện tại; bạn có thể yêu cầu xem bản tổng hợp ngay."
+            )
+        walk = plan_optional_walk(
+            state, output, walk_context, changes, presentation, cleaned, model_error
+        )
+        presentation |= {"optional_walk": walk, "view_decision": view_decision}
+        offered_fields = [walk["question"]] if walk["question"] else []
+        if not state.missing_required and not output.optional_requested:
+            presentation["question_focus"] = []
+
         if creation_status:
             from app.features.project_drafts.creation import status_text
 
             presentation["core_status_text"] = status_text(creation_status)
             presentation["core_creation_status"] = creation_status["core_status"]
         if offered_fields:
-            presentation |= {"optional_offer_version": 1, "optional_offer_fields": offered_fields}
+            presentation |= {"optional_offer_fields": offered_fields}
         if output.optional_deferred:
             presentation["optional_deferred"] = True
         observe_validation(before, state, output, changes, presentation)
@@ -571,7 +588,11 @@ class ProjectDraftOrchestrator:
         reply, questions = render_reply(
             state,
             changes,
-            presentation | {"mode": "preview"}
+            presentation
+            | {
+                "mode": "preview" if state.missing_required else "collect",
+                "question_focus": [],
+            }
             if output.view_requested and not model_error
             else presentation,
             await self.repo.asked_fields(self.session_id),
@@ -600,7 +621,7 @@ class ProjectDraftOrchestrator:
                 "tokens_in": tokens_in,
                 "tokens_out": tokens_out,
                 "model_output_completed": not model_error,
-                "understanding_contract_version": 2,
+                "understanding_contract_version": 3,
                 "evidence_policy": "llm_intent_not_exact_quote",
                 "source_text_digest": hashlib.sha256(cleaned.encode()).hexdigest(),
                 "cleaned_message": cleaned,

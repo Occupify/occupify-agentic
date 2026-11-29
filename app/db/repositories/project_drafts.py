@@ -428,6 +428,72 @@ class ProjectDraftRepository:
             raise DraftConflict("Existing chat identity has no authoritative Draft receipt")
         return receipt
 
+    async def optional_walk_context(self, session_id: str) -> dict:
+        """Only owned verified delivered questions advance the optional walk."""
+        state = await self.get(session_id)
+        rows = (
+            await self.db.scalars(
+                select(ProjectDraftTurnReceipt)
+                .where(ProjectDraftTurnReceipt.draft_id == state.draft_id)
+                .order_by(ProjectDraftTurnReceipt.created_at, ProjectDraftTurnReceipt.id)
+            )
+        ).all()
+        context = {"status": "none", "completed": [], "question": None, "deferred": False}
+        delivered = []
+        pending = False
+        for row in rows:
+            meta = row.outcome_metadata
+            walk = meta.get("optional_walk")
+            legacy = (
+                meta.get("optional_offer_fields")
+                if meta.get("optional_offer_version") == 1
+                else None
+            )
+            if not walk and not legacy:
+                continue
+            if row.execution_status != "DELIVERED":
+                pending |= bool((walk or {}).get("question") or legacy)
+                continue
+            message = await self.db.scalar(
+                select(ChatMessage).where(
+                    ChatMessage.id == row.message_id,
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.user_id == self.user_id,
+                    ChatMessage.role == "assistant",
+                    ChatMessage.status == "complete",
+                )
+            )
+            if (
+                not message
+                or message.run_id != meta.get("run_id")
+                or hashlib.sha256(message.display_text.encode()).hexdigest() != row.render_hash
+            ):
+                raise DraftConflict("Optional question delivery proof is inconsistent")
+            delivered.append((message.seq, row, walk, legacy))
+        # Recovery can link an old receipt to a later message: transcript order wins.
+        for _, row, walk, legacy in sorted(delivered, key=lambda item: item[0]):
+            if walk:
+                if walk.get("version") != 2:
+                    raise DraftConflict("Unknown optional walk receipt version")
+                context = {
+                    "status": "delivered",
+                    "completed": walk["completed"],
+                    "question": walk.get("question") or walk.get("retained_question"),
+                    "deferred": walk["deferred"],
+                    "receipt_id": row.id,
+                }
+            else:
+                context = {
+                    "status": "delivered",
+                    "completed": [],
+                    "question": legacy[0],
+                    "deferred": False,
+                    "receipt_id": row.id,
+                }
+        if pending:
+            context["status"] = "pending"
+        return context
+
     async def optional_offer_status(self, session_id: str) -> str:
         """Delivery proof across revisions, or a pending reservation; never a read ack."""
         import hashlib

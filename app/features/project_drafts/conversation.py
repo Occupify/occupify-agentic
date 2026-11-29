@@ -116,8 +116,8 @@ def plan_turn(
 ):
     date_policy = date_policy or DatePolicy()
     candidates, evidence, binding_issues = [], [], []
-    mutable = output.mode in {"collect", "select"} and not output.optional_deferred
-    selection = output.selection if mutable else None
+    mutable = output.mode in {"collect", "select"}
+    selection = output.selection if mutable and not output.optional_deferred else None
     selected, rejected, warning = resolve_selection(state, selection, display_verified)
     if output.mode == "select" and selection is None:
         warning = "Bạn vui lòng nói rõ phương án muốn chọn; chưa cập nhật từ câu tham chiếu."
@@ -126,6 +126,8 @@ def plan_turn(
         {selection.field_id} if selection and selection.field_id else {s.field_id for s in choices}
     )
     for fact in output.facts if mutable else []:
+        if fact.kind in {"inferred", "suggestion"}:
+            continue  # Neither inference nor an unaccepted AI option is an Employer update.
         if fact.kind == "reference":
             if selection is None:
                 warning = "Câu tham chiếu cần một bộ lựa chọn còn hiệu lực; chưa dùng làm nội dung dữ kiện."
@@ -270,7 +272,13 @@ def plan_turn(
                 }
             )
     batch_id = None
-    if output.proposal and mutable and selection is None and output.mode != "select":
+    if (
+        output.proposal
+        and mutable
+        and not output.optional_deferred
+        and selection is None
+        and output.mode != "select"
+    ):
         proposal = output.proposal
         try:
             if proposal.field_id in DATE_FIELDS:

@@ -82,7 +82,7 @@ async def seed(db, user):
     return svc
 
 
-async def test_complete_required_offers_once_without_mutating_optional_or_revision(
+async def test_complete_required_advances_questions_without_mutating_optional_or_revision(
     test_db, mock_user, monkeypatch
 ):
     from app.core.config import get_settings
@@ -101,7 +101,8 @@ async def test_complete_required_offers_once_without_mutating_optional_or_revisi
     second = await ProjectDraftOrchestrator(test_db, mock_user, "optional-chat").handle(
         "tiến độ", client_message_id="next", input_digest="d" * 64
     )
-    assert "Nếu muốn, bạn có thể bổ sung" not in second.reply
+    assert "Nếu muốn, bạn có thể bổ sung mức kinh nghiệm" in second.reply
+    assert "bổ sung giá khởi điểm" not in second.reply
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -134,7 +135,8 @@ async def test_offer_receipt_replay_and_new_revision_do_not_repeat(
     )
     assert (
         receipt.execution_status == "DELIVERED"
-        and receipt.outcome_metadata["optional_offer_version"] == 1
+        and receipt.outcome_metadata["optional_walk"]["version"] == 2
+        and receipt.outcome_metadata["optional_walk"]["question"] == "start_price"
     )
     replay = await client.post(
         "/ai/chat/messages",
@@ -159,7 +161,8 @@ async def test_offer_receipt_replay_and_new_revision_do_not_repeat(
     )
     assert (
         latest.status_code == 200
-        and "Nếu muốn, bạn có thể bổ sung" not in latest.json()["data"]["reply"]
+        and "bổ sung mức kinh nghiệm" in latest.json()["data"]["reply"]
+        and "bổ sung giá khởi điểm" not in latest.json()["data"]["reply"]
     )
 
 
@@ -184,7 +187,7 @@ async def test_failed_delivery_reserves_offer_without_claiming_it_was_shown(
         )
     assert failure.status_code == (200 if stream else 500)
     assert "UC5_V2_DELIVERY_FAILED" in failure.text and "event: delta" not in failure.text
-    assert await svc.repo.optional_offer_status("optional-chat") == "pending"
+    assert (await svc.repo.optional_walk_context("optional-chat"))["status"] == "pending"
     new = await client.post(
         "/ai/chat/messages",
         data={"sessionId": "optional-chat", "message": "tiến độ", "clientMessageId": "other"},
@@ -195,7 +198,7 @@ async def test_failed_delivery_reserves_offer_without_claiming_it_was_shown(
         data={"sessionId": "optional-chat", "message": "tiến độ", "clientMessageId": "retry"},
     )
     assert retry.status_code == 200 and "không bắt buộc" in retry.json()["data"]["reply"]
-    assert await svc.repo.optional_offer_status("optional-chat") == "delivered"
+    assert (await svc.repo.optional_walk_context("optional-chat"))["status"] == "delivered"
     assert (await svc.get_state("optional-chat")).revision == 2
 
 
@@ -298,7 +301,11 @@ async def test_optional_deferral_preserves_unset_and_cannot_accept_proposals(
     )
     after = await svc.get_state("optional-chat")
     assert after.slots == before.slots and after.revision == before.revision
-    assert "bổ sung sau" in result.reply and "Bước tiếp theo" not in result.reply
+    assert (
+        "bổ sung sau" in result.reply and "Bạn có muốn xem bản nháp tổng hợp không?" in result.reply
+    )
+    assert "Nếu muốn, bạn có thể bổ sung" not in result.reply
+    assert result.state["active_preview"] is None
 
 
 async def test_offer_delivery_proof_cannot_be_forged_or_read_across_owner(
@@ -319,13 +326,13 @@ async def test_offer_delivery_proof_cannot_be_forged_or_read_across_owner(
     with pytest.raises(AppError) as foreign:
         await ProjectDraftRepository(
             test_db, CurrentUser(user_id="foreign", role="USER")
-        ).optional_offer_status("optional-chat")
+        ).optional_walk_context("optional-chat")
     assert foreign.value.status_code == 404
     row = await test_db.get(ChatMessage, result.message_id)
     row.display_text = "synthetic tamper"
     await test_db.commit()
     with pytest.raises(AppError) as tamper:
-        await svc.repo.optional_offer_status("optional-chat")
+        await svc.repo.optional_walk_context("optional-chat")
     assert tamper.value.status_code == 409
 
 
@@ -387,10 +394,10 @@ async def test_failure_after_chat_commit_reconciles_offer_without_duplicate_mess
             await ProjectDraftOrchestrator(test_db, mock_user, "optional-chat").handle(
                 "tiến độ", client_message_id="offer", input_digest="c" * 64
             )
-    assert await svc.repo.optional_offer_status("optional-chat") == "pending"
+    assert (await svc.repo.optional_walk_context("optional-chat"))["status"] == "pending"
     result = await ProjectDraftOrchestrator(test_db, mock_user, "optional-chat").handle(
         "tiến độ", client_message_id="offer", input_digest="c" * 64
     )
     assert "không bắt buộc" in result.reply
     assert len((await test_db.scalars(select(ChatMessage))).all()) == 2
-    assert await svc.repo.optional_offer_status("optional-chat") == "delivered"
+    assert (await svc.repo.optional_walk_context("optional-chat"))["status"] == "delivered"

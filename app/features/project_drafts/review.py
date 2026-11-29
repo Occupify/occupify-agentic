@@ -177,6 +177,9 @@ async def complete(o, receipt, output, message, base_reply, run_id):
     if creation and output.mode == "progress" and not output.view_requested:
         return receipt  # Progress already contains current facts and actual send status.
     if not wants_view:
+        walk = receipt.outcome_metadata.get("optional_walk")
+        if walk and not walk.get("done"):
+            return receipt
         if (
             not source.active_preview
             and not output.proposal

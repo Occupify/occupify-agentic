@@ -365,8 +365,8 @@ def observe_validation(before, state, output, changes, presentation):
         after = next((c["after"] for c in matching if "after" in c), None)
         if (
             output.mode not in {"collect", "select"}
-            or output.optional_deferred
-            or fact.kind == "reference"
+            or (output.optional_deferred and output.mode == "select")
+            or fact.kind in {"reference", "inferred", "suggestion"}
         ):
             outcome = "ignored"
         elif codes:

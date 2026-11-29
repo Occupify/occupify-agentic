@@ -58,7 +58,9 @@ def validate_slots(state, policy):
         raise ValueError("END_BEFORE_START")
 
 
-def snapshot_content(state: DraftState, candidate: DescriptionCandidate, policy):
+def snapshot_content(
+    state: DraftState, candidate: DescriptionCandidate, policy, *, render_version=2
+):
     validate_slots(state, policy)
     if candidate.input_hash != state.input_hash() or candidate.input_revision > state.revision:
         raise ValueError("STALE_DESCRIPTION")
@@ -86,7 +88,7 @@ def snapshot_content(state: DraftState, candidate: DescriptionCandidate, policy)
                 else None,
                 "rejected_candidate": issue.model_dump(mode="json") if issue else None,
             }
-    return {
+    content = {
         "policy_version": 1,
         "input_hash": state.input_hash(),
         "facts": {k: v.model_dump(mode="json") for k, v in state.slots.items()},
@@ -94,6 +96,11 @@ def snapshot_content(state: DraftState, candidate: DescriptionCandidate, policy)
         "body_json": canonical_json(body),
         "omissions": omissions,
     }
+    if render_version == 2:
+        content["render_version"] = 2
+    elif render_version != 1:
+        raise ValueError("UNKNOWN_PREVIEW_RENDER_VERSION")
+    return content
 
 
 def new_code():
@@ -107,7 +114,7 @@ def confirmation_command(message):
     return match[1] if match else None
 
 
-def render_preview(content, version, revision, content_hash, code):
+def _render_legacy_preview(content, version, revision, content_hash, code):
     body = json.loads(content["body_json"], parse_float=Decimal)
     lines = [
         f"Preview bản nháp #{version} · revision {revision}",
@@ -159,6 +166,79 @@ def render_preview(content, version, revision, content_hash, code):
         "Nếu duyệt đúng toàn bộ Preview trên, copy và gửi riêng nguyên câu:",
         f"XÁC NHẬN BẢN NHÁP {code}",
         "Có thể yêu cầu sửa/viết lại hoặc chưa đồng ý; optional không bắt buộc.",
+    ]
+    return "\n".join(lines)
+
+
+PERIOD_LABELS = {
+    "FIXED": "Trọn gói",
+    "HOURLY": "Theo giờ",
+    "DAY": "Theo ngày",
+    "WEEKLY": "Theo tuần",
+    "MONTHLY": "Theo tháng",
+}
+OPTIONAL_LABELS = {
+    "startPrice": "Giá khởi điểm",
+    "experienceLevel": "Mức kinh nghiệm",
+    "startDate": "Ngày bắt đầu",
+    "endDate": "Ngày kết thúc",
+    "dueDate": "Hạn bàn giao",
+}
+
+
+def render_preview(content, version, revision, content_hash, code):
+    render_version = content.get("render_version", 1)
+    if render_version == 1:
+        return _render_legacy_preview(content, version, revision, content_hash, code)
+    if render_version != 2:
+        raise ValueError("UNKNOWN_PREVIEW_RENDER_VERSION")
+    body = json.loads(content["body_json"], parse_float=Decimal)
+    lines = [
+        "Bản nháp dự án",
+        f"Tên dự án: {body['title']}",
+        "",
+        "Mô tả đầy đủ:",
+        body["description"],
+        "",
+        f"Cách tính giá: {PERIOD_LABELS[body['period']]}",
+    ]
+    for key, label in OPTIONAL_LABELS.items():
+        if key in body:
+            value = body[key]
+            if key == "experienceLevel":
+                value = {"ENTRY": "Cơ bản", "INTERMEDIATE": "Trung cấp", "EXPERT": "Chuyên gia"}[
+                    value
+                ]
+            lines.append(f"{label}: {value}")
+        else:
+            omission = content["omissions"][key]
+            status = {
+                "UNSET": "chưa cung cấp",
+                "UNKNOWN": "chưa quyết định",
+                "SKIPPED": "đã bỏ qua",
+            }[omission["status"]]
+            pending = omission.get("pending_date")
+            detail = "; đã giữ phần ngày, còn thiếu giờ hoặc mốc rõ ràng" if pending else ""
+            if omission.get("rejected_candidate"):
+                detail += "; giá trị trước chưa hợp lệ"
+            lines.append(f"{label}: {status}{detail}; chưa gửi thông tin này")
+    for field, label in [("audience", "Đối tượng"), ("exclusions", "Phần không thực hiện")]:
+        slot = content["facts"][field]
+        lines.append(
+            f"{label}: {slot['value']}"
+            if slot["status"] == "SET"
+            else f"{label}: chưa cung cấp"
+            if slot["status"] == "UNSET"
+            else f"{label}: "
+            + {"UNKNOWN": "chưa quyết định", "SKIPPED": "đã bỏ qua"}[slot["status"]]
+        )
+    lines += [
+        "",
+        "Thông tin bổ sung không bắt buộc; những mục chưa có sẽ không gửi sang Core.",
+        "Chỉ bản nháp trên Agent; chưa tạo Project/Job trên Core.",
+        "Nếu duyệt đúng toàn bộ bản nháp trên, copy và gửi riêng nguyên câu:",
+        f"XÁC NHẬN BẢN NHÁP {code}",
+        "Bạn có thể yêu cầu sửa hoặc viết lại trước khi duyệt. Duyệt bản nháp chưa phải xác nhận tạo Project thật.",
     ]
     return "\n".join(lines)
 

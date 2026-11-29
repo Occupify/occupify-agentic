@@ -73,7 +73,7 @@ async def test_required_facts_create_current_full_preview_after_commit(
         draft_agent.override(
             model=understanding(
                 {
-                    "view_requested": True,
+                    "view_action": "request_now",
                     "facts": [{"field_id": k, "value": v} for k, v in FACTS.items()],
                 }
             )
@@ -117,7 +117,7 @@ def models(output, *, description=DESCRIPTION, inputs=None, calls=None):
 
 def facts(values=None, *, view=False):
     return {
-        "view_requested": view,
+        "view_action": "request_now" if view else "none",
         "facts": [{"field_id": k, "value": v} for k, v in (values or FACTS).items()],
     }
 
@@ -162,7 +162,7 @@ async def test_full_preview_confirmation_and_exact_decimal_export_have_no_extra_
         assert (
             DESCRIPTION in first.reply
             and "9999999999.99" in first.reply
-            and "dueDate: không gửi" in first.reply
+            and "Hạn bàn giao: chưa cung cấp" in first.reply
         )
         assert digest(row.snapshot["content"]) == row.content_hash
         assert '"startPrice":9999999999.99' in row.snapshot["content"]["body_json"]
@@ -284,7 +284,9 @@ async def test_edit_rewrite_reject_invalidate_codes_but_keep_immutable_history(
     )
     with pytest.raises(AppError):
         await turn(test_db, mock_user, sid, "XÁC NHẬN BẢN NHÁP " + old.confirmation_code, "stale")
-    with models({"view_requested": True, "facts": [{"field_id": "title", "value": "New Title"}]}):
+    with models(
+        {"view_action": "request_now", "facts": [{"field_id": "title", "value": "New Title"}]}
+    ):
         await turn(test_db, mock_user, sid, "Sửa tên", "edit")
     state = await ProjectDraftService(test_db, mock_user).get_state(sid)
     assert state.active_preview.version == 3 and state.active_confirmation is None

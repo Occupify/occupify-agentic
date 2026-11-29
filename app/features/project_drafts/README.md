@@ -29,7 +29,7 @@ integration là bước riêng sau retirement review, được mô tả bên dư
 
 ## Contract hiện tại
 
-- Understanding contract v2: mode collect/select/clarify/advice/explain/progress/preview,
+- Understanding contract v3: mode collect/select/clarify/advice/explain/progress/preview,
   typed facts.value + optional debug quote/legacy normalized_value, proposal, advice,
   focus, structured selection, optional_requested/deferred. Một validation retry,
   request limit2; không model-owned owner/stage/final approval/Core operation.
@@ -159,7 +159,7 @@ Không thêm bảng/cột/migration; schema_version vẫn 2. Input date-only sta
 DATE_TIME_REQUIRED, **không phải UNKNOWN/SKIPPED hoặc valid LocalDateTime**.
 Unknown/skip explicit giữ semantics cũ. Để bổ sung giờ, gửi lại **ngày cùng giờ**
 trong yêu cầu mới để model hiểu cập nhật; không tự promote pending từ lượt trước. Dates vẫn optional: không
-hỏi ngày cho mọi Draft chỉ vì field còn UNSET. Metadata này có trong response,
+buộc điền ngày cho Draft chỉ vì field còn UNSET; câu hỏi optional trong walk có thể bỏ qua. Metadata này có trong response,
 State/history/checkpoint/receipt theo CAS; default trace vẫn không raw/date content.
 
 Relation nhỏ: due quote `N ngày sau ngày kết thúc [dự án]`, N nguyên 0..3650,
@@ -220,34 +220,27 @@ contract đã duyệt; money/UI và semantic errors tổng quát không tự đ�
 Không migration/rollout/restart/eval/live trong patch; Owner tự thử sau review và
 restart theo phối hợp Lead, dùng request ID mới để nhận response theo source mới.
 
-## Optional invitation và bố cục plaintext
+## Optional walk và bố cục plaintext
 
-Khi required đã đủ và không có proposal/câu hỏi/pending-date/rejected input cần
-xử lý trước, backend có thể mời bổ sung một optional hoặc một cặp liên quan, rõ
-không bắt buộc/có thể bỏ qua hoặc để sau. Ưu tiên ngân sách, rồi các nhóm còn UNSET.
-Đây là **một generic offer cho Draft**, không chuỗi hỏi mọi optional và không gate
-readiness. Specific optional focus/input và advice/explain được xử lý trước.
-Không sửa UNSET/UNKNOWN/SKIPPED hoặc tăng fact revision chỉ vì mời. Generic offer cũng
-được xét sau select hợp lệ đã đủ required, nhưng không chen unresolved warning.
+Sau required, hỏi lần lượt start_price → experience_level → start_date → end_date →
+due_date → audience → exclusions; mỗi câu rõ không bắt buộc/bỏ qua/bổ sung sau.
+Có thể cung cấp nhiều field cùng lượt; field SET/UNKNOWN/SKIPPED hoặc có ngày
+pending được giữ và không bị ép điền lại. Sau câu hỏi đã DELIVERED, một user turn
+thật có thể trả lời hoặc đi tiếp: field không trả lời vẫn UNSET, chỉ receipt ghi
+moved_past, không massSKIPPED/timeout. Advice/clarify/current choices tạm dừng câu
+hỏi chung; partial answer + optional_deferred vẫn giữ direct facts của lượt đó.
 
-Receipt metadata `optional_offer_version=1` + `optional_offer_fields` giữ offer.
-COMMITTED là pending reservation (không gọi đã hiển thị), tránh phát thêm offer khi
-recovery; DELIVERED phải có owned complete ChatMessage/hash proof. Đây chỉ là ready
-for delivery, không client-read ack. Check xuyên revisions, không last-N hoặc
-asked_fields current-revision; cùng ID retry/replay giữ exact text. Không table/DDL.
-Một offer pending chưa retry có thể giữ reservation; không ảnh hưởng business
-readiness. Dùng session busy guard hiện có cho API; không thêm offer transaction
-engine. Deferral hiện do understanding phân loại optional_deferred (không còn exact phrase
-shortcut trước model); backend không mutation facts/proposal trong deferral, không
-massSKIP/accept. Metadata DELIVERED vẫn không chứng minh client đã đọc.
+Receipt JSON optional_walk v2 giữ completed/question/retained_question/deferred,
+previous receipt/field và transition. Reader owner/version-bound kiểm assistant
+message/session/user/run/hash/status trước dùng; order theo ChatMessage.seq để
+receipt cũ vừa recovery delivery không bị xếp sai. Reservation chưa delivery chặn
+advance, replay cùng request không thêm model/question/facts/revision. Legacy v1
+one-off offer vẫn được đọc như một câu đã giao, không auto-backfill slots/data.
 
-Renderer V2 dùng các block không rỗng: Trao đổi, Tiến độ bản nháp (bullets), Bước
-tiếp theo. Dòng trống + divider plaintext, options/labels giữ nguyên. Frontend
-textContent/pre-wrap hỗ trợ sẵn; không API/frontend/global CSS change. No JSON hoặc
-M3/M4 labels mới cho Employer. State planned chỉ được phát sau existing commit/
-readback/chat-save/link, partial failure không leak success delta. Response lịch
-sử replay nguyên văn; không reformat/rewrite DB. Multi-select Deliverables đã có structured resolver ở intent fix; không autorepair
-literal Deliverables cũ hoặc thay UI/global chat.
+Kết thúc/hoãn walk chỉ mời xem, không composition/Preview. Không hỏi optional và
+mời xem đồng thời. User chủ động xin xem sớm được ưu tiên nếu required đủ; optional
+omissions không chặn. Pending dates giữ nguyên precision/raw và D1, không gán00:00.
+Bố cục Trao đổi / Tiến độ bản nháp / Bước tiếp theo vẫn server-owned sau commit.
 
 ## Full owned history và stable prefix
 
@@ -321,16 +314,19 @@ restart app hoặc đọc/sửa lại DB manual trong patch.
 
 ## M4 — mời xem, description, immutable Preview, xác nhận và payload
 
-Đủ năm required groups chỉ ghi facts và mời nhẹ xem bản nháp tổng hợp, không tự
-gọi composition, tạo Preview hay READY. Lời mời giữ metadata receipt theo input
+Đủ năm required groups chỉ ghi facts rồi hỏi optional theo walk; khi walk xong/
+hoãn mới mời nhẹ xem bản nháp tổng hợp. Không tự gọi composition, tạo Preview hay READY. Lời mời giữ metadata receipt theo input
 hash, phân biệt pending/delivered/deferred; không tăng fact revision. Same-ID
 retry giữ response, không phát lại model; hoãn xem không SKIP optional/đổi facts.
 Một hash đã mời không bị hỏi lại mỗi tin; facts thay đổi tạo context mới.
 
-Understanding hiện có thêm mode rewrite/reject_preview/export và hai cờ
-view_requested/view_deferred. LLM hiểu yêu cầu tự nhiên (bản tổng hợp/xem lại dự
+Understanding hiện có thêm mode rewrite/reject_preview/export và trường
+view_action (none/request_now/accept_offer/defer). Legacy collect+view_requested
+không tự cấp current view. accept_offer cần receipt ID đúng lời mời đã delivery,
+current hash/revision và last assistant message; request_now là explicit intent
+hiện tại do cùng understanding call hiểu, không cần offer trước. LLM hiểu yêu cầu tự nhiên (bản tổng hợp/xem lại dự
 án/đồng ý xem sau lời mời), không keyword gate. Progress thông thường trả dữ kiện;
-nếu context xin toàn bản nháp thì mode preview hoặc view_requested. Progress có
+nếu context xin toàn bản nháp thì mode preview hoặc view_action=request_now. Progress có
 Preview current có thể hiển thị lại snapshot. Đồng ý XEM không là approval cuối.
 Facts+view có thể cùng lượt: commit facts rồi composition trên persisted State.
 
@@ -458,3 +454,34 @@ cũ không hiểu send lifecycle và có thể nói thiếu trạng thái: **kh�
 binary trước integration khi có creation records**. Rollback cần compatible reader,
 giữ receipts/claim và tắt caller mới theo quy trình riêng, không xóa record rồi gửi
 lại. Patch đang MERGING: không stage/commit/finish merge; chờ Auditor/Owner.
+
+
+## Lead96 — current view / period / clean Preview, compatibility
+
+Period không được mặc định FIXED từ loại website hoặc câu xin viết draft. Prompt
+chỉ phát update cho Employer choice; kind=inferred/suggestion không đi Fact update,
+reference vẫn resolve stored choices. Broad scope User nói cùng lượt xin gợi ý vẫn
+có thể là update, chi tiết AI chưa chọn không thành fact. Đây là semantic instruction
+và bounded typed guard, không chứng minh model không bao giờ gán nhầm kind/update.
+Không exact quote/span/alias gate, không extra classifier/model call hoặc auto repair.
+
+Raw Understanding giữ ở owned trace trước resolve_view. Receipt view_decision v2
+lưu interpreted_action/legacyflag/enabled/reason/offer IDs; typed flag không là
+proof hiểu tiếng Việt. Metadata trace vẫn safe publicfeed, full content owned detail.
+
+Snapshot mới có content.render_version=2; title/description exact, cách giá tiếng
+Việt, optional status/omission và confirm instruction. Không raw source/hash/revision/
+provenance mặc định trong Employer Preview. Numeric startPrice không có currency
+key/default/conversion. Internal facts/hash/qualifiers/provenance vẫn trong snapshot
+và owned trace. Description instructions phân biệt period và thời lượng, không
+regex sửa text khi publish; Employer xem chính description sẽ export.
+
+Missing render_version là legacy v1: giữ nguyên old render bytes và recompute hash
+bằng v1, display/confirm/export/replay không reformat historical message. Unsupported
+render version fail closed. No DDL, không đổi State schema_version=2 hoặc data cũ.
+Rollback binary cũ không hiểu render_version2/hash; cần giữ compatible reader hoặc
+code mới với rollout disabled, không downgrade rồi sửa/xóa snapshot. Receipt JSON
+mới additive, không backfill. Giữ multi-acceptance rollback limitation đã ghi trước.
+
+Chưa có provider/live/GLM semantic/Core-created proof. User tự restart/refresh sau
+review; Builder không sửa Owner DB/session cũ, không stage/commit merge hoặc eval.

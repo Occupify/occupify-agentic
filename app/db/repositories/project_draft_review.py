@@ -28,6 +28,9 @@ from app.features.project_drafts.trace import trace_event
 
 class ProjectDraftReviewRepository(ProjectDraftRepository):
     async def view_offer_status(self, state):
+        return (await self.view_offer_context(state))["status"]
+
+    async def view_offer_context(self, state):
         current = await self.get(state.session_id)  # Owner/version before receipt/message reads.
         if current.revision != state.revision:
             raise DraftConflict()
@@ -44,7 +47,7 @@ class ProjectDraftReviewRepository(ProjectDraftRepository):
             ):
                 continue
             if row.execution_status != "DELIVERED":
-                return "pending"
+                return {"status": "pending", "acceptance_eligible": False}
             message = await self.db.scalar(
                 select(ChatMessage).where(
                     ChatMessage.id == row.message_id,
@@ -60,8 +63,30 @@ class ProjectDraftReviewRepository(ProjectDraftRepository):
                 or hashlib.sha256(message.display_text.encode()).hexdigest() != row.render_hash
             ):
                 raise DraftConflict("View invitation delivery proof is inconsistent")
-            return "deferred" if meta.get("view_deferred") else "delivered"
-        return "none"
+            latest_message = await self.db.scalar(
+                select(ChatMessage)
+                .where(
+                    ChatMessage.session_id == state.session_id,
+                    ChatMessage.user_id == self.user_id,
+                    ChatMessage.role == "assistant",
+                    ChatMessage.status == "complete",
+                )
+                .order_by(ChatMessage.seq.desc())
+                .limit(1)
+            )
+            deferred = bool(meta.get("view_deferred"))
+            return {
+                "status": "deferred" if deferred else "delivered",
+                "acceptance_eligible": bool(
+                    not deferred
+                    and latest_message
+                    and latest_message.id == row.message_id
+                    and row.revision_after == state.revision
+                ),
+                "receipt_id": row.id,
+                "message_id": row.message_id,
+            }
+        return {"status": "none", "acceptance_eligible": False}
 
     async def next_version(self, session_id):
         state = await self.get(session_id)
@@ -99,7 +124,14 @@ class ProjectDraftReviewRepository(ProjectDraftRepository):
         content = row.snapshot["content"]
         if (
             digest(content) != row.content_hash
-            or digest(snapshot_content(state, state.description_candidate, self.date_policy))
+            or digest(
+                snapshot_content(
+                    state,
+                    state.description_candidate,
+                    self.date_policy,
+                    render_version=content.get("render_version", 1),
+                )
+            )
             != row.content_hash
         ):
             raise DraftConflict("Preview content/hash no longer matches current facts")

@@ -75,6 +75,17 @@ def question_help(field_id: FieldId) -> str:
     return f"{guide.explanation} {guide.writing_hint}"
 
 
+OPTIONAL_ORDER = (
+    FieldId.START_PRICE,
+    FieldId.EXPERIENCE,
+    FieldId.START_DATE,
+    FieldId.END_DATE,
+    FieldId.DUE_DATE,
+    FieldId.AUDIENCE,
+    FieldId.EXCLUSIONS,
+)
+
+
 OPTIONAL_GROUPS = (
     (FieldId.START_PRICE,),
     (FieldId.START_DATE, FieldId.END_DATE),

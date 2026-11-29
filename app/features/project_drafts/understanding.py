@@ -34,7 +34,7 @@ class ExtractedFact(Contract):
     quote: str | None = Field(default=None, max_length=5000)
     status: Literal["SET", "UNKNOWN", "SKIPPED"] = "SET"
     normalized_value: str | None = None
-    kind: Literal["update", "reference"] = "update"
+    kind: Literal["update", "reference", "inferred", "suggestion"] = "update"
 
 
 class Selection(Contract):
@@ -92,6 +92,8 @@ class Understanding(Contract):
     selection: Selection | None = None
     optional_requested: bool = False
     optional_deferred: bool = False
+    view_action: Literal["none", "request_now", "accept_offer", "defer"] = "none"
+    view_offer_receipt_id: str | None = Field(default=None, max_length=100)
     view_requested: bool = False
     view_deferred: bool = False
 

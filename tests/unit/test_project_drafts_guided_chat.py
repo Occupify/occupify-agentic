@@ -650,7 +650,7 @@ async def test_synthetic_trace_links_understanding_validation_and_committed_stat
             ProjectDraftTurnReceipt.message_id == result.message_id
         )
     )
-    assert receipt.outcome_metadata["understanding_contract_version"] == 2
+    assert receipt.outcome_metadata["understanding_contract_version"] == 3
 
 
 @pytest.mark.parametrize(

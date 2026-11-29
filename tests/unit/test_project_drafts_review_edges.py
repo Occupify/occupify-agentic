@@ -18,7 +18,7 @@ from app.features.project_drafts.service import ProjectDraftService
 from tests.unit.test_project_drafts_review import FACTS, confirm, facts, models, ready, seed, turn
 
 
-async def test_collect_complete_facts_only_invites_view_and_does_not_compose(
+async def test_collect_complete_facts_asks_optional_without_view_or_composition(
     test_db, mock_user, monkeypatch
 ):
     sid = await seed(test_db, mock_user, monkeypatch)
@@ -28,7 +28,8 @@ async def test_collect_complete_facts_only_invites_view_and_does_not_compose(
     assert inputs == []
     assert result.state["stage"] == "COLLECTING"
     assert result.state["active_preview"] is None and result.state["description_candidate"] is None
-    assert "Bạn có muốn xem bản nháp tổng hợp không?" in result.reply
+    assert "Bạn có muốn xem bản nháp tổng hợp không?" not in result.reply
+    assert "bổ sung giá khởi điểm" in result.reply
     assert not (await test_db.scalars(select(ProjectDraftPreview))).all()
 
 
@@ -314,7 +315,7 @@ async def test_proposal_is_not_composition_input_and_remains_selectable_after_pr
     with models(
         {
             "mode": "select",
-            "view_requested": True,
+            "view_action": "request_now",
             "selection": {
                 "action": "choose",
                 "field_id": "audience",
@@ -501,7 +502,9 @@ async def test_historical_confirmation_replay_does_not_resurrect_current_approva
 ):
     sid, state, _ = await ready(test_db, mock_user, monkeypatch)
     await confirm(test_db, mock_user, sid, state)
-    with models({"view_requested": True, "facts": [{"field_id": "title", "value": "Edited"}]}):
+    with models(
+        {"view_action": "request_now", "facts": [{"field_id": "title", "value": "Edited"}]}
+    ):
         await turn(test_db, mock_user, sid, "Sửa tên", "edit")
     result = await confirm(test_db, mock_user, sid, state)
     assert (
