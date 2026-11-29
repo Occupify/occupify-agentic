@@ -24,6 +24,7 @@ async def search_filter_projects(
     """
     Generic keyword/filter browsing of open projects on Occupify ONLY.
     Do NOT use this tool if the user attached a CV/PDF or asks to match, find, or recommend jobs for their CV or profile — call `match_jobs_for_cv` instead.
+    To list projects posted by the currently logged-in user, pass `employer_id="me"` (automatically resolved to their authenticated user UUID).
     By default (without filters), returns the first page of projects (up to `size`, default 20) with their complete details and roles, along with paging metadata.
     """
     if getattr(ctx.deps, "turn_documents", None):
@@ -37,11 +38,21 @@ async def search_filter_projects(
     ):
         return f"Validation error: min_price ({params.min_price}) cannot exceed max_price ({params.max_price})."
 
+    resolved_employer_id = params.employer_id
+    if resolved_employer_id and resolved_employer_id.strip().lower() in (
+        "me",
+        "self",
+        "mine",
+        "current",
+        "current_user",
+    ):
+        resolved_employer_id = ctx.deps.user.user_id
+
     payload = {
         "keyword": params.keyword,
         "skills": params.skills,
         "status": params.status.value if params.status else None,
-        "employerId": params.employer_id,
+        "employerId": resolved_employer_id,
         "period": params.period.value if params.period else None,
         "experienceLevel": params.experience_level.value if params.experience_level else None,
         "minPrice": params.min_price,
