@@ -147,6 +147,25 @@ def test_create_pull_request(client: GitHubClient) -> None:
 
 
 @respx.mock
+def test_update_pull_request(client: GitHubClient) -> None:
+    route = respx.patch("https://api.github.com/repos/Occupify/occupify-agentic/pulls/77").respond(
+        200,
+        json={"number": 77, "body": "Updated body with integrated PR #26"},
+    )
+
+    updated = client.update_pull_request(
+        owner="Occupify",
+        repo="occupify-agentic",
+        pr_number=77,
+        body="Updated body with integrated PR #26",
+    )
+    assert updated["number"] == 77
+    assert route.called
+    payload = route.calls.last.request.read().decode("utf-8")
+    assert "Updated body with integrated PR #26" in payload
+
+
+@respx.mock
 def test_retry_on_rate_limit_and_success(client: GitHubClient) -> None:
     route = respx.get("https://api.github.com/repos/test-org/repo/pulls/1")
     route.side_effect = [

@@ -281,34 +281,6 @@ class GitHubClient:
 
         return all_prs
 
-    def get_open_prs(
-        self,
-        owner: str,
-        repo: str,
-        base_branch: str = "main",
-    ) -> list[dict[str, Any]]:
-        """Retrieve currently open Pull Requests targeting base_branch.
-
-        Args:
-            owner: GitHub repository owner / organization.
-            repo: GitHub repository name.
-            base_branch: Target base branch to filter by (default 'main').
-
-        Returns:
-            List of open PR dictionaries.
-        """
-        path = f"/repos/{owner}/{repo}/pulls"
-        params = {
-            "state": "open",
-            "base": base_branch,
-            "sort": "updated",
-            "direction": "desc",
-            "per_page": 100,
-        }
-        resp = self._request("GET", path, params=params)
-        data = resp.json()
-        return data if isinstance(data, list) else []
-
     def get_pr_details(self, owner: str, repo: str, pr_number: int) -> dict[str, Any]:
         """Retrieve detailed information for a specific Pull Request.
 
