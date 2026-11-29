@@ -26,6 +26,10 @@ DEFAULT_BATCH_SIZE = 5
 MAX_CV_DOWNLOAD_TIMEOUT_S = 20.0
 
 
+class BidAccessForbiddenError(Exception):
+    """Raised when Core Service rejects bid listing because the caller is not the project owner."""
+
+
 def parse_weekly_hours_to_daily(weekly_hours: str | int | float | None) -> float | None:
     """Converts Bid.weeklyCommitmentHours (e.g. '20-30 hours/week' or '25') to hours/day."""
     if weekly_hours is None:
@@ -77,6 +81,13 @@ async def fetch_bids_via_rpc(
             break
 
         if not isinstance(resp, dict) or not resp.get("ok"):
+            err = resp.get("error") if isinstance(resp, dict) else None
+            err_code = str((err or {}).get("code") or "").upper() if isinstance(err, dict) else ""
+            err_msg = str((err or {}).get("message") or "") if isinstance(err, dict) else ""
+            if "FORBIDDEN" in err_code or "permission" in err_msg.lower() or "403" in err_code:
+                raise BidAccessForbiddenError(
+                    err_msg or "You do not have permission to view bids for this project."
+                )
             break
 
         outer = resp.get("data") or {}

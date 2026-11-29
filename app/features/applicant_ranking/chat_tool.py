@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.core.logging import log_step
 from app.documents.cv_text import get_cv_text
 from app.features.applicant_ranking.bid_loader import (
+    BidAccessForbiddenError,
     bids_to_applicants,
     fetch_bids_via_rpc,
 )
@@ -359,6 +360,22 @@ async def rank_applicants_for_job(
                 options=PipelineOptions(),
                 on_stage=on_stage,
             )
+    except BidAccessForbiddenError:
+        block = (
+            "\n> 🔒 **Bạn không có quyền xem hồ sơ ứng tuyển của dự án/công việc này.** Chỉ chủ dự án mới có thể đánh giá và xếp hạng ứng viên.\n"
+            if lang.lower() == "vi"
+            else "\n> 🔒 **You do not have permission to view applicants for this project/job.** Only the project owner can screen and rank applicants.\n"
+        )
+        ctx.deps.job_match_block = block
+        summary = {
+            "outcome": "FORBIDDEN",
+            "boardCount": 0,
+            "applicantCount": 0,
+            "boards": [],
+            "warnings": ["FORBIDDEN"],
+        }
+        ctx.deps.job_match_memo = summary
+        return summary
     except TimeoutError:
         block = (
             "\n> ⏱️ **Quá trình xếp hạng ứng viên vượt quá thời gian cho phép.** Vui lòng thử lại với ít CV hơn.\n"
