@@ -81,7 +81,7 @@ jobs:
         with:
           repository: ${{ env.GITOPS_REPO }}
           path: gitops-manifests
-          ref: ${{ github.ref_name }}
+          ref: main
           token: ${{ secrets.GITOPS_PAT || github.token }}
 
       - name: Setup Rootless Podman Environment
@@ -96,8 +96,9 @@ jobs:
         env:
           SECRET_AGENTIC_OCID: ${{ secrets.SECRET_AGENTIC_OCID }}
         run: |
-          mkdir -p ~/.config/systemd/user/git-ops/compose
+          mkdir -p env
           mkdir -p ~/.config/systemd/user/git-ops/env
+          mkdir -p ~/.config/systemd/user/git-ops/compose/agentic
           mkdir -p ~/.config/systemd/user/git-ops/nginx/logs
           mkdir -p ~/.config/systemd/user/git-ops/nginx/run
           mkdir -p ~/.config/systemd/user/git-ops/nginx/body
@@ -108,12 +109,14 @@ jobs:
             --auth instance_principal \
             --stage CURRENT \
             --query 'data."secret-bundle-content".content' \
-            --raw-output | base64 --decode > ~/.config/systemd/user/git-ops/env/agentic.env
+            --raw-output | base64 --decode > env/agentic.env
 
-          echo "Sync compose and service units..."
-          cp compose/docker.*.compose.yml ~/.config/systemd/user/git-ops/compose/
-          cp service/occupify-*.service ~/.config/systemd/user/
-          cp nginx/default.conf ~/.config/systemd/user/git-ops/nginx/default.conf
+          cp env/agentic.env ~/.config/systemd/user/git-ops/env/agentic.env
+
+          echo "Sync agentic compose manifests..."
+          cp -rf compose/agentic ~/.config/systemd/user/git-ops/compose/
+          cp -f nginx/default.conf ~/.config/systemd/user/git-ops/nginx/default.conf 2>/dev/null || true
+          cp -f Makefile ~/.config/systemd/user/git-ops/Makefile 2>/dev/null || true
 
       - name: Prune Old OCI Secret Versions
         env:
@@ -141,7 +144,9 @@ jobs:
         env:
           RUNNER_TRACKING_ID: ""
         run: |
-          make be-agentic
+          echo ">> Pulling latest agentic image..."
+          podman pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWER }}:latest
+          make agentic
 
       - name: Verify Backend Service
         run: |
