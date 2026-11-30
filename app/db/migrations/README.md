@@ -37,7 +37,9 @@ Không có universal semantic parser/verifier. M2 kiểm typed candidates và gi
 
 ## Legacy test/eval compatibility
 
-Production không có `allow_legacy_bootstrap`. `evals/uc5/legacy_fixture.py` chỉ tạo historical fixture ngoài request path trong DB synthetic isolated, với initialize history/checkpoint tương đương snapshot cũ. Test V1 và runner fixture setup dùng helper này rồi resume qua production guard. Không đổi frozen #72 cases/rubric/artifacts/historical score, không chạy live lại. Current runner fingerprint sẽ thay vì setup bridge/source mới; artifact cũ giữ nguyên source fingerprint lịch sử.
+Production không có `allow_legacy_bootstrap`. Bộ evaluation SRS/Specification V1, fixture writer và tests chỉ phục vụ bộ đó đã được gỡ sau khi runtime V1 được retire; source và kết quả lịch sử còn trong Git/evidence đã lưu, không được xem là runner hiện hành. Không chuyển dữ liệu/session V1 sang V2 hoặc sửa historical score.
+
+Evaluation UC5 hiện hành là bộ 8 kịch bản **mock-only**: `python -m evals.uc5_v2.run_eval` (xem `evals/uc5_v2/README.md`). Bộ này dùng SQLite synthetic tạm, không OwnerDB/provider/Core, không đo chất lượng model thật. Metadata guard chặn legacy session và backend diagnostics V2 vẫn được giữ.
 
 Default logs dùng log_step, chỉ operation/revisions/counts/error codes; không log raw facts/qualifiers/description/confirmation code/secrets. M3 sẽ nối run/case context M1 khi có Agent; M2 không có provider usage/reliability evidence. Independent Auditor do Lead giao sau local commit; không tự chuyển M3.
 
