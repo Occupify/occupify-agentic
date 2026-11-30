@@ -145,7 +145,7 @@ jobs:
           RUNNER_TRACKING_ID: ""
         run: |
           echo ">> Pulling latest agentic image..."
-          podman pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME_LOWER }}:latest
+          podman pull ${{ env.REGISTRY }}/occupify/occupify-agentic:latest
           make agentic
 
       - name: Verify Backend Service
