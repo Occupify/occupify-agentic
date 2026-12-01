@@ -621,3 +621,62 @@ def test_rolling_pr_stage6_and_stage7(mock_git_ops, mock_github_client, tmp_path
     assert kwargs.get("force") is True
     # Verify update_pull_request was called on target client
     assert mock_github_client.update_pull_request.called
+
+
+def test_stage7_and_stage8_skip_empty_branch(mock_git_ops, mock_github_client, tmp_path):
+    """Empty sync branch skips push/PR creation in Stage 7 and records SKIPPED in Stage 8."""
+    cfg = config.SyncConfig(DRY_RUN=False)
+    engine = SyncEngine(
+        config=cfg,
+        git_ops=mock_git_ops,
+        github_client=mock_github_client,
+        work_dir=str(tmp_path),
+    )
+
+    cp = db.get_or_create_checkpoint(cfg.SOURCE_REPO, cfg.TARGET_REPO, initial_sha="base_sha")
+    db.update_checkpoint(cfg.SOURCE_REPO, cfg.TARGET_REPO, last_exported_sha="prev_exported_sha")
+
+    record = ContributionRecord(
+        sync_key="PR_52484",
+        source_pr_number=52484,
+        source_branch="main",
+        target_branch="main",
+        sync_branch="sync/b/pr-52484-main",
+        merge_commit_sha="ebc944bf",
+        merged_at=datetime.now(UTC),
+        status="PENDING",
+    )
+    db.record_contribution(record)
+
+    mock_git_ops.has_commits_ahead.return_value = False
+    mock_github_client.get_open_prs.return_value = []
+
+    res = engine.stage7_create_pr(record)
+    assert res["skipped"] is True
+    mock_git_ops.push_branch.assert_not_called()
+    mock_github_client.create_pull_request.assert_not_called()
+
+    # Reload as a separate Stage 8 process would (without dest_pr_data)
+    reloaded = db.get_contribution("PR_52484")
+    assert reloaded is not None
+    assert reloaded.status == "PENDING"
+    engine.stage8_update_state(reloaded, dest_pr_data=None, release_lock=False)
+
+    final_rec = db.get_contribution("PR_52484")
+    assert final_rec is not None
+    assert final_rec.status == "SKIPPED"
+    # Checkpoint last_exported_sha must not be overwritten by a skipped record
+    updated_cp = db.get_or_create_checkpoint(cfg.SOURCE_REPO, cfg.TARGET_REPO)
+    assert updated_cp.last_exported_sha == "prev_exported_sha"
+
+    # Stage 3 must ignore SKIPPED records on future runs
+    mock_github_client.get_closed_prs.return_value = [
+        {
+            "number": 52484,
+            "title": "Merge branch 'main' into feat/uc3",
+            "merged_at": (cp.initial_checkpoint_timestamp + timedelta(minutes=5)).isoformat(),
+            "merge_commit_sha": "ebc944bf",
+            "head": {"ref": "main"},
+        }
+    ]
+    assert engine.stage3_find_new_prs(checkpoint=cp) == []

@@ -238,6 +238,19 @@ class GitOps:
         return proc.returncode == 0
 
     @staticmethod
+    def has_commits_ahead(repo_dir: str, base_ref: str, head_ref: str = "HEAD") -> bool:
+        """Return True if head_ref has at least one commit not reachable from base_ref."""
+        proc = _run_git(
+            ["git", "rev-list", "--count", f"{base_ref}..{head_ref}"],
+            cwd=repo_dir,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip().isdigit():
+            # Do not silently skip PR creation if git rev-list failed for an unrelated reason.
+            return True
+        return int(proc.stdout.strip()) > 0
+
+    @staticmethod
     def calculate_patch(repo_dir: str, base_sha: str, head_sha: str) -> str:
         """Calculate unified diff/patch between base_sha and head_sha.
 
@@ -604,6 +617,7 @@ class GitOps:
         cmd = [
             "git",
             "log",
+            "--first-parent",
             "--merges",
             "--format=%H|%P|%cI|%s",
             range_arg,
@@ -638,7 +652,7 @@ class GitOps:
                 source_branch = pr_match.group(2)
             else:
                 branch_match = branch_merge_regex.search(subject)
-                if branch_match:
+                if branch_match and branch_match.group(2) == branch:
                     source_branch = branch_match.group(1)
                     # Generate a pseudo PR number from last 6 digits of sha integer if missing
                     pr_number = int(commit_sha[:6], 16) % 100000
@@ -764,6 +778,7 @@ class GitOps:
 clone_or_fetch = GitOps.clone_or_fetch
 get_head_sha = GitOps.get_head_sha
 is_ancestor = GitOps.is_ancestor
+has_commits_ahead = GitOps.has_commits_ahead
 calculate_patch = GitOps.calculate_patch
 create_branch = GitOps.create_branch
 fetch_branch = GitOps.fetch_branch

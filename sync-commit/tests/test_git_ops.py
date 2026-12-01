@@ -366,3 +366,63 @@ def test_apply_patch_or_commit_tree_fallback_binary_file(tmp_path: Path) -> None
     assert err is None
     # Binary file in target must exactly match original raw bytes
     assert (target_dir / "document.pdf").read_bytes() == binary_data
+
+
+def test_find_merged_prs_from_history_ignores_side_branch_back_merge(git_repo: Path) -> None:
+    """Only first-parent merges into main should be detected, not back-merges into feature branches."""
+    from sync_engine.git_ops import GitOps
+
+    baseline_sha = get_head_sha(str(git_repo), branch="main")
+
+    # Feature branch commits
+    subprocess.run(["git", "checkout", "-b", "feat/uc3"], cwd=git_repo, check=True)
+    (git_repo / "feat.py").write_text("x = 1\n")
+    subprocess.run(["git", "add", "feat.py"], cwd=git_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "feat: add uc3"], cwd=git_repo, check=True)
+
+    # Advance main independently
+    subprocess.run(["git", "checkout", "main"], cwd=git_repo, check=True)
+    (git_repo / "other.py").write_text("y = 2\n")
+    subprocess.run(["git", "add", "other.py"], cwd=git_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "chore: advance main"], cwd=git_repo, check=True)
+
+    # Back-merge main into feature branch (should be ignored)
+    subprocess.run(["git", "checkout", "feat/uc3"], cwd=git_repo, check=True)
+    subprocess.run(
+        ["git", "merge", "--no-ff", "main", "-m", "Merge branch 'main' into feat/uc3"],
+        cwd=git_repo,
+        check=True,
+    )
+
+    # Merge PR #79 into main (should be detected)
+    subprocess.run(["git", "checkout", "main"], cwd=git_repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "merge",
+            "--no-ff",
+            "feat/uc3",
+            "-m",
+            "Merge pull request #79 from org/feat/uc3",
+        ],
+        cwd=git_repo,
+        check=True,
+    )
+
+    prs = GitOps.find_merged_prs_from_history(
+        str(git_repo), since_commit=baseline_sha, branch="main"
+    )
+    assert [p["number"] for p in prs] == [79]
+
+
+def test_has_commits_ahead(git_repo: Path) -> None:
+    """has_commits_ahead returns False when refs match and True once a commit is added."""
+    from sync_engine.git_ops import has_commits_ahead
+
+    create_branch(str(git_repo), "sync/empty", start_point="main")
+    assert has_commits_ahead(str(git_repo), "main", "sync/empty") is False
+
+    (git_repo / "change.txt").write_text("hello\n")
+    subprocess.run(["git", "add", "change.txt"], cwd=git_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add change"], cwd=git_repo, check=True)
+    assert has_commits_ahead(str(git_repo), "main", "sync/empty") is True

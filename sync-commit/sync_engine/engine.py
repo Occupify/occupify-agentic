@@ -518,6 +518,7 @@ class SyncEngine:
                 "INTEGRATED",
                 "REJECTED",
                 "CONFLICT",
+                "SKIPPED",
             ):
                 continue
 
@@ -1018,6 +1019,35 @@ class SyncEngine:
             db.record_contribution(record)
             return active_pr
 
+        # Guard against empty sync branches (e.g. zero-diff merges) that GitHub rejects with 422.
+        if (
+            self.git_ops.has_commits_ahead(
+                self.target_dir, f"origin/{self.config.TARGET_BRANCH}", branch_name
+            )
+            is False
+        ):
+            skip_reason = (
+                f"Skipped: branch {branch_name} has no commits ahead of "
+                f"origin/{self.config.TARGET_BRANCH}"
+            )
+            logger.warning(
+                "Stage 7 [Create PR]: %s; skipping PR creation for PR #%d.",
+                skip_reason,
+                record.source_pr_number,
+                extra={"stage": 7, "event": "create_pr_skipped", "branch": branch_name},
+            )
+            record.error_message = skip_reason
+            if not self.config.DRY_RUN:
+                # Keep status PENDING so Stage 8 in multi-process pipelines updates this same record.
+                db.record_contribution(record)
+            return {
+                "skipped": True,
+                "number": None,
+                "html_url": None,
+                "head": {"ref": branch_name},
+                "base": {"ref": self.config.TARGET_BRANCH},
+            }
+
         if self.config.DRY_RUN:
             simulated_pr_num = 9999 + record.source_pr_number
             simulated_url = (
@@ -1104,36 +1134,60 @@ class SyncEngine:
         """
         dest_num = (dest_pr_data or {}).get("number") or record.destination_pr_number
         dest_url = (dest_pr_data or {}).get("html_url") or record.destination_pr_url
+        is_skipped = bool((dest_pr_data or {}).get("skipped")) or (
+            dest_num is None and (record.error_message or "").startswith("Skipped:")
+        )
 
-        record.destination_pr_number = dest_num
-        record.destination_pr_url = dest_url
-        record.status = "EXPORTED"
-
-        if self.config.DRY_RUN:
-            logger.info(
-                "[DRY-RUN] Would update %s status to EXPORTED (dest PR: #%s) and advance checkpoint.",
-                record.sync_key,
-                dest_num,
-                extra={"dry_run": True, "event": "dry_run_update_state"},
-            )
+        if is_skipped:
+            record.status = "SKIPPED"
+            if self.config.DRY_RUN:
+                logger.info(
+                    "[DRY-RUN] Would update %s status to SKIPPED (%s).",
+                    record.sync_key,
+                    record.error_message or "no commits ahead",
+                    extra={"dry_run": True, "event": "dry_run_update_state_skipped"},
+                )
+            else:
+                db.update_contribution_status(
+                    sync_key=record.sync_key,
+                    status="SKIPPED",
+                    error_message=record.error_message,
+                )
+                logger.info(
+                    "Stage 8 [Update State]: Recorded %s as SKIPPED (no changes to export).",
+                    record.sync_key,
+                    extra={"stage": 8, "event": "update_state_skipped"},
+                )
         else:
-            db.update_contribution_status(
-                sync_key=record.sync_key,
-                status="EXPORTED",
-                dest_pr_number=dest_num,
-                dest_pr_url=dest_url,
-            )
-            db.update_checkpoint(
-                source_repo=self.config.SOURCE_REPO,
-                target_repo=self.config.TARGET_REPO,
-                last_exported_sha=record.merge_commit_sha,
-            )
-            logger.info(
-                "Stage 8 [Update State]: Recorded %s as EXPORTED (dest PR #%s).",
-                record.sync_key,
-                dest_num,
-                extra={"stage": 8, "event": "update_state_success", "dest_pr": dest_num},
-            )
+            record.destination_pr_number = dest_num
+            record.destination_pr_url = dest_url
+            record.status = "EXPORTED"
+
+            if self.config.DRY_RUN:
+                logger.info(
+                    "[DRY-RUN] Would update %s status to EXPORTED (dest PR: #%s) and advance checkpoint.",
+                    record.sync_key,
+                    dest_num,
+                    extra={"dry_run": True, "event": "dry_run_update_state"},
+                )
+            else:
+                db.update_contribution_status(
+                    sync_key=record.sync_key,
+                    status="EXPORTED",
+                    dest_pr_number=dest_num,
+                    dest_pr_url=dest_url,
+                )
+                db.update_checkpoint(
+                    source_repo=self.config.SOURCE_REPO,
+                    target_repo=self.config.TARGET_REPO,
+                    last_exported_sha=record.merge_commit_sha,
+                )
+                logger.info(
+                    "Stage 8 [Update State]: Recorded %s as EXPORTED (dest PR #%s).",
+                    record.sync_key,
+                    dest_num,
+                    extra={"stage": 8, "event": "update_state_success", "dest_pr": dest_num},
+                )
 
         if release_lock:
             self.release_distributed_lock()
@@ -1220,13 +1274,14 @@ class SyncEngine:
                 # Stage 8: Update Sync State
                 self.stage8_update_state(record, dest_pr_data=dest_pr, release_lock=False)
 
-                synced_prs.append(
-                    {
-                        "source_pr": pr_num,
-                        "destination_pr": dest_pr.get("number"),
-                        "destination_url": dest_pr.get("html_url"),
-                    }
-                )
+                if not dest_pr.get("skipped"):
+                    synced_prs.append(
+                        {
+                            "source_pr": pr_num,
+                            "destination_pr": dest_pr.get("number"),
+                            "destination_url": dest_pr.get("html_url"),
+                        }
+                    )
 
             return {
                 "status": "SUCCESS",

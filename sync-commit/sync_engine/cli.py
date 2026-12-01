@@ -220,9 +220,15 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
         return 0
 
     dest_pr = engine.stage7_create_pr(record)
-    print(
-        f"Stage 7 Complete: Destination PR #{dest_pr.get('number')} created at {dest_pr.get('html_url')}."
-    )
+    if dest_pr.get("skipped"):
+        print(
+            f"Stage 7 Complete: Skipped PR creation for PR #{record.source_pr_number} "
+            "(no commits ahead of target branch)."
+        )
+    else:
+        print(
+            f"Stage 7 Complete: Destination PR #{dest_pr.get('number')} created at {dest_pr.get('html_url')}."
+        )
     return 0
 
 
@@ -236,7 +242,9 @@ def cmd_update_state(args: argparse.Namespace) -> int:
         return 0
 
     engine.stage8_update_state(record, release_lock=True)
-    print(f"Stage 8 Complete: Contribution {record.sync_key} recorded as EXPORTED. Lock released.")
+    print(
+        f"Stage 8 Complete: Contribution {record.sync_key} recorded as {record.status}. Lock released."
+    )
     return 0
 
 
