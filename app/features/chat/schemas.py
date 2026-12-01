@@ -1,7 +1,18 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class DraftChatAction(BaseModel):
+    kind: Literal["confirm_draft", "request_creation", "create_project"]
+    label: str
+    command: str
+    sessionId: str
+    messageId: str
+    previewVersion: int
+    previewHash: str
+    revision: int
 
 
 class AttachmentInfo(BaseModel):
@@ -25,6 +36,7 @@ class ChatReplyData(BaseModel):
     usage: TokenUsage
     state: dict[str, Any] | None = None
     memory: list[dict[str, Any]] | None = None
+    draftActions: list[DraftChatAction] = Field(default_factory=list)
 
 
 class ChatSessionItem(BaseModel):
@@ -44,3 +56,4 @@ class ChatMessageItem(BaseModel):
     displayText: str
     attachments: list[Any]
     createdAt: datetime
+    draftActions: list[DraftChatAction] = Field(default_factory=list)

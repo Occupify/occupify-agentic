@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     GLM_TIMEOUT_S: int = 120
     GLM_MAX_REQUESTS_PER_RUN: int = 10
 
+    # Server-only enrollment. Keep OFF through M2 audit/integration gates.
+    UC5_V2_ENROLLMENT_ENABLED: bool = False
+
     # Chat
     CHAT_MAX_MESSAGE_CHARS: int = 20000
     CHAT_MAX_CONTEXT_CHARS: int = 50000

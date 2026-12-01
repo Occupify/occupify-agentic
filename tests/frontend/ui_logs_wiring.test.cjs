@@ -1,0 +1,188 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { setImmediate: tick } = require("node:timers/promises");
+const { Document } = require("./dom.cjs");
+const root = path.join(__dirname, "../..");
+
+async function loadUI(sessions = [], chatResponse = null, responses = {}) {
+  const doc = new Document(), requests = [], sources = [], lifecycle = {};
+  const html = fs.readFileSync(path.join(root, "frontend/index.html"), "utf8");
+  for (const m of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) {
+    assert.ok(!doc.ids.has(m[2]), "duplicate actual HTML id: " + m[2]);
+    doc.ids.set(m[2], doc.createElement(m[1]));
+  }
+  class Source {
+    constructor(url) { this.url = url; this.listeners = {}; sources.push(this); }
+    addEventListener(t, fn) { this.listeners[t] = fn; }
+    close() { this.closed = true; }
+  }
+  const fetch = async (url, options) => {
+    requests.push({ url, options });
+    if (url === "/ai/chat/messages?stream=true" && chatResponse) return await chatResponse;
+    if (Object.hasOwn(responses, url)) return {ok:true,json:async()=>({data:await responses[url]})};
+    return { ok: true, json: async () => ({ data: url.startsWith("/ai/chat/sessions?") ? await sessions : [] }) };
+  };
+  const ctx = { document: doc, fetch, EventSource: Source, AbortController, FormData, TextDecoder, console, Date,
+    localStorage: { getItem() { return null; }, setItem() {} },
+    window: { addEventListener(t, fn) { lifecycle[t] = fn; } }, confirm:()=>true, alert:()=>{}, setTimeout, clearTimeout };
+  vm.createContext(ctx);
+  const modulePath = path.join(root,"frontend/session-logs.js");
+  if (fs.existsSync(modulePath)) vm.runInContext(fs.readFileSync(modulePath,"utf8"),ctx);
+  vm.runInContext(fs.readFileSync(path.join(root,"frontend/app.js"),"utf8"),ctx);
+  await tick();
+  return { doc, requests, sources, lifecycle };
+}
+
+function chatMeta(sessionId) {
+  let sent = false;
+  return { ok: true, body: { getReader: () => ({ read: async () => {
+    if (sent) return {done:true};
+    sent = true;
+    return {done:false,value:new TextEncoder().encode(`event: meta\ndata: ${JSON.stringify({sessionId})}\n\n`)};
+  } }) } };
+}
+function submit(h) {
+  h.doc.getElementById("message-input").value = "Synthetic new chat";
+  h.doc.getElementById("files-input").files = [];
+  return h.doc.getElementById("chat-form").listeners.submit[0]({preventDefault(){}});
+}
+
+test("actual UI has no global log fetch/stream before a chat exists", async () => {
+  const h = await loadUI();
+  assert.equal(h.requests.filter(r => r.url.startsWith("/ai/dev/logs")).length, 0);
+  assert.equal(h.sources.length, 0);
+});
+
+test("actual session/new/user/panel controls drive one session-only viewer", async () => {
+  const h = await loadUI([{ id:"a",title:"A" },{ id:"b",title:"B" }]);
+  assert.equal(h.sources[0].url,"/ai/dev/logs/stream?sessionId=a");
+  h.doc.getElementById("session-list").children[1].click(); await tick();
+  assert.ok(h.sources[0].closed); assert.equal(h.sources[1].url,"/ai/dev/logs/stream?sessionId=b");
+  h.doc.getElementById("toggle-panel-btn").click(); assert.ok(h.sources[1].closed);
+  h.doc.getElementById("toggle-panel-btn").click(); assert.equal(h.sources.filter(s=>!s.closed).length,1);
+  h.doc.getElementById("new-chat-btn").click(); assert.ok(h.sources.every(s=>s.closed));
+  h.doc.getElementById("session-list").children[0].click(); await tick();
+  h.doc.getElementById("user-id-input").dispatchEvent({type:"change"});
+  assert.ok(h.sources.every(s=>s.closed));
+  assert.ok(h.requests.filter(r=>r.url.startsWith("/ai/dev/logs")).every(r=>r.url.includes("sessionId=")));
+});
+
+test("a late initial session list cannot reopen old logs after explicit New chat", async () => {
+  let finish;
+  const h = await loadUI(new Promise(resolve => { finish = resolve; }));
+  h.doc.getElementById("new-chat-btn").click();
+  finish([{id:"old",title:"Old"}]); await tick();
+  assert.equal(h.sources.length,0);
+});
+
+test("new chat attaches its log viewer only once the chat SSE supplies a session", async () => {
+  const h = await loadUI([], chatMeta("new / session"));
+  await submit(h);
+  assert.equal(h.sources.length,1);
+  assert.equal(h.sources[0].url,"/ai/dev/logs/stream?sessionId=new%20%2F%20session");
+  assert.ok(h.requests.some(r=>r.url==="/ai/dev/logs?limit=1000&sessionId=new%20%2F%20session"));
+});
+
+test("late chat meta cannot reopen the previous user's log viewer after an owner switch", async () => {
+  let finish;
+  const h = await loadUI([],new Promise(resolve=>{finish=resolve;}));
+  const pending = submit(h);
+  h.doc.getElementById("user-id-input").value="another-owner";
+  h.doc.getElementById("user-id-input").dispatchEvent({type:"change"});
+  finish(chatMeta("old-owner-session")); await pending;
+  assert.equal(h.sources.length,0);
+  assert.ok(!h.requests.some(r=>r.url.includes("sessionId=old-owner-session")));
+});
+
+test("actual watch/pause/clear and page lifecycle stop subscriptions without modifying server logs", async () => {
+  const h = await loadUI([{id:"a",title:"A"}]);
+  const watch=h.doc.getElementById("log-watch-input");
+  watch.checked=false;watch.dispatchEvent({type:"change"}); assert.ok(h.sources.at(-1).closed);
+  watch.checked=true;watch.dispatchEvent({type:"change"});
+  const pause=h.doc.getElementById("log-pause-btn");pause.click();assert.ok(h.sources.at(-1).closed);
+  pause.click(); assert.equal(h.sources.filter(s=>!s.closed).length,1);
+  h.doc.getElementById("log-clear-btn").click();assert.equal(h.sources.filter(s=>!s.closed).length,1);
+  h.lifecycle.pagehide({persisted:true});assert.ok(h.sources.every(s=>s.closed));
+  h.lifecycle.pageshow();assert.equal(h.sources.filter(s=>!s.closed).length,1);
+  h.lifecycle.pagehide({persisted:false});assert.ok(h.sources.every(s=>s.closed));
+  assert.ok(h.requests.every(r=>!r.options?.method));
+});
+
+test("Activity/Raw tabs preserve UC4 while definite UC5 data has no UI or private API fetch", async () => {
+  const h=await loadUI([{id:"a",title:"A"}]), source=h.sources[0];
+  const emit=e=>source.listeners.log({data:JSON.stringify({session_id:"a",ts:"2026-11-29T12:00:00Z",level:"INFO",...e})});
+  emit({event:"multi_agent.coordinator.aggregated",ranked_n:7,run_id:"uc4"});
+  emit({event:"multi_agent.matcher.profile",skills_n:6,run_id:"uc4"});
+  emit({event:"run.end",tokens_in:12,run_id:"uc4"});
+  emit({event:"uc5_v2.trace.event",run_id:"uc5",trace_seq:1,trace_event:"input.received"});
+  const feed=h.doc.getElementById("trace-feed");
+  assert.ok(feed.querySelector(".trace-coordinator"));
+  assert.match(feed.textContent,/Aggregated 7 ranked items/);
+  assert.match(feed.textContent,/6 skills/);
+  assert.equal(feed.querySelector(".trace-run"),null);
+  assert.equal(h.doc.getElementById("trace-runs-btn"),null);
+  assert.ok(!h.doc.getElementById("log-panel-title").textContent.includes("UC5"));
+  h.doc.getElementById("tab-raw-btn").click();
+  assert.equal(h.doc.getElementById("trace-view").style.display,"none");
+  assert.notEqual(h.doc.getElementById("raw-log-view").style.display,"none");
+  const raw=h.doc.getElementById("log-table-body");
+  assert.match(raw.textContent,/multi_agent.coordinator.aggregated/);
+  assert.ok(!raw.textContent.includes("uc5_v2.trace.event"));
+  assert.match(raw.textContent,/12\/—/); // Missing counters stay unknown, not fabricated zero.
+  assert.equal(h.doc.getElementById("stat-tokens-out").textContent,"—");
+  h.doc.getElementById("tab-trace-btn").click();
+  assert.equal(h.doc.getElementById("raw-log-view").style.display,"none");
+  assert.equal(h.sources.filter(s=>!s.closed).length,1);
+  emit({event:"run.end",run_id:"uc5-model",use_case:"uc5_v2",tokens_in:9000,tokens_out:9000});
+  emit({event:"generic.error",run_id:"uc5",level:"ERROR"});
+  emit({event:"custom.progress",run_id:"unclassified"});
+  assert.equal(h.doc.getElementById("stat-tokens-in").textContent,"12");
+  assert.ok(!raw.textContent.includes("generic.error"));
+  assert.match(raw.textContent,/custom.progress/); // No blanket suppression of generic metadata.
+  assert.ok(h.requests.every(r=>!r.url.includes("uc5-traces")));
+  h.doc.getElementById("log-clear-btn").click();assert.equal(raw.children.length,0);
+});
+
+test("merged page keeps main CV suggestion cards, attachments controls and one memory-clear listener",async()=>{
+  const payload={sessionId:"a",targetRole:"Engineer",suggestions:[{id:"s1",section:"Experience",target_original_text:"Old",suggested_revised_text:"Improved",reason:"Synthetic reason"}]};
+  const text="Advice\n<!-- CV_SUGGESTIONS_START "+JSON.stringify(payload)+" CV_SUGGESTIONS_END -->";
+  const h=await loadUI([{id:"a",title:"A"}],null,{"/ai/chat/sessions/a/messages?limit=100":[{role:"assistant",displayText:text,status:"complete"}]});
+  assert.ok(h.doc.getElementById("chat-messages").querySelector(".cv-suggestions-container"));
+  assert.equal(h.doc.getElementById("attach-btn").listeners.click.length,1);
+  const clear=h.doc.getElementById("clear-memory-btn");assert.equal(clear.listeners.click.length,1);
+  clear.click();await tick();
+  assert.equal(h.requests.filter(r=>r.url==="/ai/chat/memory"&&r.options.method==="DELETE").length,1);
+});
+
+test("late message history from a previous session cannot render into the newly selected chat",async()=>{
+  let finish;
+  const pending=new Promise(r=>{finish=r;});
+  const h=await loadUI([{id:"a",title:"A"},{id:"b",title:"B"}],null,{"/ai/chat/sessions/a/messages?limit=100":pending});
+  h.doc.getElementById("session-list").children[1].click();await tick();
+  finish([{role:"assistant",displayText:"OLD_SESSION_PRIVATE",status:"complete"}]);await tick();
+  assert.equal(h.doc.getElementById("chat-messages").querySelectorAll(".message-card").length,0);
+  assert.ok(h.sources[0].closed);
+});
+
+test("owner switch clears old chat and late streaming content cannot attach to the new owner",async()=>{
+  let finish;
+  const h=await loadUI([],new Promise(r=>{finish=r;}));
+  const pending=submit(h);
+  h.doc.getElementById("user-id-input").value="new-owner";
+  h.doc.getElementById("user-id-input").dispatchEvent({type:"change"});
+  finish(chatMeta("old-owner-session"));await pending;
+  assert.equal(h.doc.getElementById("chat-messages").querySelectorAll(".message-card").length,0);
+  assert.equal(h.sources.length,0);
+});
+
+test("late state/memory snapshot cannot overwrite a newer session's widget",async()=>{
+  let finish;
+  const h=await loadUI([{id:"a"},{id:"b"}],null,{"/ai/dev/state/a":new Promise(r=>{finish=r;})});
+  h.doc.getElementById("session-list").children[1].click();await tick();
+  finish({latest_checkpoint:{stage:"OLD_STAGE"},active_user_memory:[{category:"x",key:"old",value:"OLD_MEMORY"}]});await tick();
+  assert.notEqual(h.doc.getElementById("state-stage-badge").textContent,"OLD_STAGE");
+  assert.equal(h.doc.getElementById("state-memory-items").querySelectorAll(".memory-pill").length,0);
+});

@@ -6,15 +6,8 @@
   let currentSessionId = null;
   let isStreaming = false;
   let isLogPaused = false;
-  let logScope = "all"; // 'all' | 'session'
-  let logEntries = [];
-  const MAX_LOG_ROWS = 500;
-  let eventSource = null;
-
-  // Running token counts for current chat
-  let chatTokensIn = 0;
-  let chatTokensOut = 0;
-  let chatTokensReasoning = 0;
+  let sessionLogs = null;
+  let sessionNavigation = 0;
 
   // DOM Elements
   const userIdInput = document.getElementById("user-id-input");
@@ -42,16 +35,16 @@
   // Trace & Log Panel Elements
   const togglePanelBtn = document.getElementById("toggle-panel-btn");
   const logPanelEl = document.getElementById("log-panel");
-  const tabTraceBtn = document.getElementById("tab-trace-btn");
-  const tabRawBtn = document.getElementById("tab-raw-btn");
   const traceViewEl = document.getElementById("trace-view");
-  const rawLogViewEl = document.getElementById("raw-log-view");
   const traceFeedEl = document.getElementById("trace-feed");
-  const logTableBodyEl = document.getElementById("log-table-body");
-  const logFilterAll = document.getElementById("log-filter-all");
-  const logFilterSession = document.getElementById("log-filter-session");
+  const logStatusEl = document.getElementById("log-status");
+  const logWatchInput = document.getElementById("log-watch-input");
   const logPauseBtn = document.getElementById("log-pause-btn");
   const logClearBtn = document.getElementById("log-clear-btn");
+  const rawLogViewEl = document.getElementById("raw-log-view");
+  const logTableBodyEl = document.getElementById("log-table-body");
+  const tabTraceBtn = document.getElementById("tab-trace-btn");
+  const tabRawBtn = document.getElementById("tab-raw-btn");
   const statTokensInEl = document.getElementById("stat-tokens-in");
   const statTokensOutEl = document.getElementById("stat-tokens-out");
   const statTokensReasoningEl = document.getElementById("stat-tokens-reasoning");
@@ -69,10 +62,12 @@
 
   async function refreshStateAndMemory(sessionId) {
     const targetSession = sessionId || "new";
+    const owner = getUserId(), navigation = sessionNavigation;
     try {
       const res = await fetch(`/ai/dev/state/${targetSession}`, { headers: getHeaders() });
       if (!res.ok) return;
       const json = await res.json();
+      if (owner !== getUserId() || navigation !== sessionNavigation) return;
       const data = json.data || {};
       const cp = data.latest_checkpoint;
       const mem = data.active_user_memory || [];
@@ -484,6 +479,14 @@
       const val = userIdInput.value.trim() || "dev-user-1";
       localStorage.setItem("occupify_user_id", val);
       currentSessionId = null;
+      sessionNavigation++;
+      if (currentAbortController) currentAbortController.abort();
+      chatMessagesEl.textContent = "";
+      chatMessagesEl.appendChild(emptyStateEl);
+      currentChatTitleEl.textContent = "New Conversation";
+      stateMemoryItemsEl.textContent = "";
+      stateMemoryCountEl.textContent = "0";
+      if (sessionLogs) sessionLogs.setSession(null);
       loadSessions();
       refreshStateAndMemory(null);
     });
@@ -622,15 +625,18 @@
 
   // Load Sessions List
   async function loadSessions() {
+    const navigation = sessionNavigation;
+    const owner = getUserId();
     try {
       const res = await fetch("/ai/chat/sessions?limit=50", {
         headers: getHeaders(),
       });
       if (!res.ok) return;
       const data = await res.json();
+      if (owner !== getUserId()) return;
       const sessions = data.data || [];
       renderSessionList(sessions);
-      if (!currentSessionId && sessions.length > 0) {
+      if (!currentSessionId && sessions.length > 0 && navigation === sessionNavigation) {
         selectSession(sessions[0].id, sessions[0].title);
       } else if (!currentSessionId) {
         refreshStateAndMemory(null);
@@ -693,6 +699,8 @@
 
   async function selectSession(sessionId, title) {
     if (isStreaming) return;
+    sessionNavigation++;
+    const navigation = sessionNavigation, owner = getUserId();
     currentSessionId = sessionId;
     currentChatTitleEl.textContent = title || "Conversation";
     resetTokenStats();
@@ -708,8 +716,7 @@
       }
     });
 
-    // Re-filter logs and traces if in session scope
-    renderAllLogsAndTraces();
+    if (sessionLogs) sessionLogs.setSession(currentSessionId);
 
     // Fetch messages
     try {
@@ -719,12 +726,14 @@
       });
       if (!res.ok) return;
       const data = await res.json();
+      if (owner !== getUserId() || navigation !== sessionNavigation || currentSessionId !== sessionId) return;
       const messages = data.data || [];
       if (messages.length === 0) {
         chatMessagesEl.appendChild(emptyStateEl);
       } else {
         messages.forEach((m) => {
-          appendMessageCard(m.role, m.displayText || m.content || "", m.status, m.model, m.tokensIn, m.tokensOut, m.attachments);
+          const rendered = appendMessageCard(m.role, m.displayText || m.content || "", m.status, m.model, m.tokensIn, m.tokensOut, m.attachments);
+          if (m.role === "assistant") renderDraftActions(rendered.card, m.draftActions, sessionId, m.id);
         });
       }
       chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
@@ -756,6 +765,7 @@
 
   function startNewChat() {
     if (isStreaming) return;
+    sessionNavigation++;
     currentSessionId = null;
     currentChatTitleEl.textContent = "New Conversation";
     chatMessagesEl.textContent = "";
@@ -765,7 +775,7 @@
 
     const items = sessionListEl.querySelectorAll(".session-item");
     items.forEach((it) => it.classList.remove("active"));
-    renderAllLogsAndTraces();
+    if (sessionLogs) sessionLogs.setSession(null);
     messageInputEl.focus();
   }
 
@@ -855,6 +865,112 @@
     return { card, bodyText };
   }
 
+  const draftActionLabels = {
+    confirm_draft: "Xác nhận bản nháp",
+    request_creation: "Tiếp tục tạo Project",
+    create_project: "Tạo Project thật",
+  };
+  const draftCommandPrefixes = {
+    confirm_draft: "XÁC NHẬN BẢN NHÁP ",
+    request_creation: "YÊU CẦU TẠO PROJECT ",
+    create_project: "TẠO PROJECT THẬT ",
+  };
+
+  function disableDraftActions() {
+    chatMessagesEl.querySelectorAll(".draft-action-button").forEach(button => { button.disabled = true; });
+    chatMessagesEl.querySelectorAll(".draft-recovery-button").forEach(button => { button.disabled = true; });
+  }
+
+  function renderDraftActions(card, actions, sessionId, messageId) {
+    if (!Array.isArray(actions) || sessionId !== currentSessionId) return;
+    const owner = getUserId(), navigation = sessionNavigation;
+    const valid = actions.filter(a => a && Object.hasOwn(draftActionLabels, a.kind)
+      && a.sessionId === sessionId && a.messageId === messageId
+      && typeof a.command === "string" && a.command.startsWith(draftCommandPrefixes[a.kind])
+      && /^[A-Z2-7]{16}$/.test(a.command.slice(draftCommandPrefixes[a.kind].length))
+      && typeof a.previewHash === "string" && /^[a-f0-9]{64}$/.test(a.previewHash)
+      && Number.isInteger(a.revision) && Number.isInteger(a.previewVersion));
+    if (!valid.length) return;
+    const group = document.createElement("div");
+    group.className = "draft-actions";
+    if (valid.some(a => a.kind === "create_project")) {
+      const note = document.createElement("p");
+      note.className = "draft-action-note";
+      note.textContent = "Bước này gửi yêu cầu tạo Project thật từ bản nháp đã xác nhận.";
+      group.appendChild(note);
+    }
+    // The server exposes only the current eligible action. Never derive one from prose or tokens.
+    valid.slice(0, 1).forEach(action => {
+      const button = document.createElement("button");
+      button.className = "btn btn-primary draft-action-button";
+      button.setAttribute("type", "button");
+      button.textContent = draftActionLabels[action.kind];
+      button.setAttribute("aria-label", draftActionLabels[action.kind]);
+      const invoke = async (recover = false) => {
+        if ((!recover && button.disabled) || isStreaming || owner !== getUserId()
+          || navigation !== sessionNavigation || sessionId !== currentSessionId) return;
+        disableDraftActions();
+        isStreaming = true;
+        button.setAttribute("aria-busy", "true");
+        currentAbortController = new AbortController();
+        sendBtn.disabled = true;
+        clearError();
+        const data = new FormData();
+        data.append("message", action.command);
+        data.append("sessionId", sessionId);
+        // Stable for this persisted action, including reload/recovery after an ambiguous response.
+        data.append("clientMessageId", `uc5-action:${action.kind}:${action.messageId}`);
+        appendMessageCard("user", draftActionLabels[action.kind]);
+        let replyData = null, rendered = null;
+        try {
+          const res = await fetch("/ai/chat/messages", {
+            method: "POST", headers: getHeaders(), body: data, signal: currentAbortController.signal,
+          });
+          const envelope = await res.json();
+          if (owner !== getUserId() || navigation !== sessionNavigation || sessionId !== currentSessionId) return;
+          if (!res.ok) {
+            if (res.status >= 400 && res.status < 500) {
+              showError(envelope.message || "Yêu cầu chưa được chấp nhận. Hãy tải lại cuộc trò chuyện.");
+              return;
+            }
+            throw new Error("Chưa hoàn tất thao tác.");
+          }
+          replyData = envelope.data;
+          if (!replyData || replyData.sessionId !== sessionId || !replyData.messageId) throw new Error("Phản hồi chưa đầy đủ.");
+          rendered = appendMessageCard("assistant", replyData.reply || "", "complete", replyData.model,
+            replyData.usage?.tokensIn, replyData.usage?.tokensOut, replyData.attachments);
+          refreshStateAndMemory(sessionId);
+        } catch (_) {
+          if (owner === getUserId() && navigation === sessionNavigation && sessionId === currentSessionId) {
+            showError("Chưa xác định kết quả thao tác. Tải lại cuộc trò chuyện để kiểm tra; không gửi lại yêu cầu tạo mới.");
+            const recovery = document.createElement("button");
+            recovery.className = "btn draft-recovery-button";
+            recovery.setAttribute("type", "button");
+            recovery.textContent = "Kiểm tra lại kết quả";
+            recovery.addEventListener("click", () => {
+              if (recovery.disabled || isStreaming || owner !== getUserId()
+                || navigation !== sessionNavigation || sessionId !== currentSessionId) return;
+              recovery.disabled = true;
+              invoke(true); // identical command and request ID; durable receipts/claim decide recovery
+            });
+            group.appendChild(recovery);
+          }
+        } finally {
+          isStreaming = false;
+          currentAbortController = null;
+          button.setAttribute("aria-busy", "false");
+          sendBtn.disabled = false;
+          if (rendered && replyData && owner === getUserId() && navigation === sessionNavigation && sessionId === currentSessionId) {
+            renderDraftActions(rendered.card, replyData.draftActions, sessionId, replyData.messageId);
+          }
+        }
+      };
+      button.addEventListener("click", () => invoke());
+      group.appendChild(button);
+    });
+    card.appendChild(group);
+  }
+
   // Chat Form Submit (Streaming Send)
   chatFormEl.addEventListener("submit", async function (e) {
     e.preventDefault();
@@ -864,6 +980,9 @@
     if (!messageText) return;
 
     const contextText = contextInputEl.value.trim();
+    const files = filesInputEl.files;
+    const requestOwner = getUserId();
+    const requestNavigation = sessionNavigation;
 
     if (selectedFiles.length > 3) {
       showError("Chỉ được đính kèm tối đa 3 file PDF.");
@@ -871,6 +990,7 @@
     }
 
     clearError();
+    disableDraftActions();
     isStreaming = true;
     currentAbortController = new AbortController();
     sendBtn.style.display = "none";
@@ -907,6 +1027,8 @@
     let finalUsage = null;
     let lastDoneState = null;
     let lastDoneMemory = null;
+    let lastDoneActions = null, persistedMessageId = null;
+    let successfulDone = false, streamHadError = false;
 
     try {
       const res = await fetch("/ai/chat/messages?stream=true", {
@@ -915,6 +1037,7 @@
         body: formData,
         signal: currentAbortController.signal,
       });
+      if (requestOwner !== getUserId() || requestNavigation !== sessionNavigation) return;
 
       if (!res.ok) {
         let errJson = null;
@@ -932,6 +1055,10 @@
 
       while (true) {
         const { done, value } = await reader.read();
+        if (requestOwner !== getUserId() || requestNavigation !== sessionNavigation) {
+          if (reader.cancel) await reader.cancel();
+          return;
+        }
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -959,8 +1086,10 @@
           if (eventName === "meta" && dataStr) {
             try {
               const meta = JSON.parse(dataStr);
-              if (meta.sessionId && !currentSessionId) {
+              persistedMessageId = meta.messageId || null;
+              if (meta.sessionId && !currentSessionId && requestOwner === getUserId() && requestNavigation === sessionNavigation) {
                 currentSessionId = meta.sessionId;
+                if (sessionLogs) sessionLogs.setSession(currentSessionId);
                 currentChatTitleEl.textContent = messageText.slice(0, 40);
                 loadSessions();
               }
@@ -985,8 +1114,11 @@
               finalUsage = doneData.usage || null;
               lastDoneState = doneData.state || null;
               lastDoneMemory = doneData.memory || null;
+              lastDoneActions = doneData.draftActions || null;
+              successfulDone = true;
             } catch (_) { }
           } else if (eventName === "error" && dataStr) {
+            streamHadError = true;
             try {
               const errPayload = JSON.parse(dataStr);
               const errMsg = errPayload.message || "Failed to generate reply.";
@@ -1035,6 +1167,7 @@
       loadSessions();
 
     } catch (err) {
+      streamHadError = true;
       if (cursor.parentNode) {
         cursor.parentNode.removeChild(cursor);
       }
@@ -1058,6 +1191,9 @@
         chatStatusEl.textContent = "Ready";
         chatStatusEl.className = "chat-status-badge";
       }
+      if (successfulDone && !streamHadError && requestOwner === getUserId() && requestNavigation === sessionNavigation) {
+        renderDraftActions(asstElements.card, lastDoneActions, currentSessionId, persistedMessageId);
+      }
       messageInputEl.focus();
     }
   });
@@ -1072,75 +1208,71 @@
     formErrorEl.style.display = "none";
   }
 
-  // --- Live Trace & Log Panel ---
+  // --- Session-scoped process metadata, reusing the existing panel ---
+  function resetTokenStats(entries) {
+    const byRun = new Map();
+    for (const entry of entries || (sessionLogs ? sessionLogs.getEntries() : [])) {
+      if (entry.session_id !== currentSessionId) continue;
+      if (entry.event !== "run.end") continue;
+      const key = entry.run_id || JSON.stringify(entry);
+      if (!byRun.has(key) || entry.event === "run.end") byRun.set(key, entry);
+    }
+    const usage = Array.from(byRun.values());
+    function sum(field) {
+      const values = usage.map(e => e[field]).filter(v => typeof v === "number");
+      return values.length ? values.reduce((a, b) => a + b, 0) : "—";
+    }
+    statTokensInEl.textContent = sum("tokens_in");
+    statTokensOutEl.textContent = sum("tokens_out");
+    statTokensReasoningEl.textContent = sum("tokens_reasoning");
+    statTokensTotalEl.textContent = usage.length && usage.every(e => typeof e.tokens_in === "number" && typeof e.tokens_out === "number") ? sum("tokens_in") + sum("tokens_out") : "—";
+  }
+
   function initLogs() {
-    // Initial fetch of recent 200 logs
-    fetchRecentLogs();
-
-    // Listen to live stream
-    setupLogEventSource();
-
-    // Panel collapse toggle
-    if (togglePanelBtn && logPanelEl) {
-      togglePanelBtn.addEventListener("click", function () {
-        const isCollapsed = logPanelEl.classList.toggle("collapsed");
-        togglePanelBtn.classList.toggle("active", !isCollapsed);
-        togglePanelBtn.setAttribute("aria-pressed", (!isCollapsed).toString());
-      });
-    }
-
-    // View tab switching
-    if (tabTraceBtn && tabRawBtn && traceViewEl && rawLogViewEl) {
-      tabTraceBtn.addEventListener("click", function () {
-        tabTraceBtn.classList.add("active");
-        tabTraceBtn.setAttribute("aria-selected", "true");
-        tabRawBtn.classList.remove("active");
-        tabRawBtn.setAttribute("aria-selected", "false");
-        traceViewEl.style.display = "block";
-        rawLogViewEl.style.display = "none";
-      });
-
-      tabRawBtn.addEventListener("click", function () {
-        tabRawBtn.classList.add("active");
-        tabRawBtn.setAttribute("aria-selected", "true");
-        tabTraceBtn.classList.remove("active");
-        tabTraceBtn.setAttribute("aria-selected", "false");
-        traceViewEl.style.display = "none";
-        rawLogViewEl.style.display = "block";
-      });
-    }
-
-    // Filter controls
-    logFilterAll.addEventListener("change", function () {
-      if (logFilterAll.checked) {
-        logScope = "all";
-        renderAllLogsAndTraces();
-      }
+    sessionLogs = OccupifySessionLogs.createViewer({
+      doc: document, feed: traceFeedEl, status: logStatusEl, scroller: traceViewEl,
+      onEntries(entries) { resetTokenStats(entries); renderRawLogs(entries); },
+      renderEntry(entry) {
+        return isHighSignalTraceEvent(entry) ? createTraceStepElement(entry) : null;
+      },
+      getHeaders,
     });
-
-    logFilterSession.addEventListener("change", function () {
-      if (logFilterSession.checked) {
-        logScope = "session";
-        renderAllLogsAndTraces();
-      }
+    sessionLogs.setEnabled(logWatchInput.checked);
+    logPauseBtn.disabled = !logWatchInput.checked;
+    sessionLogs.setSession(currentSessionId);
+    function selectLogTab(raw) {
+      traceViewEl.style.display = raw ? "none" : "";
+      rawLogViewEl.style.display = raw ? "" : "none";
+      tabTraceBtn.classList.toggle("active", !raw);
+      tabRawBtn.classList.toggle("active", raw);
+      tabTraceBtn.setAttribute("aria-selected", String(!raw));
+      tabRawBtn.setAttribute("aria-selected", String(raw));
+    }
+    tabTraceBtn.addEventListener("click", () => selectLogTab(false));
+    tabRawBtn.addEventListener("click", () => selectLogTab(true));
+    selectLogTab(false);
+    togglePanelBtn.addEventListener("click", function () {
+      const collapsed = logPanelEl.classList.toggle("collapsed");
+      togglePanelBtn.classList.toggle("active", !collapsed);
+      togglePanelBtn.setAttribute("aria-expanded", String(!collapsed));
+      sessionLogs.setOpen(!collapsed);
     });
-
-    // Pause toggle
+    logWatchInput.addEventListener("change", function () {
+      sessionLogs.setEnabled(logWatchInput.checked);
+      logPauseBtn.disabled = !logWatchInput.checked;
+    });
     logPauseBtn.addEventListener("click", function () {
       isLogPaused = !isLogPaused;
-      logPauseBtn.textContent = isLogPaused ? "Resume" : "Pause";
-      logPauseBtn.classList.toggle("btn-primary", isLogPaused);
-      if (!isLogPaused) {
-        renderAllLogsAndTraces();
-      }
+      logPauseBtn.textContent = isLogPaused ? "Tiếp tục" : "Tạm dừng";
+      logPauseBtn.setAttribute("aria-pressed", String(isLogPaused));
+      sessionLogs.setPaused(isLogPaused);
     });
-
-    // Clear logs and traces
-    logClearBtn.addEventListener("click", function () {
-      logEntries = [];
-      resetTokenStats();
-      renderAllLogsAndTraces();
+    logClearBtn.addEventListener("click", () => sessionLogs.clear());
+    window.addEventListener("pagehide", event => {
+      if (event.persisted) sessionLogs.setOpen(false);
+      else sessionLogs.dispose();
     });
+    window.addEventListener("pageshow", () => sessionLogs.setOpen(!logPanelEl.classList.contains("collapsed")));
 
     // Clear active user memory & checkpoints
     if (clearMemoryBtn) {
@@ -1166,95 +1298,15 @@
     }
   }
 
-  async function fetchRecentLogs() {
-    try {
-      const res = await fetch("/ai/dev/logs?limit=200");
-      if (!res.ok) return;
-      const json = await res.json();
-      const entries = json.data || [];
-      entries.forEach((e) => pushLogEntry(e, false));
-      renderAllLogsAndTraces();
-    } catch (err) {
-      console.error("Failed to fetch initial logs:", err);
-    }
-  }
-
-  function setupLogEventSource() {
-    if (eventSource) {
-      eventSource.close();
-    }
-
-    eventSource = new EventSource("/ai/dev/logs/stream");
-
-    eventSource.addEventListener("log", function (evt) {
-      if (!evt.data) return;
-      try {
-        const entry = JSON.parse(evt.data);
-        pushLogEntry(entry, true);
-      } catch (_) { }
-    });
-
-    eventSource.onerror = function () {
-      // EventSource reconnects automatically
-    };
-  }
-
-  function pushLogEntry(entry, shouldUpdateUI) {
-    logEntries.push(entry);
-    if (logEntries.length > MAX_LOG_ROWS) {
-      logEntries.shift();
-    }
-
-    // Accumulate tokens for current chat if run.end
-    accumulateTokens(entry);
-
-    if (shouldUpdateUI && !isLogPaused) {
-      const matchesScope = logScope === "all" || (currentSessionId && entry.session_id === currentSessionId);
-      if (matchesScope) {
-        appendLogRowToTable(entry);
-        if (isHighSignalTraceEvent(entry)) {
-          appendTraceStep(entry);
-        }
-      }
-    }
-  }
-
-  function accumulateTokens(entry) {
-    if (currentSessionId && entry.session_id === currentSessionId) {
-      if (entry.event === "run.end") {
-        if (typeof entry.tokens_in === "number") chatTokensIn += entry.tokens_in;
-        if (typeof entry.tokens_out === "number") chatTokensOut += entry.tokens_out;
-        if (typeof entry.tokens_reasoning === "number") chatTokensReasoning += entry.tokens_reasoning;
-        updateTokenStatsDisplay();
-      }
-    }
-  }
-
-  function resetTokenStats() {
-    chatTokensIn = 0;
-    chatTokensOut = 0;
-    chatTokensReasoning = 0;
-    // Recompute from current log entries
-    if (currentSessionId) {
-      logEntries.forEach((e) => {
-        if (e.session_id === currentSessionId && e.event === "run.end") {
-          if (typeof e.tokens_in === "number") chatTokensIn += e.tokens_in;
-          if (typeof e.tokens_out === "number") chatTokensOut += e.tokens_out;
-          if (typeof e.tokens_reasoning === "number") chatTokensReasoning += e.tokens_reasoning;
-        }
-      });
-    }
-    updateTokenStatsDisplay();
-  }
-
-  function updateTokenStatsDisplay() {
-    statTokensInEl.textContent = chatTokensIn;
-    statTokensOutEl.textContent = chatTokensOut;
-    statTokensReasoningEl.textContent = chatTokensReasoning;
-    statTokensTotalEl.textContent = chatTokensIn + chatTokensOut;
-  }
-
   // --- High-Signal Activity Trace ---
+  function renderRawLogs(entries) {
+    const follow = rawLogViewEl.scrollHeight - rawLogViewEl.clientHeight - rawLogViewEl.scrollTop < 48;
+    const top = rawLogViewEl.scrollTop;
+    logTableBodyEl.textContent = "";
+    entries.slice(-500).forEach(appendLogRowToTable);
+    rawLogViewEl.scrollTop = follow ? rawLogViewEl.scrollHeight : top;
+  }
+
   function isHighSignalTraceEvent(entry) {
     if (!entry || !entry.event) return false;
     if (entry.level === "WARNING" || entry.level === "ERROR") return true;
@@ -1298,14 +1350,14 @@
     } else if (ev === "run.end") {
       badgeText = "DONE";
       titleText = `Turn completed${entry.ms ? ` (${entry.ms}ms)` : ""}`;
-      subText = `Tokens: ${entry.tokens_in ?? 0} in / ${entry.tokens_out ?? 0} out`;
+      subText = `Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`;
     } else if (ev === "llm.request") {
       badgeText = "LLM";
       titleText = `Prompt sent to ${entry.model || "model"}`;
     } else if (ev === "llm.response") {
       badgeText = "LLM";
       titleText = "LLM response received";
-      subText = `${entry.tokens_out ?? 0} tokens${entry.ms ? ` · ${entry.ms}ms` : ""}`;
+      subText = `${entry.tokens_out ?? "—"} tokens${entry.ms ? ` · ${entry.ms}ms` : ""}`;
     } else if (ev.startsWith("state.")) {
       badgeText = "STATE";
       titleText = `State: ${ev.replace("state.", "").replace("_", " ")}`;
@@ -1347,7 +1399,7 @@
           titleText = `Orchestrator finished (${entry.ranked_n ?? 0} ranked)`;
         }
         if (entry.tokens_in || entry.tokens_out) {
-          subText = `Tokens: ${entry.tokens_in ?? 0} in / ${entry.tokens_out ?? 0} out`;
+          subText = `Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`;
         } else if (entry.outcome) {
           subText = `Outcome: ${entry.outcome}`;
         }
@@ -1472,73 +1524,6 @@
     return el;
   }
 
-  function appendTraceStep(entry) {
-    if (!traceFeedEl) return;
-    const emptyHint = traceFeedEl.querySelector(".trace-empty");
-    if (emptyHint) {
-      traceFeedEl.removeChild(emptyHint);
-    }
-
-    const stepEl = createTraceStepElement(entry);
-    traceFeedEl.appendChild(stepEl);
-
-    while (traceFeedEl.children.length > 200) {
-      traceFeedEl.removeChild(traceFeedEl.firstChild);
-    }
-
-    const container = traceFeedEl.parentElement;
-    if (container) {
-      container.scrollTop = container.scrollHeight;
-    }
-  }
-
-  function renderTraces() {
-    if (!traceFeedEl) return;
-    traceFeedEl.textContent = "";
-
-    const filtered = logEntries.filter((e) => {
-      if (!isHighSignalTraceEvent(e)) return false;
-      if (logScope === "session") {
-        return currentSessionId && e.session_id === currentSessionId;
-      }
-      return true;
-    });
-
-    if (filtered.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "trace-empty";
-      empty.textContent = "No activity recorded yet";
-      traceFeedEl.appendChild(empty);
-      return;
-    }
-
-    filtered.forEach((e) => {
-      traceFeedEl.appendChild(createTraceStepElement(e));
-    });
-
-    const container = traceFeedEl.parentElement;
-    if (container) {
-      container.scrollTop = container.scrollHeight;
-    }
-  }
-
-  function renderLogs() {
-    logTableBodyEl.textContent = "";
-    const filtered = logEntries.filter((e) => {
-      if (logScope === "session") {
-        return currentSessionId && e.session_id === currentSessionId;
-      }
-      return true;
-    });
-
-    filtered.forEach((e) => appendLogRowToTable(e));
-  }
-
-  function renderAllLogsAndTraces() {
-    renderLogs();
-    renderTraces();
-  }
-
   function appendLogRowToTable(entry) {
     const tr = document.createElement("tr");
 
@@ -1571,7 +1556,7 @@
     // 4. Tokens (In/Out)
     const tdTokens = document.createElement("td");
     if (typeof entry.tokens_in === "number" || typeof entry.tokens_out === "number") {
-      tdTokens.textContent = `${entry.tokens_in ?? 0}/${entry.tokens_out ?? 0}`;
+      tdTokens.textContent = `${entry.tokens_in ?? "—"}/${entry.tokens_out ?? "—"}`;
     } else {
       tdTokens.className = "text-muted";
       tdTokens.textContent = "-";
@@ -1590,10 +1575,6 @@
 
     logTableBodyEl.appendChild(tr);
 
-    const container = logTableBodyEl.parentElement.parentElement;
-    if (container) {
-      container.scrollTop = container.scrollHeight;
-    }
   }
 
   // Initialization

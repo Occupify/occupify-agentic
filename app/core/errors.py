@@ -42,6 +42,24 @@ class ChatBusyError(AppError):
         super().__init__(409, message, "CHAT_BUSY")
 
 
+class ChatPersistenceError(AppError):
+    def __init__(self):
+        super().__init__(
+            500,
+            "Failed to access or save chat data. UC5 requirements may already be saved; reload the session before sending again.",
+            "CHAT_PERSISTENCE_FAILED",
+        )
+
+
+class ChatReplayConflict(AppError):
+    def __init__(self):
+        super().__init__(
+            409,
+            "This request cannot safely replay a completed turn. Reload before retrying.",
+            "CHAT_IDEMPOTENCY_CONFLICT",
+        )
+
+
 class FileInvalidError(AppError):
     def __init__(
         self,

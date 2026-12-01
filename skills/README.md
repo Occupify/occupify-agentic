@@ -23,9 +23,16 @@ skills/
 ├── matching/
 │   ├── match-skills/                   # Job skills vs profile -> SkillMatchResult
 │   └── assess-job-fit/                 # Requirement checking -> ProjectAssessment
-└── search/
-    └── plan-job-search/                # Multi-round job search -> SearchDecision
+├── search/
+│   └── plan-job-search/                # Multi-round job search -> SearchDecision
+└── cv_improvement/
+    ├── suggest-cv-improvements/        # CV/JD -> improvement proposals
+    └── apply-cv-revisions/             # Employer decisions -> ResumeData
 ```
+
+UC5 uses Project Draft V2 understanding/composition in `app/features/project_drafts`,
+not the retired SRS/Specification skill pipeline. Historical UC5 artifacts remain
+archival; these three former project-requirements skills are no longer registered.
 
 ## Naming Conventions
 - Domain directory: lowercase noun category (`candidate`, `matching`, `search`).
@@ -54,6 +61,7 @@ used_by:
 ## Add-a-Skill Checklist
 1. Create `skills/<domain>/<name>/SKILL.md` with required frontmatter.
 2. Define the Pydantic output model in `app/skill_schemas/`.
-3. Add at least two synthetic examples in `examples/` (`.input.md` and `.output.json`).
-4. Validate library: `make skills-check`
-5. Regenerate catalog: `make skills-catalog`
+3. Add synthetic input/output examples in `examples/`; use `.input.json` when the skill declares a Pydantic input schema. Legacy skills may continue using `.input.md`.
+4. Versioned contracts declare `version` (semantic contract version) and `input` (fully qualified Pydantic input model); `skill_version` remains a prompt content hash.
+5. Validate library: `make skills-check`
+6. Regenerate catalog: `make skills-catalog`
