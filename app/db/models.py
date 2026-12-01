@@ -7,15 +7,19 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
+    event,
+    inspect,
 )
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -92,6 +96,9 @@ class ChatSession(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     message_count: Mapped[int] = mapped_column(Integer, default=0)
     busy_since: Mapped[datetime | None] = mapped_column(TZDateTime(timezone=True), nullable=True)
+    # No default/backfill: only the trusted INSERT path enrolls a new session.
+    uc5_generation: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    uc5_binding: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -104,7 +111,15 @@ class ChatSession(Base):
         order_by="ChatMessage.seq",
     )
 
-    __table_args__ = (Index("ix_chat_sessions_user_updated", "user_id", "updated_at"),)
+    __table_args__ = (
+        Index("ix_chat_sessions_user_updated", "user_id", "updated_at"),
+        CheckConstraint(
+            "(uc5_generation IS NULL AND uc5_binding IS NULL) OR "
+            "(uc5_generation IS NOT NULL AND uc5_generation=2 AND "
+            "(uc5_binding IS NULL OR (uc5_binding IS NOT NULL AND uc5_binding='project_draft_v2')))",
+            name="ck_chat_uc5_marker",
+        ),
+    )
 
 
 class ChatMessage(Base):
@@ -126,6 +141,8 @@ class ChatMessage(Base):
     attachments: Mapped[list[Any]] = mapped_column(JSON, default=list)
     model_messages: Mapped[list[Any]] = mapped_column(JSON, default=list)
     client_message_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Server-generated canonical request/route binding; old records remain NULL.
+    request_identity: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     tokens_in: Mapped[int] = mapped_column(Integer, default=0)
     tokens_out: Mapped[int] = mapped_column(Integer, default=0)
@@ -288,6 +305,102 @@ class TaskCheckpoint(Base):
         Index("ix_task_checkpoints_session_seq", "session_id", "checkpoint_seq"),
         Index("ix_task_checkpoints_user_task", "user_id", "task_type"),
     )
+
+
+class ProjectDraft(Base):
+    __tablename__ = "project_drafts"
+
+    draft_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    owner_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    schema_version: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        CheckConstraint("schema_version=2", name="ck_project_draft_schema"),
+        CheckConstraint("revision>=1", name="ck_project_draft_revision"),
+    )
+
+
+class ProjectDraftChange(Base):
+    __tablename__ = "project_draft_changes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    draft_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("project_drafts.draft_id", ondelete="CASCADE"), nullable=False
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    operation: Mapped[str] = mapped_column(String(40), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    receipt_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    changes: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        UniqueConstraint("draft_id", "revision", name="uq_project_draft_change_revision"),
+    )
+
+
+class ProjectDraftPreview(Base):
+    """M4 storage contract only; M2 has no preview/confirmation producer."""
+
+    __tablename__ = "project_draft_previews"
+
+    draft_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("project_drafts.draft_id", ondelete="CASCADE"), primary_key=True
+    )
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    bound_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
+
+
+class ProjectDraftTurnReceipt(Base):
+    __tablename__ = "project_draft_turn_receipts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    draft_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("project_drafts.draft_id", ondelete="CASCADE"), nullable=False
+    )
+    request_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    input_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    execution_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    revision_before: Mapped[int] = mapped_column(Integer, nullable=False)
+    revision_after: Mapped[int] = mapped_column(Integer, nullable=False)
+    outcome_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    message_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True
+    )
+    render_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        UniqueConstraint("draft_id", "request_key", name="uq_project_draft_receipt_request"),
+        CheckConstraint(
+            "execution_status IN ('IN_PROGRESS','COMMITTED','DELIVERED','DELIVERY_FAILED')",
+            name="ck_project_draft_receipt_status",
+        ),
+    )
+
+
+@event.listens_for(ProjectDraftChange, "before_update")
+@event.listens_for(ProjectDraftPreview, "before_update")
+def _reject_draft_history_update(mapper: Any, connection: Any, target: Any) -> None:
+    raise ValueError("Draft history and previews are immutable")
+
+
+@event.listens_for(ChatSession, "before_update")
+def _reject_marker_retrofit(mapper: Any, connection: Any, target: ChatSession) -> None:
+    attrs = inspect(target).attrs
+    if attrs.uc5_generation.history.has_changes() or attrs.uc5_binding.history.has_changes():
+        raise ValueError("Enrollment is INSERT-only; binding requires the owned CAS repository")
 
 
 class CvImprovementSession(Base):

@@ -4,6 +4,8 @@ import logging
 import sys
 import threading
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
@@ -26,6 +28,22 @@ def bind_context(**fields: Any) -> None:
         elif k in current:
             del current[k]
     _context.set(current)
+
+
+@contextmanager
+def log_context(**fields: Any) -> Iterator[None]:
+    """Temporarily bind structured log fields and restore the caller's context."""
+    current = dict(_context.get())
+    for key, value in fields.items():
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
+    token = _context.set(current)
+    try:
+        yield
+    finally:
+        _context.reset(token)
 
 
 def get_current_context() -> dict[str, Any]:
@@ -94,8 +112,12 @@ class JSONFormatter(logging.Formatter):
         # Inject context fields: trace_id, run_id, use_case, user_id, session_id, etc.
         for key in [
             "trace_id",
+            "correlation_id",
+            "case_id",
+            "case_run_id",
             "run_id",
             "parent_run_id",
+            "tool_invocation_id",
             "agent_role",
             "use_case",
             "session_id",

@@ -1208,6 +1208,40 @@ body {
   font-size: 0.65rem;
 }
 
+/* Session metadata viewer; existing chat and V1 state widget remain independent. */
+.log-panel { min-height: 0; }
+.log-panel-header { flex-shrink: 0; }
+#log-panel-title { font-size: 0.95rem; }
+.log-watch-label { font-size: 0.8rem; display: flex; gap: 0.35rem; align-items: center; }
+.log-status { font-size: 0.75rem; color: var(--text-main); }
+.log-notice { font-size: 0.7rem; color: var(--text-muted); }
+.trace-container { min-height: 100px; overflow-anchor: none; }
+.trace-summary { display: grid; grid-template-columns: auto auto auto minmax(0, 1fr); align-items: baseline; gap: 0.35rem; cursor: pointer; }
+.trace-summary .trace-text { overflow-wrap: anywhere; }
+.trace-summary .trace-subtext { grid-column: 1 / -1; }
+.trace-summary::before { content: "▸"; }
+.trace-step[open] > .trace-summary::before { content: "▾"; }
+.log-metadata { font-size: 0.7rem; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 0.5rem; }
+.log-error { border-left-color: var(--accent-danger); background: rgba(239, 68, 68, 0.08); }
+.log-warning { border-left-color: var(--accent-warn); }
+.log-panel :is(button, input, summary):focus-visible, .trace-container:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+@media (max-width: 1100px) {
+  .app-container { flex-wrap: wrap; overflow-y: auto; }
+  .sidebar { width: 200px; max-height: 75vh; }
+  .chat-main { height: 75vh; min-width: 250px; }
+  .log-panel { width: 100%; min-width: 0; max-width: none; height: 650px; border-left: 0; border-top: 1px solid var(--border-color); }
+}
+@media (max-width: 640px) {
+  body { height: auto; min-height: 100vh; overflow: auto; }
+  .app-header { height: auto; min-height: var(--header-height); flex-wrap: wrap; padding: 0.5rem; }
+  .header-actions { flex-wrap: wrap; gap: 0.4rem; }
+  .app-container { flex-direction: column; overflow: visible; }
+  .sidebar { width: 100%; max-height: 180px; }
+  .session-list { min-height: 40px; }
+  .chat-main { width: 100%; min-width: 0; height: 80vh; min-height: 460px; flex: none; }
+  .log-panel { height: 650px; flex: none; }
+}
+
 /* ==========================================================================
    CV Improvement & Suggestion Cards (Use Case 2 - HITL)
    ========================================================================== */
@@ -1388,3 +1422,8 @@ body {
   background-color: #ef444425;
 }
 
+/* Server-owned UC5 chat affordances, separate from the composer and trace panel. */
+.draft-actions { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-top: 1rem; }
+.draft-action-note { flex-basis: 100%; margin: 0; font-size: 0.9rem; }
+.draft-action-button:disabled { opacity: 0.55; cursor: default; }
+.draft-action-button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

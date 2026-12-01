@@ -61,7 +61,7 @@ async def sync_single_project(
             return 0
 
         if embedder is None:
-            embedder = get_embedder()
+            embedder = await asyncio.to_thread(get_embedder)
 
         texts = [r.doc_text for r in recruiting_rows]
         vectors = await asyncio.to_thread(embedder.embed, texts)
@@ -93,7 +93,7 @@ async def sync_all_jobs_in_background(
     if embedder is None:
         # Wait for background model loader to finish so we never double-load bge-m3 concurrently
         await wait_for_models_loaded()
-        embedder = get_embedder()
+        embedder = await asyncio.to_thread(get_embedder)
     if core_rpc is None:
         core_rpc = get_core_rpc()
 
@@ -155,6 +155,8 @@ async def sync_all_jobs_in_background(
     for batch_idx, i in enumerate(range(0, len(rows_to_embed), eff_batch_size)):
         batch = rows_to_embed[i : i + eff_batch_size]
         texts = [r.doc_text for r in batch]
+        # create_task schedules a coroutine on the API loop; encoding must leave
+        # that loop free to consume streaming LLM responses and serve requests.
         vectors = await asyncio.to_thread(embedder.embed, texts)
 
         async with session_maker() as session:

@@ -64,31 +64,48 @@ def test_output_type_comes_from_frontmatter():
     assert meta.output_type is CandidateProfile
 
 
-def test_skill_version_stable_and_changes_with_content(tmp_path):
-    skill_dir = tmp_path / "test_skill"
+def test_retired_skills_are_absent_and_main_cv_skills_remain():
+    registry = SkillRegistry()
+    registry.scan(Path("skills"))
+    for name in (
+        "analyze-project-requirements",
+        "design-clarification-questions",
+        "build-project-specification",
+    ):
+        assert registry.get(name) is None
+    for name in (
+        "apply-cv-revisions",
+        "suggest-cv-improvements",
+        "extract-candidate-profile",
+        "match-skills",
+    ):
+        assert registry.get(name) is not None
+
+
+def test_versioned_skill_requires_all_contract_components(tmp_path):
+    skill_dir = tmp_path / "incomplete-contract"
     skill_dir.mkdir()
-    skill_file = skill_dir / "SKILL.md"
-    skill_file.write_text(
-        "---\nname: ver-test\ndescription: Test\noutput: app.skill_schemas.candidate.CandidateProfile\n---\nPrompt v1\n",
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: sample-versioned-skill\n"
+        "description: Test\n"
+        "version: 1.0.0\n"
+        "input: app.skill_schemas.candidate.CandidateProfile\n"
+        "output: app.skill_schemas.candidate.CandidateProfile\n"
+        "shared_references: []\n"
+        "tools: []\n"
+        "used_by: []\n"
+        "---\n"
+        "# Metadata\nIncomplete contract.\n",
         encoding="utf-8",
     )
 
-    reg = SkillRegistry()
-    reg.scan(tmp_path)
-    v1 = reg.get("ver-test").skill_version
-    assert len(v1) == 12
-
-    # Stable on same content
-    reg2 = SkillRegistry()
-    reg2.scan(tmp_path)
-    assert reg2.get("ver-test").skill_version == v1
-
-    # Changes with prompt content
-    skill_file.write_text(
-        "---\nname: ver-test\ndescription: Test\noutput: app.skill_schemas.candidate.CandidateProfile\n---\nPrompt v2 modified\n",
-        encoding="utf-8",
-    )
-    reg3 = SkillRegistry()
-    reg3.scan(tmp_path)
-    v2 = reg3.get("ver-test").skill_version
-    assert v2 != v1
+    with pytest.raises(SkillValidationError) as exc:
+        validate_skills_directory(tmp_path)
+    message = str(exc.value)
+    assert "Instructions" in message
+    assert "Input Schema" in message
+    assert "Output Schema" in message
+    assert "Constraints" in message
+    assert "Examples" in message
+    assert "Final Check" in message

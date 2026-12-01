@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>Occupify AI Agent Console</title>
-  <link rel="stylesheet" href="/ui/styles.css?v=20261113b">
+  <link rel="stylesheet" href="/ui/styles.css?v=20261129ui1">
 </head>
 <body>
   <!-- Fixed Header -->
@@ -24,7 +24,7 @@
         <label for="user-id-input">User:</label>
         <input type="text" id="user-id-input" placeholder="dev-user-1">
       </div>
-      <button type="button" id="toggle-panel-btn" class="btn btn-sm btn-outline active" title="Toggle Trace & State Panel">Trace Panel</button>
+      <button type="button" id="toggle-panel-btn" class="btn btn-sm btn-outline active" title="Đóng/mở log xử lý" aria-controls="log-panel" aria-expanded="true">Log xử lý</button>
     </div>
   </header>
 
@@ -117,31 +117,31 @@
     </main>
 
     <!-- Right: Trace & Log Panel -->
-    <aside id="log-panel" class="log-panel">
+    <aside id="log-panel" class="log-panel" lang="vi" aria-labelledby="log-panel-title">
       <div class="log-panel-header">
         <div class="log-title-row">
-          <div class="panel-tab-group" role="tablist">
-            <button type="button" id="tab-trace-btn" class="panel-tab active" role="tab" aria-selected="true">Activity Trace</button>
-            <button type="button" id="tab-raw-btn" class="panel-tab" role="tab" aria-selected="false">Raw Logs</button>
-          </div>
-          <div class="log-controls">
-            <div class="filter-group">
-              <label><input type="radio" name="log-scope" id="log-filter-session" value="session"> Chat</label>
-              <label><input type="radio" name="log-scope" id="log-filter-all" value="all" checked> All</label>
-            </div>
-            <button type="button" id="log-pause-btn" class="btn btn-xs" title="Pause live updates">Pause</button>
-            <button type="button" id="log-clear-btn" class="btn btn-xs btn-outline" title="Clear log entries">Clear</button>
-          </div>
+          <h2 id="log-panel-title">Activity & Logs</h2>
+          <label class="log-watch-label"><input type="checkbox" id="log-watch-input" checked> Theo dõi</label>
         </div>
+        <div class="panel-tab-group" role="tablist" aria-label="Chế độ xem log">
+          <button type="button" id="tab-trace-btn" class="panel-tab active" role="tab" aria-selected="true" aria-controls="trace-view">Activity Trace</button>
+          <button type="button" id="tab-raw-btn" class="panel-tab" role="tab" aria-selected="false" aria-controls="raw-log-view">Raw Logs</button>
+        </div>
+        <p id="log-status" class="log-status" role="status" aria-live="polite">Chờ chọn một phiên chat</p>
+        <div class="log-controls">
+          <button type="button" id="log-pause-btn" class="btn btn-xs" aria-pressed="false">Tạm dừng</button>
+          <button type="button" id="log-clear-btn" class="btn btn-xs btn-outline" title="Chỉ xóa hiển thị trên thiết bị này">Xóa hiển thị</button>
+        </div>
+        <p class="log-notice">Metadata của phiên hiện tại, không chứa prompt/nội dung hội thoại. Xóa chỉ ảnh hưởng hiển thị trên thiết bị này. Bộ đệm tối đa 1.000 sự kiện; Raw Logs hiển thị tối đa 500 dòng.</p>
 
-        <div id="token-stats" class="token-stats-bar">
-          <span class="stat-item">In: <strong id="stat-tokens-in">0</strong></span>
+        <div id="token-stats" class="token-stats-bar" title="Token quan sát được trong bộ đệm của phiên, không phải tổng chi phí">
+          <span class="stat-item">In: <strong id="stat-tokens-in">—</strong></span>
           <span class="stat-divider">·</span>
-          <span class="stat-item">Out: <strong id="stat-tokens-out">0</strong></span>
+          <span class="stat-item">Out: <strong id="stat-tokens-out">—</strong></span>
           <span class="stat-divider">·</span>
-          <span class="stat-item">Reasoning: <strong id="stat-tokens-reasoning">0</strong></span>
+          <span class="stat-item">Reasoning: <strong id="stat-tokens-reasoning">—</strong></span>
           <span class="stat-divider">·</span>
-          <span class="stat-item">Total: <strong id="stat-tokens-total">0</strong></span>
+          <span class="stat-item">Total: <strong id="stat-tokens-total">—</strong></span>
         </div>
 
         <!-- Clean Consulting State & Memory Card -->
@@ -177,32 +177,24 @@
       </div>
 
       <!-- High-Signal Activity Trace Feed -->
-      <div id="trace-view" class="trace-container">
+      <div id="trace-view" class="trace-container" role="region" aria-label="Log tiến trình của phiên" tabindex="0">
         <div id="trace-feed" class="trace-feed">
           <div class="trace-empty">No activity recorded yet</div>
         </div>
       </div>
 
-      <!-- Raw Log Table View -->
-      <div id="raw-log-view" class="raw-log-container" style="display: none;">
+      <!-- Safe session metadata only; no private chat or model content is fetched here. -->
+      <div id="raw-log-view" class="raw-log-container" role="region" aria-label="Raw Logs của phiên" tabindex="0" style="display: none;">
         <table class="log-table">
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Level</th>
-              <th>Event</th>
-              <th>Tokens</th>
-              <th>ms</th>
-            </tr>
-          </thead>
-          <tbody id="log-table-body">
-            <!-- Dynamic rows -->
-          </tbody>
+          <thead><tr><th>Time</th><th>Level</th><th>Event</th><th>Tokens</th><th>ms</th></tr></thead>
+          <tbody id="log-table-body"></tbody>
         </table>
       </div>
+
     </aside>
   </div>
 
-  <script src="/ui/app.js?v=20261113c"></script>
+  <script src="/ui/session-logs.js?v=20261129ui1"></script>
+  <script src="/ui/app.js?v=20261129ui1"></script>
 </body>
 </html>

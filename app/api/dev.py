@@ -1,8 +1,9 @@
 import asyncio
+import hashlib
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Header, UploadFile
+from fastapi import APIRouter, Depends, File, Header, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +12,7 @@ from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.logging import get_recent_logs, subscribe_logs, unsubscribe_logs
 from app.core.responses import success_response
+from app.core.security import CurrentUser, get_current_user
 from app.db.models import ChatSession
 from app.db.session import get_db_session
 from app.documents.extract import extract_pdf_text, validate_upload_file
@@ -19,6 +21,162 @@ from app.privacy.gate import clean
 from app.state.task_progress import TaskProgressManager
 
 router = APIRouter(prefix="/ai/dev", tags=["dev"])
+
+
+async def _trace_owner(session_id, user, db):
+    from app.features.project_drafts.routing import SessionWorkflowResolver
+
+    if get_settings().APP_ENV not in {"local", "test"}:
+        raise AppError(404, "Endpoint not found.", "NOT_FOUND")
+    if user.role not in {"USER", "ROLE_USER"}:
+        raise AppError(403, "An authenticated Occupify user is required", "USER_REQUIRED")
+    await SessionWorkflowResolver(db, user.user_id).resolve(session_id)
+
+
+@router.get("/uc5-traces")
+async def uc5_traces(
+    sessionId: str,
+    response: Response,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.features.project_drafts.trace import owned_runs, retention
+
+    await _trace_owner(sessionId, user, db)
+    response.headers["Cache-Control"] = "no-store"
+    runs = owned_runs(user.user_id, sessionId)
+    return success_response(
+        {
+            "runs": [{k: v for k, v in r.items() if k != "events"} for r in runs],
+            "retention": retention(),
+        }
+    )
+
+
+@router.get("/uc5-traces/{run_id}")
+async def uc5_trace(
+    run_id: str,
+    sessionId: str,
+    response: Response,
+    user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+):
+    from app.db.models import (
+        ProjectDraft,
+        ProjectDraftChange,
+        ProjectDraftPreview,
+        ProjectDraftTurnReceipt,
+    )
+    from app.features.project_drafts.trace import owned_runs, retention, sanitize
+
+    await _trace_owner(sessionId, user, db)  # BEFORE content/store or durable trace reads.
+    response.headers["Cache-Control"] = "no-store"
+    runs = owned_runs(user.user_id, sessionId, run_id)
+    if not runs:
+        raise AppError(
+            404,
+            "Trace not captured here or expired after restart/retention.",
+            "UC5_TRACE_NOT_CAPTURED",
+        )
+    trace = runs[0]
+    persisted = {"status": "not_committed", "changes": [], "message": None}
+    if trace["receipt_id"]:
+        receipt = await db.scalar(
+            select(ProjectDraftTurnReceipt)
+            .join(ProjectDraft)
+            .where(
+                ProjectDraftTurnReceipt.id == trace["receipt_id"],
+                ProjectDraft.session_id == sessionId,
+                ProjectDraft.owner_id == user.user_id,
+            )
+        )
+        if receipt:
+            changes = await db.scalars(
+                select(ProjectDraftChange)
+                .where(
+                    ProjectDraftChange.draft_id == receipt.draft_id,
+                    ProjectDraftChange.receipt_id == receipt.id,
+                )
+                .order_by(ProjectDraftChange.revision)
+            )
+            persisted.update(
+                status=receipt.execution_status,
+                receipt_id=receipt.id,
+                revision_before=receipt.revision_before,
+                revision_after=receipt.revision_after,
+                changes=[c for row in changes for c in row.changes],
+                original_run_id=receipt.outcome_metadata.get("run_id"),
+                render_hash=receipt.render_hash,
+                browser_read_ack=False,
+            )
+            version = (
+                receipt.outcome_metadata.get("preview_version")
+                or receipt.outcome_metadata.get("confirmed_preview_version")
+                or receipt.outcome_metadata.get("export_preview_version")
+                or receipt.outcome_metadata.get("core_preview_version")
+            )
+            creation_id = receipt.outcome_metadata.get("core_creation_id")
+            if creation_id:
+                creation = await db.scalar(
+                    select(ProjectDraftTurnReceipt).where(
+                        ProjectDraftTurnReceipt.id == creation_id,
+                        ProjectDraftTurnReceipt.draft_id == receipt.draft_id,
+                        ProjectDraftTurnReceipt.request_key.like("core-create:%"),
+                    )
+                )
+                if creation:
+                    persisted["core_creation"] = {
+                        k: v for k, v in creation.outcome_metadata.items() if k != "creation_code"
+                    }
+            if version:
+                preview = await db.get(ProjectDraftPreview, (receipt.draft_id, version))
+                if preview:
+                    persisted["preview"] = {
+                        "version": preview.version,
+                        "content_hash": preview.content_hash,
+                        "source_revision": preview.source_revision,
+                        "bound_revision": preview.bound_revision,
+                        "snapshot": preview.snapshot,
+                    }
+            if receipt.revision_before != receipt.revision_after and not persisted["changes"]:
+                trace["capture_status"] = "partial"
+                persisted["history_status"] = "missing"
+            if receipt.message_id:
+                from app.db.models import ChatMessage
+
+                message = await db.scalar(
+                    select(ChatMessage).where(
+                        ChatMessage.id == receipt.message_id,
+                        ChatMessage.session_id == sessionId,
+                        ChatMessage.user_id == user.user_id,
+                        ChatMessage.role == "assistant",
+                    )
+                )
+                if message:
+                    persisted["message"] = {
+                        "id": message.id,
+                        "status": message.status,
+                        "text": message.display_text,
+                    }
+                    persisted["proof_status"] = (
+                        "verified"
+                        if (
+                            message.status == "complete"
+                            and message.run_id == receipt.outcome_metadata.get("run_id")
+                            and hashlib.sha256(message.display_text.encode()).hexdigest()
+                            == receipt.render_hash
+                        )
+                        else "inconsistent"
+                    )
+                else:
+                    persisted["proof_status"] = "missing"
+                if persisted.get("proof_status") != "verified":
+                    trace["capture_status"] = "partial"
+        else:
+            persisted["status"] = "receipt_not_found"
+            trace["capture_status"] = "partial"
+    trace.update(persisted=sanitize(persisted), retention=retention())
+    return success_response(trace)
 
 
 @router.post("/cv-preview")
