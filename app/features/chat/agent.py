@@ -2,6 +2,7 @@ from pydantic_ai import Agent, RunContext, ToolDefinition
 
 from app.agents.deps import AgentDeps
 from app.agents.subagent import invoke_subagent
+from app.features.applicant_ranking.chat_tool import rank_applicants_for_job
 from app.features.career_rag.chat_tool import consult_career_knowledge
 from app.features.chat.prompts import CHAT_SYSTEM_PROMPT
 from app.features.cv_improvement.chat_tool import (
@@ -47,6 +48,7 @@ def get_chat_agent() -> Agent[AgentDeps, str]:
     agent.tool(get_project_detail)
     agent.tool(invoke_subagent, prepare=_hide_when_cv_attached)
     agent.tool(match_jobs_for_cv, prepare=_hide_after_job_match_completed)
+    agent.tool(rank_applicants_for_job, prepare=_hide_after_job_match_completed)
     agent.tool(consult_career_knowledge)
     agent.tool(record_user_memory)
     agent.tool(update_consulting_progress)

@@ -70,3 +70,40 @@ async def test_index_work_does_not_block_health_requests(test_db, monkeypatch, w
         release.set()
         result = await job
     assert result == 1
+
+
+@pytest.mark.parametrize("provided", [False, True])
+async def test_batch_waits_before_threaded_loader_and_preserves_injected_embedder(
+    monkeypatch, provided
+):
+    import app.ml
+
+    events = []
+    loop_thread = threading.get_ident()
+    injected = object()
+
+    async def wait():
+        events.append("wait")
+
+    def load():
+        events.append("load")
+        assert threading.get_ident() != loop_thread
+        return injected
+
+    class RPC:
+        async def call(self, method, payload):
+            events.append("rpc")
+            return {"ok": True, "data": {"data": []}}
+
+    def rpc():
+        events.append("resolve_rpc")
+        return RPC()
+
+    monkeypatch.setattr(app.ml, "wait_for_models_loaded", wait)
+    monkeypatch.setattr(sync, "get_embedder", load)
+    monkeypatch.setattr(sync, "get_core_rpc", rpc)
+    result = await sync.sync_all_jobs_in_background(embedder=injected if provided else None)
+    assert result == 0
+    assert events == (
+        ["resolve_rpc", "rpc"] if provided else ["wait", "load", "resolve_rpc", "rpc"]
+    )
