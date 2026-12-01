@@ -96,9 +96,8 @@ jobs:
         env:
           SECRET_AGENTIC_OCID: ${{ secrets.SECRET_AGENTIC_OCID }}
         run: |
-          mkdir -p env
+          mkdir -p ~/.config/systemd/user/git-ops/compose
           mkdir -p ~/.config/systemd/user/git-ops/env
-          mkdir -p ~/.config/systemd/user/git-ops/compose/agentic
           mkdir -p ~/.config/systemd/user/git-ops/nginx/logs
           mkdir -p ~/.config/systemd/user/git-ops/nginx/run
           mkdir -p ~/.config/systemd/user/git-ops/nginx/body
@@ -109,14 +108,12 @@ jobs:
             --auth instance_principal \
             --stage CURRENT \
             --query 'data."secret-bundle-content".content' \
-            --raw-output | base64 --decode > env/agentic.env
+            --raw-output | base64 --decode > ~/.config/systemd/user/git-ops/env/agentic.env
 
-          cp env/agentic.env ~/.config/systemd/user/git-ops/env/agentic.env
-
-          echo "Sync agentic compose manifests..."
-          cp -rf compose/agentic ~/.config/systemd/user/git-ops/compose/
-          cp -f nginx/default.conf ~/.config/systemd/user/git-ops/nginx/default.conf 2>/dev/null || true
-          cp -f Makefile ~/.config/systemd/user/git-ops/Makefile 2>/dev/null || true
+          echo "Sync agentic compose, systemd unit, and nginx config..."
+          cp compose/docker.be.agentic.compose.yml ~/.config/systemd/user/git-ops/compose/
+          cp service/occupify-be-agentic.service ~/.config/systemd/user/
+          cp nginx/default.conf ~/.config/systemd/user/git-ops/nginx/default.conf
 
       - name: Prune Old OCI Secret Versions
         env:
@@ -144,9 +141,7 @@ jobs:
         env:
           RUNNER_TRACKING_ID: ""
         run: |
-          echo ">> Pulling latest agentic image..."
-          podman pull ${{ env.REGISTRY }}/occupify/occupify-agentic:latest
-          make agentic
+          make be-agentic
 
       - name: Verify Backend Service
         run: |
