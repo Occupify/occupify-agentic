@@ -1,0 +1,119 @@
+version: 1
+mode: MOCK_ONLY
+owner_uuid: 74ce47ad-8c31-4d55-a4e8-f409ab936540
+fixtures:
+  title: &title 'UC5 MOCK - Landing page thể thao'
+  period: FIXED
+  overview: &overview 'Website chỉ quảng bá áo quần thể thao, không bán hàng online.'
+  goal: &goal 'Tăng nhận diện thương hiệu.'
+  deliverables: &deliverables 'Trang chủ, giới thiệu thương hiệu, sản phẩm nổi bật và liên hệ.'
+  description: &description 'Landing page quảng bá áo quần thể thao nhằm tăng nhận diện thương hiệu. Bàn giao trang chủ, giới thiệu thương hiệu, sản phẩm nổi bật và liên hệ. Không bán hàng online.'
+  edited_goal: &edited_goal 'Tăng nhận diện thương hiệu với sinh viên.'
+  edited_description: 'Landing page quảng bá áo quần thể thao nhằm tăng nhận diện thương hiệu với sinh viên. Bàn giao trang chủ, giới thiệu thương hiệu, sản phẩm nổi bật và liên hệ. Không bán hàng online.'
+  price: '10000000'
+  audience: 'Sinh viên yêu thể thao'
+  options:
+    - 'Trang chủ và sản phẩm nổi bật'
+    - &option_b 'Trang giới thiệu thương hiệu và liên hệ'
+    - 'Blog thời trang thể thao'
+cases:
+  - id: start
+    name: Bắt đầu chưa đủ dữ kiện
+    checks:
+      supplied_slots: {title: *title, overview: *overview}
+      missing_required: [deliverables, goal, period]
+      period_status: UNSET
+      stage: COLLECTING
+      no_preview: true
+      no_confirmation: true
+      composition_calls: 0
+      publish_calls: 0
+  - id: choices
+    name: Nhiều facts và chọn stored suggestion
+    checks:
+      suggestion_unaccepted_status: UNSET
+      saved_fields: {title: *title, period: FIXED, overview: *overview, goal: *goal}
+      deliverables: *option_b
+      provenance: AI_SUGGESTED
+      audience: 'Sinh viên yêu thể thao'
+      acceptance_receipt_valid: true
+      batch_statuses: [REJECTED, ACCEPTED, REJECTED]
+      one_revision_for_selection_and_tail: true
+      publish_calls: 0
+  - id: optional
+    name: Optional có thể trả lời hoặc bỏ qua, chỉ mời xem
+    checks:
+      asked_fields: [start_price, experience_level, start_date]
+      optional_not_required: true
+      price: '10000000'
+      experience_status: SKIPPED
+      other_optional_statuses: {start_date: UNSET, end_date: UNSET, due_date: UNSET, audience: UNSET, exclusions: UNSET}
+      required_all_set: true
+      delivered_view_offer: true
+      stage: COLLECTING
+      no_preview: true
+      composition_calls: 0
+  - id: current_view
+    name: Current intent và delivered offer, không carry view cũ
+    checks:
+      old_view_did_not_compose: true
+      price_only_did_not_compose: true
+      accepted_delivered_offer: true
+      stage: READY_FOR_REVIEW
+      preview_body: {title: *title, description: *description, period: FIXED, startPrice: 10000000}
+      display_link_verified: true
+      composition_calls: 1
+      publish_calls: 0
+  - id: edit_preview
+    name: Sửa sau Preview làm stale bản cũ
+    checks:
+      changed_slot_fields: [goal]
+      goal: *edited_goal
+      old_preview_invalidated: true
+      old_confirmation_invalidated: true
+      old_code_blocked: true
+      new_preview_version: 2
+      new_preview_hash_differs: true
+      description_keeps_negation: true
+      description_uses_edited_goal: true
+      stage: READY_FOR_REVIEW
+      publish_calls: 0
+  - id: confirm
+    name: Duyệt đúng current owned displayed Preview
+    checks:
+      generic_not_confirmation: true
+      quoted_not_confirmation: true
+      wrong_code_blocked: true
+      foreign_blocked: true
+      stage: CONFIRMED_DRAFT
+      confirmation_receipt_delivered: true
+      confirmation_revision_bound: true
+      deterministic_model_calls: 0
+      publish_calls: 0
+  - id: payload
+    name: Exact payload chỉ sau xác nhận
+    checks:
+      unconfirmed_export_blocked: true
+      body: {title: *title, description: *description, period: FIXED, startPrice: 10000000}
+      price_is_json_number: true
+      optional_omitted: true
+      internal_fields_absent: true
+      exact_immutable_body: true
+      export_replay_same: true
+      publish_calls: 0
+  - id: creation
+    name: Publisher mock, separate consent và no duplicate
+    checks:
+      draft_confirmation_publish_calls: 0
+      offer_publish_calls: 0
+      publish_calls: 1
+      body: {title: *title, description: *description, period: FIXED, startPrice: 10000000}
+      event_owner: 74ce47ad-8c31-4d55-a4e8-f409ab936540
+      jobs: []
+      stable_event_id: true
+      receipt_status: SENT
+      replay_publish_calls: 1
+      new_request_publish_calls: 1
+      no_fresh_actions_after_send: true
+      deterministic_model_calls: 0
+      no_core_created_result: true

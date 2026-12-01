@@ -30,6 +30,21 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.fixture(autouse=True)
+def default_chat_intent_model():
+    """Keep unrelated chat regressions deterministic; routing tests override this model."""
+    from pydantic_ai.models.test import TestModel
+
+    from app.features.chat.intent_router import intent_agent
+
+    with (
+        intent_agent.override(
+            model=TestModel(custom_output_args={"intent": "general", "clarification": None})
+        ),
+    ):
+        yield
+
+
 @pytest.fixture
 async def test_db():
     # Use SQLite in-memory for fast unit testing with shared StaticPool

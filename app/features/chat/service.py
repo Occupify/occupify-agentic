@@ -1,12 +1,23 @@
 import asyncio
 import hashlib
 import json
+import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from typing import Any
 
 from fastapi import UploadFile
+from pydantic import ValidationError
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    UserPromptPart,
+)
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.deps import AgentDeps
@@ -22,21 +33,39 @@ from app.core.config import get_settings
 from app.core.errors import (
     AppError,
     ChatBusyError,
+    ChatPersistenceError,
+    ChatReplayConflict,
     FileInvalidError,
-    SessionNotFoundError,
 )
-from app.core.logging import log_step
+from app.core.logging import log_context, log_step
 from app.core.security import CurrentUser
+from app.db.models import ChatMessage
 from app.db.repositories.chat import ChatRepository
 from app.db.repositories.documents import DocumentRepository
 from app.documents.cv_text import prepare_cv_text
 from app.documents.extract import validate_pdf_bytes
 from app.features.chat.agent import chat_agent
+from app.features.chat.cache_identity import CacheIdentity, cache_metadata, canonical_request_digest
+from app.features.chat.intent_router import (
+    ChatIntent,
+    IntentDecision,
+    RecentMessage,
+    RoutingResult,
+    classify_intent,
+)
 from app.features.chat.schemas import (
     AttachmentInfo,
     ChatReplyData,
     TokenUsage,
 )
+from app.features.project_drafts.orchestrator import DraftChatResult, ProjectDraftOrchestrator
+from app.features.project_drafts.routing import (
+    DraftConflict,
+    LegacyWorkflowRetired,
+    SessionWorkflowResolver,
+    WorkflowKind,
+)
+from app.features.project_drafts.trace import new_trace, trace_scope
 from app.memory.service import MemoryService
 from app.privacy.gate import clean
 from app.state.compactor import ContextCompactor
@@ -54,6 +83,330 @@ class ChatService:
         self.chat_repo = ChatRepository(db)
         self.doc_repo = DocumentRepository(db)
         self.settings = get_settings()
+        self._draft_trace = None
+
+    async def _draft_actions(self, user, session_id, message_id):
+        from app.features.project_drafts.actions import actions_for_messages
+
+        actions = await actions_for_messages(self.db, user, session_id, [message_id])
+        return actions.get(message_id, [])
+
+    async def _workflow_kind(self, user: CurrentUser, session_id: str) -> WorkflowKind:
+        return await SessionWorkflowResolver(self.db, user.user_id).resolve(session_id)
+
+    async def _guard_review_extras(
+        self,
+        user: CurrentUser,
+        message: str,
+        context: str | None,
+        files: Sequence[UploadFile] | None,
+        session_id: str | None,
+    ) -> None:
+        if not session_id or not (context and context.strip() or files):
+            return
+        from app.features.project_drafts.creation import creation_command, offer_command
+        from app.features.project_drafts.preview import confirmation_command
+
+        if (
+            not confirmation_command(message)
+            and not creation_command(message)
+            and not offer_command(message)
+            and unicodedata.normalize("NFC", message).strip() != "XUẤT PAYLOAD"
+        ):
+            return
+        kind = await self._workflow_kind(user, session_id)
+        if kind not in {WorkflowKind.DRAFT, WorkflowKind.ELIGIBLE}:
+            return
+        if user.role not in {"USER", "ROLE_USER"}:
+            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
+        error = DraftConflict("Gửi lệnh xác nhận/xuất payload riêng, không kèm file hoặc context")
+        trace = None
+        try:
+            trace = new_trace(user.user_id, session_id)
+            if trace:
+                trace.emit("input.received", received=message)
+                trace.emit(
+                    "routing.resolved", source="server_resolver", workflow="project_draft_v2"
+                )
+                trace.finish(
+                    "failed",
+                    phase="review_command_input",
+                    error_type=type(error).__name__,
+                    error_code=error.error_code,
+                )
+                trace.publish()
+        except Exception:
+            if trace:
+                trace.status, trace.capture_status = "failed", "partial"
+            try:
+                with log_context(session_id=session_id, run_id=trace.run_id if trace else None):
+                    log_step(
+                        "uc5_v2.trace.capture_failed",
+                        phase="review_command_input",
+                        capture_status="partial",
+                    )
+            except Exception:
+                pass  # The observer cannot replace the owned command's original rejection.
+        raise error
+
+    async def _cache_request_digest(
+        self,
+        user: CurrentUser,
+        message: str,
+        context: str | None,
+        files: Sequence[UploadFile] | None,
+        session_id: str | None,
+        client_id: str | None,
+    ) -> str | None:
+        if not client_id:
+            return None
+        if session_id:
+            # Persisted marker alone selects V2 scope, even when enrollment is
+            # now OFF. Metadata/history/absence of rows never enroll a session.
+            scoped = await self._workflow_kind(user, session_id) in {
+                WorkflowKind.ELIGIBLE,
+                WorkflowKind.DRAFT,
+            }
+        else:
+            # Precompute only for the trusted new-session INSERT path; this does
+            # not create a marker or grant workflow/affinity by itself.
+            scoped = self.settings.UC5_V2_ENROLLMENT_ENABLED and user.role in {"USER", "ROLE_USER"}
+        return (
+            await canonical_request_digest(message, context, files, user.role, self.settings)
+            if scoped
+            else None
+        )
+
+    async def _cached_turn(
+        self,
+        user: CurrentUser,
+        session_id: str,
+        client_id: str,
+        digest: str | None,
+    ) -> tuple[ChatMessage, ChatMessage, str] | None:
+        kind = await self._workflow_kind(user, session_id)
+        if kind in {WorkflowKind.LEGACY, WorkflowKind.DRAFT} and user.role not in {
+            "USER",
+            "ROLE_USER",
+        }:
+            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
+        if kind == WorkflowKind.DRAFT:
+            # V2 uses Draft receipts; generic ChatMessage never proves a Draft result.
+            return None
+        cached = await self.chat_repo.get_by_client_message_id(
+            session_id, client_id, user_id=user.user_id
+        )
+        if cached is None:
+            return None
+        if kind == WorkflowKind.LEGACY:
+            raise LegacyWorkflowRetired()
+        if kind == WorkflowKind.UNMARKED:
+            # Preserve pre-V2 ID-only replay, including old records without
+            # metadata and retries whose body differs. Never infer V2 scope from
+            # a record's metadata. Pair lookup remains owner/role/seq bound.
+            response = await self.chat_repo.assistant_after(cached, user.user_id)
+            return (cached, response, self.settings.GLM_MODEL) if response is not None else None
+        try:
+            identity = CacheIdentity.model_validate(cached.request_identity)
+        except ValidationError:
+            raise ChatReplayConflict() from None
+        if identity.digest != digest or identity.intent == ChatIntent.UC5:
+            # Includes ELIGIBLE UC5: only an actual Draft receipt could prove that
+            # outcome, even if the raw cached prose claims it was saved/confirmed.
+            raise ChatReplayConflict()
+        response = await self.chat_repo.assistant_after(cached, user.user_id)
+        if cached.status != "complete" or response is None or response.status != "complete":
+            raise ChatReplayConflict()
+        return cached, response, identity.model
+
+    async def _route_turn(
+        self,
+        user: CurrentUser,
+        session_id: str,
+        message: str,
+        attachments: list[AttachmentInfo],
+    ) -> RoutingResult:
+        # Routing is a proposal, never an authorization or workflow mutation.
+        if not user.user_id:
+            raise AppError(401, "An authenticated user is required.", "UNAUTHORIZED")
+        kind = await self._workflow_kind(user, session_id)
+        existing = kind in {WorkflowKind.LEGACY, WorkflowKind.DRAFT}
+        self._draft_trace = None
+        trace = (
+            new_trace(user.user_id, session_id)
+            if kind == WorkflowKind.DRAFT
+            or (kind == WorkflowKind.ELIGIBLE and self.settings.UC5_V2_ENROLLMENT_ENABLED)
+            else None
+        )
+        if trace:
+            trace.emit("input.received", received=message)
+            trace.emit("routing.started", source="session_affinity" if existing else "semantic")
+        if existing:
+            decision = IntentDecision(intent=ChatIntent.UC5)
+            result = RoutingResult(decision)
+        else:
+            try:
+                rows = await self.chat_repo.get_recent_messages(session_id, user.user_id)
+                recent = []
+                for row in rows:
+                    if row.role not in {"user", "assistant"}:
+                        continue
+                    text, _ = clean(
+                        row.display_text,
+                        source="routing history",
+                        is_file=False,
+                        known_email=user.email,
+                    )
+                    recent.append(
+                        RecentMessage(
+                            role=row.role, text=text[:1000], has_attachments=bool(row.attachments)
+                        )
+                    )
+                latest, _ = clean(
+                    message, source="routing message", is_file=False, known_email=user.email
+                )
+            except BaseException as exc:
+                if trace:
+                    try:
+                        trace.emit(
+                            "routing.failed",
+                            status="failed",
+                            phase="routing_prepare",
+                            error_type=type(exc).__name__,
+                        )
+                        trace.finish(
+                            "failed", phase="routing_prepare", error_type=type(exc).__name__
+                        )
+                        trace.publish()
+                    except Exception:
+                        trace.status = "failed"
+                        trace.capture_status = "partial"
+                    if trace.capture_status != "complete" or not trace.published:
+                        # Even a broken observer must not replace the preparation error.
+                        try:
+                            with log_context(
+                                run_id=trace.run_id,
+                                correlation_id=trace.run_id,
+                                session_id=session_id,
+                                user_id=None,
+                            ):
+                                log_step(
+                                    "uc5_v2.trace.capture_failed",
+                                    capture_status="partial",
+                                    phase="routing_prepare",
+                                )
+                        except Exception:
+                            pass
+                raise  # Preparation keeps its original exception/status, not classifier 502.
+            try:
+                with trace_scope(trace):
+                    result = await classify_intent(
+                        latest, recent, has_attachments=bool(attachments)
+                    )
+                decision = IntentDecision.model_validate(result.decision.model_dump())
+            except Exception as exc:
+                if trace:
+                    trace.emit("routing.failed", status="failed", error_type=type(exc).__name__)
+                    trace.finish("failed", phase="routing", error_type=type(exc).__name__)
+                    trace.publish()
+                log_step(
+                    "chat.routing_failed", session_id=session_id, error_type=type(exc).__name__
+                )
+                raise AppError(
+                    502,
+                    "I couldn’t determine the conversation intent. Please try again.",
+                    "CHAT_ROUTING_FAILED",
+                ) from exc
+        if decision.intent == ChatIntent.UC5 and user.role not in {"USER", "ROLE_USER"}:
+            raise AppError(403, "An authenticated Occupify user is required.", "USER_REQUIRED")
+        if trace and decision.intent == ChatIntent.UC5:
+            trace.emit(
+                "routing.resolved",
+                source="session_affinity" if existing else "semantic",
+                intent=decision.intent.value,
+                workflow="project_draft_v2",
+                duration_ms=(time.perf_counter() - trace.started) * 1000,
+                router_usage={"tokens_in": result.tokens_in, "tokens_out": result.tokens_out}
+                if not existing
+                else None,
+            )
+            trace.publish()
+            self._draft_trace = trace
+        with log_context(
+            **(
+                {
+                    "run_id": trace.run_id,
+                    "correlation_id": trace.run_id,
+                    "session_id": session_id,
+                    "user_id": None,
+                }
+                if self._draft_trace
+                else {}
+            )
+        ):
+            log_step(
+                "chat.route_selected",
+                session_id=session_id,
+                intent=decision.intent.value,
+                source="session_affinity" if existing else "semantic",
+            )
+        return RoutingResult(decision, result.tokens_in, result.tokens_out)
+
+    async def _direct_routed_reply(
+        self,
+        route: RoutingResult,
+        deps: AgentDeps,
+        message: str,
+        *,
+        client_message_id: str | None = None,
+        input_digest: str | None = None,
+        persisted_attachments: list | None = None,
+        context_supplied: bool = False,
+    ) -> tuple[str, str] | DraftChatResult | None:
+        # UC2 and general chat share the existing agent and its tool selection.
+        if route.decision.intent == ChatIntent.AMBIGUOUS:
+            return route.decision.clarification, "chat-intent-router"
+        if route.decision.intent == ChatIntent.UC5:
+            try:
+                kind = await self._workflow_kind(deps.user, deps.session_id)
+            except BaseException as exc:
+                if self._draft_trace:
+                    self._draft_trace.finish(
+                        "failed", phase="dispatch_resolver", error_type=type(exc).__name__
+                    )
+                raise
+            if kind == WorkflowKind.DRAFT or (
+                kind == WorkflowKind.ELIGIBLE and self.settings.UC5_V2_ENROLLMENT_ENABLED
+            ):
+                try:
+                    return await ProjectDraftOrchestrator(
+                        self.db, deps.user, deps.session_id
+                    ).handle(
+                        message,
+                        client_message_id=client_message_id,
+                        input_digest=input_digest,
+                        attachments=persisted_attachments,
+                        trace=self._draft_trace,
+                        confirmation_context_supplied=context_supplied,
+                    )
+                except BaseException as exc:
+                    if self._draft_trace and self._draft_trace.status == "running":
+                        self._draft_trace.finish(
+                            "failed", phase="orchestrator_entry", error_type=type(exc).__name__
+                        )
+                    raise
+            if kind == WorkflowKind.LEGACY:
+                raise LegacyWorkflowRetired()
+            if kind == WorkflowKind.UNMARKED and self.settings.UC5_V2_ENROLLMENT_ENABLED:
+                return (
+                    "Please start a new chat to use Project Draft V2. This historical session cannot be upgraded.",
+                    "uc5-v2-unavailable",
+                )
+            return (
+                "Project Draft V2 is not available yet. This turn saved no new Draft facts; existing data is preserved.",
+                "uc5-v2-unavailable",
+            )
+        return None
 
     async def _prepare_turn(
         self,
@@ -94,9 +447,7 @@ class ChatService:
         new_session = False
         lock_token: datetime | None = None
         if session_id:
-            chat_sess = await self.chat_repo.get_session(session_id, user.user_id)
-            if not chat_sess:
-                raise SessionNotFoundError()
+            await self._workflow_kind(user, session_id)
             lock_token = await self.chat_repo.mark_busy(session_id, user.user_id)
             if not lock_token:
                 raise ChatBusyError()
@@ -169,7 +520,16 @@ class ChatService:
             # 5. Create new session only after validation, extraction, and cleaning succeed (F-24)
             if not session_id:
                 title = cleaned_message[:60].strip() or "New Chat"
-                chat_sess = await self.chat_repo.create_session(user.user_id, title)
+                generation = (
+                    2
+                    if self.settings.UC5_V2_ENROLLMENT_ENABLED
+                    and user.user_id
+                    and user.role in {"USER", "ROLE_USER"}
+                    else None
+                )
+                chat_sess = await self.chat_repo.create_session(
+                    user.user_id, title, uc5_generation=generation
+                )
                 session_id = chat_sess.id
                 new_session = True
                 lock_token = await self.chat_repo.mark_busy(session_id, user.user_id)
@@ -245,30 +605,32 @@ class ChatService:
         client_message_id: str | None = None,
         files: Sequence[UploadFile] | None = None,
     ) -> ChatReplyData:
-        # Idempotency check (F-17)
-        if session_id and client_message_id:
-            existing_user_msg = await self.chat_repo.get_by_client_message_id(
-                session_id, client_message_id
+        await self._guard_review_extras(user, message, context, files, session_id)
+        digest = await self._cache_request_digest(
+            user, message, context, files, session_id, client_message_id
+        )
+        cached = (
+            await self._cached_turn(user, session_id, client_message_id, digest)
+            if session_id and client_message_id
+            else None
+        )
+        if cached:
+            existing_user_msg, msg, replay_model = cached
+            clean_atts = [
+                AttachmentInfo(**{k: v for k, v in a.items() if k != "sha256"})
+                if isinstance(a, dict)
+                else AttachmentInfo(**a)
+                for a in (existing_user_msg.attachments or [])
+            ]
+            return ChatReplyData(
+                sessionId=session_id,
+                newSession=False,
+                messageId=msg.id,
+                reply=msg.display_text,
+                attachments=clean_atts,
+                model=replay_model,
+                usage=TokenUsage(tokensIn=msg.tokens_in, tokensOut=msg.tokens_out),
             )
-            if existing_user_msg:
-                messages, _ = await self.chat_repo.get_messages(session_id, user.user_id, 1, 100)
-                for msg in messages:
-                    if msg.seq == existing_user_msg.seq + 1:
-                        clean_atts = [
-                            AttachmentInfo(**{k: v for k, v in a.items() if k != "sha256"})
-                            if isinstance(a, dict)
-                            else AttachmentInfo(**a)
-                            for a in (existing_user_msg.attachments or [])
-                        ]
-                        return ChatReplyData(
-                            sessionId=session_id,
-                            newSession=False,
-                            messageId=msg.id,
-                            reply=msg.display_text,
-                            attachments=clean_atts,
-                            model=self.settings.GLM_MODEL,
-                            usage=TokenUsage(tokensIn=msg.tokens_in, tokensOut=msg.tokens_out),
-                        )
 
         active_session_id = None
         lock_token: datetime | None = None
@@ -296,6 +658,68 @@ class ChatService:
                 db=self.db,
                 turn_documents=turn_documents,
             )
+
+            route = await self._route_turn(user, active_session_id, message, attachments_info)
+            deps.pipeline_tokens_in += route.tokens_in
+            deps.pipeline_tokens_out += route.tokens_out
+            direct_reply = await self._direct_routed_reply(
+                route,
+                deps,
+                message,
+                client_message_id=client_message_id,
+                input_digest=digest,
+                persisted_attachments=persisted_attachments,
+                context_supplied=bool(context and context.strip()),
+            )
+            if isinstance(direct_reply, DraftChatResult):
+                return ChatReplyData(
+                    sessionId=active_session_id,
+                    newSession=new_session,
+                    messageId=direct_reply.message_id,
+                    reply=direct_reply.reply,
+                    attachments=attachments_info,
+                    model=direct_reply.model,
+                    usage=TokenUsage(
+                        tokensIn=direct_reply.tokens_in, tokensOut=direct_reply.tokens_out
+                    ),
+                    state=direct_reply.state,
+                    draftActions=await self._draft_actions(
+                        user, active_session_id, direct_reply.message_id
+                    ),
+                )
+            if direct_reply is not None:
+                final_reply, model = direct_reply
+                message_run_id = str(uuid.uuid4())
+                user_msg, asst_msg = await self.chat_repo.save_turn(
+                    session_id=active_session_id,
+                    user_id=user.user_id,
+                    user_display_text=message,
+                    assistant_display_text=final_reply,
+                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                    ),
+                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                    ),
+                    attachments=persisted_attachments,
+                    client_message_id=client_message_id,
+                    run_id=message_run_id,
+                    tokens_in=deps.pipeline_tokens_in,
+                    tokens_out=deps.pipeline_tokens_out,
+                    status="complete",
+                    request_identity=cache_metadata(digest, route.decision.intent, model),
+                )
+                return ChatReplyData(
+                    sessionId=active_session_id,
+                    newSession=new_session,
+                    messageId=asst_msg.id,
+                    reply=final_reply,
+                    attachments=attachments_info,
+                    model=model,
+                    usage=TokenUsage(
+                        tokensIn=deps.pipeline_tokens_in, tokensOut=deps.pipeline_tokens_out
+                    ),
+                )
 
             run_output = await run_agent(
                 agent=chat_agent,
@@ -325,6 +749,7 @@ class ChatService:
                 tokens_in=total_tokens_in,
                 tokens_out=total_tokens_out,
                 status="complete",
+                request_identity=cache_metadata(digest, route.decision.intent, run_output.model),
             )
 
             latest_cp = await TaskProgressManager(self.db).get_latest_checkpoint(active_session_id)
@@ -345,6 +770,8 @@ class ChatService:
                 memory=[m.model_dump(mode="json") for m in active_mem.items],
             )
 
+        except SQLAlchemyError as exc:
+            raise ChatPersistenceError() from exc
         finally:
             if active_session_id and lock_token is not None:
                 await self.chat_repo.clear_busy(active_session_id, user.user_id, token=lock_token)
@@ -358,25 +785,29 @@ class ChatService:
         client_message_id: str | None = None,
         files: Sequence[UploadFile] | None = None,
     ) -> AsyncIterator[str]:
-        # Idempotency check for streaming path (F-17)
-        if session_id and client_message_id:
-            existing_user_msg = await self.chat_repo.get_by_client_message_id(
-                session_id, client_message_id
+        try:
+            await self._guard_review_extras(user, message, context, files, session_id)
+            digest = await self._cache_request_digest(
+                user, message, context, files, session_id, client_message_id
             )
-            if existing_user_msg:
-                messages, _ = await self.chat_repo.get_messages(session_id, user.user_id, 1, 100)
-                for msg in messages:
-                    if msg.seq == existing_user_msg.seq + 1:
-                        clean_atts = [
-                            {k: v for k, v in a.items() if k != "sha256"}
-                            if isinstance(a, dict)
-                            else a
-                            for a in (existing_user_msg.attachments or [])
-                        ]
-                        yield f"event: meta\ndata: {json.dumps({'sessionId': session_id, 'newSession': False, 'messageId': msg.id, 'attachments': clean_atts})}\n\n"
-                        yield f"event: delta\ndata: {json.dumps({'text': msg.display_text})}\n\n"
-                        yield f"event: done\ndata: {json.dumps({'model': self.settings.GLM_MODEL, 'usage': {'tokensIn': msg.tokens_in, 'tokensOut': msg.tokens_out}})}\n\n"
-                        return
+            cached = (
+                await self._cached_turn(user, session_id, client_message_id, digest)
+                if session_id and client_message_id
+                else None
+            )
+        except AppError as exc:
+            yield f"event: error\ndata: {json.dumps({'errorCode': exc.error_code, 'message': exc.message})}\n\n"
+            return
+        if cached:
+            existing_user_msg, msg, replay_model = cached
+            clean_atts = [
+                {k: v for k, v in a.items() if k != "sha256"} if isinstance(a, dict) else a
+                for a in (existing_user_msg.attachments or [])
+            ]
+            yield f"event: meta\ndata: {json.dumps({'sessionId': session_id, 'newSession': False, 'messageId': msg.id, 'attachments': clean_atts})}\n\n"
+            yield f"event: delta\ndata: {json.dumps({'text': msg.display_text})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'model': replay_model, 'usage': {'tokensIn': msg.tokens_in, 'tokensOut': msg.tokens_out}})}\n\n"
+            return
 
         active_session_id = None
         lock_token: datetime | None = None
@@ -419,6 +850,54 @@ class ChatService:
                 turn_documents=turn_documents,
                 on_progress=on_progress,
             )
+
+            route = await self._route_turn(user, active_session_id, message, attachments_info)
+            deps.pipeline_tokens_in += route.tokens_in
+            deps.pipeline_tokens_out += route.tokens_out
+            direct_reply = await self._direct_routed_reply(
+                route,
+                deps,
+                message,
+                client_message_id=client_message_id,
+                input_digest=digest,
+                persisted_attachments=persisted_attachments,
+                context_supplied=bool(context and context.strip()),
+            )
+            if isinstance(direct_reply, DraftChatResult):
+                yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': direct_reply.message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"
+                yield f"event: delta\ndata: {json.dumps({'text': direct_reply.reply})}\n\n"
+                actions = await self._draft_actions(
+                    user, active_session_id, direct_reply.message_id
+                )
+                yield f"event: done\ndata: {json.dumps({'model': direct_reply.model, 'usage': {'tokensIn': direct_reply.tokens_in, 'tokensOut': direct_reply.tokens_out}, 'state': direct_reply.state, 'draftActions': [a.model_dump() for a in actions]})}\n\n"
+                return
+            if direct_reply is not None:
+                final_reply, model = direct_reply
+                message_run_id = str(uuid.uuid4())
+                await self.chat_repo.save_turn(
+                    session_id=active_session_id,
+                    user_id=user.user_id,
+                    user_display_text=message,
+                    assistant_display_text=final_reply,
+                    user_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelRequest(parts=[UserPromptPart(final_prompt)])], mode="json"
+                    ),
+                    assistant_model_messages=ModelMessagesTypeAdapter.dump_python(
+                        [ModelResponse(parts=[TextPart(final_reply)])], mode="json"
+                    ),
+                    attachments=persisted_attachments,
+                    client_message_id=client_message_id,
+                    run_id=message_run_id,
+                    tokens_in=deps.pipeline_tokens_in,
+                    tokens_out=deps.pipeline_tokens_out,
+                    status="complete",
+                    request_identity=cache_metadata(digest, route.decision.intent, model),
+                    asst_message_id=turn_message_id,
+                )
+                yield f"event: meta\ndata: {json.dumps({'sessionId': active_session_id, 'newSession': is_new_session, 'messageId': turn_message_id, 'attachments': [a.model_dump(by_alias=True) for a in attachments_info]})}\n\n"
+                yield f"event: delta\ndata: {json.dumps({'text': final_reply})}\n\n"
+                yield f"event: done\ndata: {json.dumps({'model': model, 'usage': {'tokensIn': deps.pipeline_tokens_in, 'tokensOut': deps.pipeline_tokens_out}})}\n\n"
+                return
 
             async def producer():
                 try:
@@ -505,6 +984,7 @@ class ChatService:
                         tokens_out=tokens_out,
                         status="complete",
                         asst_message_id=turn_message_id,
+                        request_identity=cache_metadata(digest, route.decision.intent, item.model),
                     )
 
                     latest_cp = await TaskProgressManager(self.db).get_latest_checkpoint(
@@ -555,6 +1035,9 @@ class ChatService:
                             tokens_in=tokens_in,
                             tokens_out=tokens_out,
                             status="interrupted",
+                            request_identity=cache_metadata(
+                                digest, route.decision.intent, self.settings.GLM_MODEL
+                            ),
                             asst_message_id=turn_message_id,
                         )
                     if lock_token is not None:
@@ -565,7 +1048,12 @@ class ChatService:
             raise
 
         except Exception as exc:
-            err = exc if isinstance(exc, AppError) else _map_llm_exception(exc)
+            if isinstance(exc, AppError):
+                err = exc
+            elif isinstance(exc, SQLAlchemyError):
+                err = ChatPersistenceError()
+            else:
+                err = _map_llm_exception(exc)
             err_payload = {"errorCode": err.error_code, "message": err.message}
             log_step(
                 "chat.stream_error",

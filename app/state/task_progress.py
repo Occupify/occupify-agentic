@@ -112,10 +112,14 @@ class TaskProgressManager:
         task_type: str,
         update: TaskStateUpdate,
         initial_goal: str = "Career Consulting Session",
+        *,
+        commit: bool = True,
     ) -> TaskCheckpointRead:
         """
         Updates task state and persists a new atomic checkpoint.
         Emits 'state.transition' when moving to a new stage and 'state.checkpoint_saved'.
+        With commit=False the caller must commit/rollback the enclosing transaction;
+        the checkpoint is only flushed, so it can share an atomic business write.
         """
         latest = await self.get_latest_checkpoint(session_id, task_type=task_type)
 
@@ -189,7 +193,10 @@ class TaskProgressManager:
             created_at=utc_now(),
         )
         self.db.add(new_cp)
-        await self.db.commit()
+        if commit:
+            await self.db.commit()
+        else:
+            await self.db.flush()
         await self.db.refresh(new_cp)
 
         log_step(
