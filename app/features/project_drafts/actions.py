@@ -92,16 +92,18 @@ async def _actions_for_messages(db, user, session_id, message_ids):
         if state.stage == "READY_FOR_REVIEW":
             mid = preview.display_message_id
             if await delivered(mid):
+                creation = await repo.record(state)
+                if creation and creation.outcome_metadata.get("core_status") != "OFFERED":
+                    return {}
                 return action(
                     mid,
-                    "confirm_draft",
-                    "Xác nhận bản nháp",
-                    "XÁC NHẬN BẢN NHÁP " + preview.confirmation_code,
+                    "create_project",
+                    "Tạo bản nháp lên Core",
+                    "TẠO PROJECT THẬT " + preview.confirmation_code,
                 )
             return {}
         if state.stage != "CONFIRMED_DRAFT":
             return {}
-        repo.identity()
         await repo.export(session_id)
         creation = await repo.record(state)
         if creation is None:
@@ -109,18 +111,18 @@ async def _actions_for_messages(db, user, session_id, message_ids):
             receipt = await db.get(
                 ProjectDraftTurnReceipt, confirmation.receipt_id, populate_existing=True
             )
-            if receipt and await delivered(receipt.message_id, receipt_id=receipt.id):
+            mid = receipt.message_id if receipt else preview.display_message_id
+            if mid and await delivered(mid):
                 return action(
-                    receipt.message_id,
-                    "request_creation",
-                    "Tiếp tục tạo Project",
-                    "YÊU CẦU TẠO PROJECT " + preview.confirmation_code,
+                    mid,
+                    "create_project",
+                    "Tạo bản nháp lên Core",
+                    "TẠO PROJECT THẬT " + preview.confirmation_code,
                 )
             return {}
         meta = creation.outcome_metadata
         if meta.get("core_status") != "OFFERED":
             return {}  # SENT/ATTEMPTING/UNKNOWN/NOT_ROUTED never offer a new publish click
-        await repo.authorize(session_id, meta.get("creation_code", ""))
         rows = (
             await db.scalars(
                 select(ProjectDraftTurnReceipt)
@@ -139,9 +141,16 @@ async def _actions_for_messages(db, user, session_id, message_ids):
                 return action(
                     r.message_id,
                     "create_project",
-                    "Tạo Project thật",
+                    "Tạo bản nháp lên Core",
                     "TẠO PROJECT THẬT " + meta["creation_code"],
                 )
+        if preview.display_message_id and await delivered(preview.display_message_id):
+            return action(
+                preview.display_message_id,
+                "create_project",
+                "Tạo bản nháp lên Core",
+                "TẠO PROJECT THẬT " + preview.confirmation_code,
+            )
         return {}
     except (AppError, ValueError) as exc:
         # A stale/expired/incomplete affordance is unavailable; commands keep their own guards.

@@ -178,11 +178,11 @@ PERIOD_LABELS = {
     "MONTHLY": "Theo tháng",
 }
 OPTIONAL_LABELS = {
-    "startPrice": "Giá khởi điểm",
-    "experienceLevel": "Mức kinh nghiệm",
-    "startDate": "Ngày bắt đầu",
-    "endDate": "Ngày kết thúc",
-    "dueDate": "Hạn bàn giao",
+    "startPrice": "💵 Giá khởi điểm",
+    "experienceLevel": "🧑‍💻 Mức kinh nghiệm",
+    "startDate": "📅 Ngày bắt đầu",
+    "endDate": "🏁 Ngày kết thúc",
+    "dueDate": "⏰ Hạn bàn giao",
 }
 
 
@@ -194,13 +194,13 @@ def render_preview(content, version, revision, content_hash, code):
         raise ValueError("UNKNOWN_PREVIEW_RENDER_VERSION")
     body = json.loads(content["body_json"], parse_float=Decimal)
     lines = [
-        "Bản nháp dự án",
-        f"Tên dự án: {body['title']}",
+        "📋 **Bản nháp dự án**",
+        f"🏷️ **Tên dự án:** {body['title']}",
         "",
-        "Mô tả đầy đủ:",
+        "📝 **Mô tả đầy đủ:**",
         body["description"],
         "",
-        f"Cách tính giá: {PERIOD_LABELS[body['period']]}",
+        f"💰 **Cách tính giá:** {PERIOD_LABELS[body['period']]}",
     ]
     for key, label in OPTIONAL_LABELS.items():
         if key in body:
@@ -209,7 +209,7 @@ def render_preview(content, version, revision, content_hash, code):
                 value = {"ENTRY": "Cơ bản", "INTERMEDIATE": "Trung cấp", "EXPERT": "Chuyên gia"}[
                     value
                 ]
-            lines.append(f"{label}: {value}")
+            lines.append(f"• **{label}:** {value}")
         else:
             omission = content["omissions"][key]
             status = {
@@ -221,24 +221,22 @@ def render_preview(content, version, revision, content_hash, code):
             detail = "; đã giữ phần ngày, còn thiếu giờ hoặc mốc rõ ràng" if pending else ""
             if omission.get("rejected_candidate"):
                 detail += "; giá trị trước chưa hợp lệ"
-            lines.append(f"{label}: {status}{detail}; chưa gửi thông tin này")
-    for field, label in [("audience", "Đối tượng"), ("exclusions", "Phần không thực hiện")]:
+            lines.append(f"• **{label}:** {status}{detail}")
+    for field, label in [("audience", "👥 Đối tượng"), ("exclusions", "🚫 Phạm vi loại trừ")]:
         slot = content["facts"][field]
         lines.append(
-            f"{label}: {slot['value']}"
+            f"• **{label}:** {slot['value']}"
             if slot["status"] == "SET"
-            else f"{label}: chưa cung cấp"
+            else f"• **{label}:** chưa cung cấp"
             if slot["status"] == "UNSET"
-            else f"{label}: "
+            else f"• **{label}:** "
             + {"UNKNOWN": "chưa quyết định", "SKIPPED": "đã bỏ qua"}[slot["status"]]
         )
     lines += [
         "",
-        "Thông tin bổ sung không bắt buộc; những mục chưa có sẽ không gửi sang Core.",
-        "Chỉ bản nháp trên Agent; chưa tạo Project/Job trên Core.",
-        "Nếu duyệt đúng toàn bộ bản nháp trên, copy và gửi riêng nguyên câu:",
-        f"XÁC NHẬN BẢN NHÁP {code}",
-        "Bạn có thể yêu cầu sửa hoặc viết lại trước khi duyệt. Duyệt bản nháp chưa phải xác nhận tạo Project thật.",
+        "ℹ️ Những mục tùy chọn đã bỏ qua hoặc chưa có sẽ không gửi sang Core.",
+        "🚀 **Bạn có muốn tạo bản nháp dự án này lên hệ thống (Core) không?**",
+        "👉 Bạn có thể nhắn **«đồng ý»** / **«tạo đi»** hoặc bấm nút **«Tạo bản nháp lên Core»** bên dưới; hoặc nhắn nội dung muốn chỉnh sửa / viết lại.",
     ]
     return "\n".join(lines)
 
