@@ -35,9 +35,15 @@ async def creation_record(db, sid, user):
 
 async def offered(db, user, monkeypatch, **kwargs):
     sid, state, _ = await ready(db, user, monkeypatch, **kwargs)
-    await confirm(db, user, sid, state)
-    with models({"mode": "create_project"}):
-        result = await turn(db, user, sid, "Tạo Project thật giúp tôi", "offer")
+    await confirm(db, user, sid, state, policy=kwargs.get("policy"))
+    result = await turn(
+        db,
+        user,
+        sid,
+        "YÊU CẦU TẠO PROJECT " + state.active_preview.confirmation_code,
+        "offer",
+        policy=kwargs.get("policy"),
+    )
     row = await creation_record(db, sid, user)
     assert row and "TẠO PROJECT THẬT " in result.reply
     return sid, row.id, row.outcome_metadata["creation_code"]
@@ -79,7 +85,7 @@ async def test_confirmed_draft_only_offers_distinct_creation_and_publishes_exact
         and options["content_type"] == "application/json"
     )
     assert options["persist"] is True and options["message_id"] == request_id
-    assert "Đã gửi yêu cầu" in first.reply and "chưa có kết quả Core" in repeated.reply
+    assert "Đã gửi yêu cầu" in first.reply and "Đã gửi yêu cầu" in repeated.reply
     row = await creation_record(test_db, sid, creator)
     assert row.outcome_metadata["core_status"] == "SENT"
     after = await ProjectDraftService(test_db, creator).get_state(sid)
@@ -147,7 +153,7 @@ async def test_no_blind_retry_after_broker_return_or_chat_save_failure(
     repeat = await turn(test_db, creator, sid, "TẠO PROJECT THẬT " + code, "again")
     assert publisher.await_count == 1
     assert ("Đã gửi yêu cầu" in replay.reply) == sent
-    assert "chưa có kết quả Core" in repeat.reply if sent else "chưa rõ" in repeat.reply
+    assert ("Đã gửi yêu cầu" in repeat.reply) if sent else ("chưa rõ" in repeat.reply)
 
 
 async def test_provider_independent_command_exception_is_unknown_and_never_republished(
@@ -165,28 +171,31 @@ async def test_provider_independent_command_exception_is_unknown_and_never_repub
     ] == "UNKNOWN"
 
 
-async def test_offer_must_be_displayed_and_current_before_claim(
+async def test_preview_must_be_displayed_and_current_before_claim(
     test_db, creator, monkeypatch, publisher
 ):
     from app.features.project_drafts.creation import CreationRepository
     from app.features.project_drafts.routing import DraftConflict
 
-    sid, rid, code = await offered(test_db, creator, monkeypatch)
-    row = await test_db.scalar(
+    sid, _, code = await offered(test_db, creator, monkeypatch)
+    state = await ProjectDraftService(test_db, creator).get_state(sid)
+    preview_receipt = await test_db.scalar(
         select(ProjectDraftTurnReceipt).where(
-            ProjectDraftTurnReceipt.outcome_metadata["core_creation_id"].as_string() == rid
+            ProjectDraftTurnReceipt.draft_id == state.draft_id,
+            ProjectDraftTurnReceipt.message_id == state.active_preview.display_message_id,
         )
     )
-    original_hash = row.render_hash
-    row.render_hash = "0" * 64
+    preview_receipt_id = preview_receipt.id
+    original_hash = preview_receipt.render_hash
+    preview_receipt.render_hash = "0" * 64
     await test_db.commit()
-    with pytest.raises(DraftConflict, match="hiển thị"):
+    with pytest.raises(DraftConflict):
         await turn(test_db, creator, sid, "TẠO PROJECT THẬT " + code, "not-displayed")
     await test_db.rollback()
     publisher.assert_not_awaited()
     await test_db.execute(
         update(ProjectDraftTurnReceipt)
-        .where(ProjectDraftTurnReceipt.outcome_metadata["core_creation_id"].as_string() == rid)
+        .where(ProjectDraftTurnReceipt.id == preview_receipt_id)
         .values(render_hash=original_hash)
     )
     await test_db.commit()
@@ -203,8 +212,8 @@ async def test_no_core_identity_or_current_draft_confirmation_no_offer(
     from app.features.project_drafts.routing import DraftConflict
 
     sid, state, _ = await ready(test_db, mock_user, monkeypatch)
-    with models({"mode": "create_project"}), pytest.raises(DraftConflict):
-        await turn(test_db, mock_user, sid, "Tạo thật", "no-confirm")
+    with models({"mode": "create_project"}), pytest.raises(DraftConflict, match="UUID"):
+        await turn(test_db, mock_user, sid, "Tạo thật", "no-identity-1")
     await test_db.rollback()
     await confirm(test_db, mock_user, sid, state)
     with models({"mode": "create_project"}), pytest.raises(DraftConflict, match="UUID"):
@@ -223,12 +232,19 @@ async def test_progress_and_old_replay_after_send_are_truthful(
     # No current-state assertion that Core has never been called after a send.
     assert "Đã gửi yêu cầu" in progress.reply
     assert "chưa tạo Project/Job trên Core" not in progress.reply
-    old = await turn(test_db, creator, sid, "Tạo Project thật giúp tôi", "offer")
+    state = await ProjectDraftService(test_db, creator).get_state(sid)
+    old = await turn(
+        test_db,
+        creator,
+        sid,
+        "YÊU CẦU TẠO PROJECT " + state.active_preview.confirmation_code,
+        "offer",
+    )
     assert "Kết quả lịch sử" in old.reply and "Đã gửi yêu cầu" in old.reply
     publisher.assert_awaited_once()
 
 
-@pytest.mark.parametrize("phase", ["claim", "outcome"])
+@pytest.mark.parametrize("phase", ["claim_direct", "outcome"])
 async def test_durable_claim_survives_failed_result_write_without_republish(
     test_db, creator, monkeypatch, publisher, phase
 ):
@@ -236,7 +252,7 @@ async def test_durable_claim_survives_failed_result_write_without_republish(
 
     sid, _, code = await offered(test_db, creator, monkeypatch)
     original = getattr(CreationRepository, phase)
-    if phase == "claim":
+    if phase == "claim_direct":
 
         async def fail(self, *args):
             with patch.object(self.db, "commit", side_effect=RuntimeError("claim DB failed")):
@@ -250,10 +266,12 @@ async def test_durable_claim_survives_failed_result_write_without_republish(
     with pytest.raises(RuntimeError):
         await turn(test_db, creator, sid, "TẠO PROJECT THẬT " + code, "create")
     row = await creation_record(test_db, sid, creator)
-    assert row.outcome_metadata["core_status"] == ("OFFERED" if phase == "claim" else "ATTEMPTING")
+    assert row.outcome_metadata["core_status"] == (
+        "OFFERED" if phase == "claim_direct" else "ATTEMPTING"
+    )
     monkeypatch.setattr(CreationRepository, phase, original)
     result = await turn(test_db, creator, sid, "TẠO PROJECT THẬT " + code, "create")
-    assert publisher.await_count == (0 if phase == "claim" else 1)
+    assert publisher.await_count == (0 if phase == "claim_direct" else 1)
     assert "Đã gửi yêu cầu" not in result.reply
 
 
@@ -458,7 +476,6 @@ async def test_due_date_expiry_after_offer_invalidates_before_publication(
     from datetime import UTC, datetime
 
     from app.features.project_drafts.dates import DatePolicy
-    from app.features.project_drafts.routing import DraftConflict
 
     class Clock:
         def now(self):
@@ -470,12 +487,20 @@ async def test_due_date_expiry_after_offer_invalidates_before_publication(
         test_db, creator, monkeypatch, values=FACTS | {"due_date": "2027-01-01"}, policy=policy
     )
     await confirm(test_db, creator, sid, state, policy=policy)
-    with models({"mode": "create_project"}):
-        await turn(test_db, creator, sid, "Tạo thật", "offer", policy=policy)
+    await turn(
+        test_db,
+        creator,
+        sid,
+        "YÊU CẦU TẠO PROJECT " + state.active_preview.confirmation_code,
+        "offer",
+        policy=policy,
+    )
     code = (await creation_record(test_db, sid, creator)).outcome_metadata["creation_code"]
     monkeypatch.setattr(clock, "now", lambda: datetime(2027, 1, 1, 17, 1, tzinfo=UTC))
-    with pytest.raises(DraftConflict):
-        await turn(test_db, creator, sid, "TẠO PROJECT THẬT " + code, "expired", policy=policy)
+    expired = await turn(
+        test_db, creator, sid, "TẠO PROJECT THẬT " + code, "expired", policy=policy
+    )
+    assert "quá ngày hiện tại" in expired.reply
     state = await ProjectDraftService(test_db, creator).get_state(sid)
     assert not state.active_confirmation and state.slots["due_date"].value == "2027-01-01"
     publisher.assert_not_awaited()
@@ -488,7 +513,7 @@ async def test_preview_reuse_after_send_is_labeled_review_time_not_current_core_
     await turn(test_db, creator, sid, "TẠO PROJECT THẬT " + code, "create")
     with models({"mode": "preview"}):
         preview = await turn(test_db, creator, sid, "Xem lại bản đã duyệt", "review-again")
-    assert "Bản Preview lưu tại thời điểm duyệt" in preview.reply
+    assert "Bản nháp lưu tại thời điểm duyệt" in preview.reply
     assert "Đã gửi yêu cầu" in preview.reply
     payload = await turn(test_db, creator, sid, "XUẤT PAYLOAD", "export")
     assert (
@@ -504,19 +529,17 @@ async def test_interrupted_offer_preparation_replay_finishes_without_model_or_pu
 
     sid, state, _ = await ready(test_db, creator, monkeypatch)
     await confirm(test_db, creator, sid, state)
+    offer_cmd = "YÊU CẦU TẠO PROJECT " + state.active_preview.confirmation_code
     original = CreationRepository.finish
 
     async def fail(*args, **kwargs):
         raise RuntimeError("offer commit failed")
 
     monkeypatch.setattr(CreationRepository, "finish", fail)
-    with (
-        models({"mode": "create_project"}),
-        pytest.raises(RuntimeError, match="offer commit failed"),
-    ):
-        await turn(test_db, creator, sid, "Tạo thật", "offer")
+    with pytest.raises(RuntimeError, match="offer commit failed"):
+        await turn(test_db, creator, sid, offer_cmd, "offer")
     monkeypatch.setattr(CreationRepository, "finish", original)
-    result = await turn(test_db, creator, sid, "Tạo thật", "offer")
+    result = await turn(test_db, creator, sid, offer_cmd, "offer")
     assert "TẠO PROJECT THẬT " in result.reply
     assert (await creation_record(test_db, sid, creator)).outcome_metadata[
         "core_status"

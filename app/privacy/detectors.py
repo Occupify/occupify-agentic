@@ -58,8 +58,11 @@ LABELLED_LINE_REGEX = re.compile(
 YEAR_OR_DATE_RANGE_REGEX = re.compile(
     r"^(?:(?:\d{1,2}[/-])?(?:19|20)\d{2})\s*[-–—/]\s*(?:(?:\d{1,2}[/-])?(?:19|20)\d{2})$"
 )
-THOUSANDS_SEPARATOR_REGEX = re.compile(r"^\d{1,3}(?:\.\d{3}){2,}$")
-CURRENCY_SUFFIX_REGEX = re.compile(r"^\s*(?:vnd|vnđ|usd|eur|\$|đ|đồng)\b", re.IGNORECASE)
+THOUSANDS_SEPARATOR_REGEX = re.compile(r"^[1-9]\d{0,2}(?:[.\s,]\d{3}){2,}$")
+ROUND_AMOUNT_REGEX = re.compile(r"^[1-9]\d*00000$")
+CURRENCY_SUFFIX_REGEX = re.compile(
+    r"^\s*(?:vnd|vnđ|usd|eur|\$|đ|đồng|triệu|tr|nghìn|ngàn|k)\b", re.IGNORECASE
+)
 
 
 def strip_accents(s: str) -> str:
@@ -76,8 +79,9 @@ def is_phone_number(match_str: str, full_text: str = "", start: int = 0, end: in
     # Exclude year ranges, e.g. 2020-2024, 2013 - 2018, 01/2020 - 05/2023
     if YEAR_OR_DATE_RANGE_REGEX.match(s):
         return False
-    # Exclude dot-separated numbers/currencies (e.g. 1.200.000.000, 100.000.000)
-    if THOUSANDS_SEPARATOR_REGEX.match(s):
+    # Exclude thousands-separated numbers/currencies (e.g. 1.200.000.000, 10 000 000, 10,000,000)
+    # and round monetary amounts without leading zero (e.g. 10000000, 15000000)
+    if THOUSANDS_SEPARATOR_REGEX.match(s) or ROUND_AMOUNT_REGEX.match(s):
         return False
     # Check if followed by currency markers in full text
     if full_text and end < len(full_text):

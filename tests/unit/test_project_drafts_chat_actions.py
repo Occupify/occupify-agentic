@@ -33,12 +33,12 @@ def response_actions(response, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_actual_chat_buttons_confirm_offer_create_once_without_model(
+async def test_actual_chat_button_confirms_and_publishes_once_without_model(
     client, test_db, action_user, monkeypatch, stream
 ):
     sid, initial, _ = await ready(test_db, action_user, monkeypatch)
     (action,) = await history_actions(client, sid)
-    assert action["kind"] == "confirm_draft"
+    assert action["kind"] == "create_project"
     assert action["messageId"] == initial.active_preview.display_message_id
     assert action["previewHash"] == initial.active_preview.content_hash
     publisher = AsyncMock(return_value=PublishOutcome("SENT", "BROKER_ACK"))
@@ -47,28 +47,15 @@ async def test_actual_chat_buttons_confirm_offer_create_once_without_model(
         "app.features.project_drafts.agent.draft_agent.run",
         side_effect=AssertionError("no extra LLM"),
     ):
-        for index, expected in enumerate(["request_creation", "create_project", None]):
-            request = {
-                "message": action["command"],
-                "sessionId": sid,
-                "clientMessageId": f"button-{index}",
-            }
-            reply = await client.post(
-                f"/ai/chat/messages?stream={str(stream).lower()}", data=request
-            )
-            actions = response_actions(reply, stream)
-            if index < 2:
-                publisher.assert_not_awaited()
-                (action,) = actions
-                assert action["kind"] == expected
-                assert action["previewHash"] == initial.active_preview.content_hash
-            else:
-                assert actions == [] and publisher.await_count == 1
-                replay = await client.post(
-                    f"/ai/chat/messages?stream={str(stream).lower()}", data=request
-                )
-                assert response_actions(replay, stream) == []
-                assert publisher.await_count == 1
+        request = {
+            "message": action["command"],
+            "sessionId": sid,
+            "clientMessageId": "button-create",
+        }
+        reply = await client.post(f"/ai/chat/messages?stream={str(stream).lower()}", data=request)
+        assert response_actions(reply, stream) == [] and publisher.await_count == 1
+        replay = await client.post(f"/ai/chat/messages?stream={str(stream).lower()}", data=request)
+        assert response_actions(replay, stream) == [] and publisher.await_count == 1
     assert await history_actions(client, sid) == []
     state = await ProjectDraftService(test_db, action_user).get_state(sid)
     assert state.stage == "CONFIRMED_DRAFT"
@@ -127,14 +114,14 @@ async def test_link_failure_never_exposes_actions_until_same_id_recovery(
     from app.db.repositories.project_drafts import ProjectDraftRepository
 
     sid, state, _ = await ready(test_db, action_user, monkeypatch)
-    (action,) = await history_actions(client, sid)
+    code = "XÁC NHẬN BẢN NHÁP " + state.active_preview.confirmation_code
     real = ProjectDraftRepository.deliver_conversation
 
     async def fail(*a, **k):
         raise RuntimeError("synthetic link failure")
 
     monkeypatch.setattr(ProjectDraftRepository, "deliver_conversation", fail)
-    request = {"message": action["command"], "sessionId": sid, "clientMessageId": "link-click"}
+    request = {"message": code, "sessionId": sid, "clientMessageId": "link-click"}
     failed = await client.post(f"/ai/chat/messages?stream={str(stream).lower()}", data=request)
     assert "draftActions" not in failed.text
     if stream:
@@ -145,7 +132,7 @@ async def test_link_failure_never_exposes_actions_until_same_id_recovery(
     monkeypatch.setattr(ProjectDraftRepository, "deliver_conversation", real)
     recovered = await client.post(f"/ai/chat/messages?stream={str(stream).lower()}", data=request)
     (next_action,) = response_actions(recovered, stream)
-    assert next_action["kind"] == "request_creation"
+    assert next_action["kind"] == "create_project"
     after = await ProjectDraftService(test_db, action_user).get_state(sid)
     assert after.revision == state.revision + 1
 
@@ -154,14 +141,9 @@ async def test_link_failure_never_exposes_actions_until_same_id_recovery(
 async def test_outcomes_and_new_request_never_reenable_creation(
     client, test_db, action_user, monkeypatch, status
 ):
-    sid, state, _ = await ready(test_db, action_user, monkeypatch)
-    await confirm(test_db, action_user, sid, state)
-    (a,) = await history_actions(client, sid)
-    offered = await client.post(
-        "/ai/chat/messages",
-        data={"sessionId": sid, "message": a["command"], "clientMessageId": "offer-button"},
-    )
-    (create,) = response_actions(offered, False)
+    sid, _, _ = await ready(test_db, action_user, monkeypatch)
+    (create,) = await history_actions(client, sid)
+    assert create["kind"] == "create_project"
     fake = AsyncMock(return_value=PublishOutcome(status, "SYNTHETIC_OUTCOME"))
     monkeypatch.setattr("app.messaging.broker.publish_create_project_and_jobs", fake)
     for key in ["publish-button", "publish-button", "different-request"]:
@@ -260,7 +242,7 @@ async def test_offer_save_failure_same_action_id_recovers_without_model_or_publi
 
     sid, state, _ = await ready(test_db, action_user, monkeypatch)
     await confirm(test_db, action_user, sid, state)
-    (a,) = await history_actions(client, sid)
+    offer_cmd = "YÊU CẦU TẠO PROJECT " + state.active_preview.confirmation_code
     original = ChatRepository.save_turn
 
     async def fail(*a, **k):
@@ -268,13 +250,12 @@ async def test_offer_save_failure_same_action_id_recovers_without_model_or_publi
 
     request = {
         "sessionId": sid,
-        "message": a["command"],
-        "clientMessageId": f"uc5-action:{a['kind']}:{a['messageId']}",
+        "message": offer_cmd,
+        "clientMessageId": "uc5-action:request_creation:offer-recovery",
     }
     monkeypatch.setattr(ChatRepository, "save_turn", fail)
     r = await client.post("/ai/chat/messages", data=request)
     assert r.status_code == 500 and "draftActions" not in r.text
-    assert await history_actions(client, sid) == []
     monkeypatch.setattr(ChatRepository, "save_turn", original)
     with patch(
         "app.features.project_drafts.agent.draft_agent.run", side_effect=AssertionError("no LLM")

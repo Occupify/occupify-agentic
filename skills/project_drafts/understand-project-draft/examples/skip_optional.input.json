@@ -1,0 +1,1 @@
+{"state":{"stage":"COLLECTING","revision":5,"missing_required":[],"slots":{"start_price":{"status":"UNSET","value":null}},"choices":[]},"optional_walk":{"status":"delivered","completed":[],"question":"start_price","deferred":false},"current_message":"Bỏ qua nhé"}

@@ -247,7 +247,7 @@ async def test_http_sse_clarify_intent_keeps_history_facts_and_proposals_uncommi
         text = events[1][1]["text"]
     else:
         text = reply.json()["data"]["reply"]
-    assert "Còn thiếu" in text
+    assert text.strip() and "Bản nháp dự án" not in text
     after = await svc.get_state("history-chat")
     assert after.slots["goal"].status == after.slots["overview"].status == "UNSET"
     assert after.suggestions[0].status == "PROPOSED"

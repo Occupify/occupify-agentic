@@ -1,0 +1,3 @@
+{
+  "description": "Dự án xây dựng website đặt lịch khám trực tuyến cho phòng khám nha khoa SmileCare, hướng tới đối tượng khách hàng đặt lịch khám và nhân viên lễ tân phòng khám. Mục tiêu của dự án là giúp bệnh nhân đặt lịch hẹn chủ động và giảm tải cho bộ phận lễ tân.\n\nSản phẩm bàn giao bao gồm:\n- Trang đặt lịch khám\n- Trang quản lý lịch hẹn cho lễ tân\n\nPhạm vi loại trừ: không tích hợp thanh toán trực tuyến. Hình thức tính giá áp dụng là trọn gói."
+}

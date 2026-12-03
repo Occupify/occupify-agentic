@@ -24,7 +24,9 @@ def advisory_text(text: str) -> str:
         r"\b(?:saved|confirmed|approved|published)\b|\b(?:da|vua) (?:duoc )?(?:luu|ghi nhan|xac nhan|phe duyet|tao|dang)\b|\b(?:created|published) (?:project|job)\b",
         normal,
     ):
-        raise ValueError("Advice/options cannot assert persisted or authorized system outcomes")
+        raise ValueError(
+            "Set advice='' when returning facts; advice/options cannot assert persisted or authorized outcomes like 'Đã ghi nhận' or 'Đã lưu'"
+        )
     return text
 
 
@@ -45,15 +47,22 @@ class Selection(Contract):
     all: bool = False
     expected_count: int | None = Field(default=None, ge=1, le=3)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_choose_all_with_labels(cls, data):
+        if isinstance(data, dict) and data.get("action") == "choose":
+            labels = data.get("labels") or ()
+            if labels and data.get("all"):
+                data = {**data, "all": False, "expected_count": None}
+        return data
+
     @model_validator(mode="after")
     def coherent(self):
         if len(set(self.labels)) != len(self.labels):
             raise ValueError("Selection labels must be unique")
         if self.action == "choose":
-            if not self.field_id or not self.batch_id or bool(self.labels) == self.all:
-                raise ValueError("Choose requires one current target and labels XOR all")
-            if self.all and self.expected_count is None:
-                raise ValueError("All requires an interpreted count")
+            if not self.field_id or not self.batch_id or (not self.labels and not self.all):
+                raise ValueError("Choose requires one current target and labels or all")
         elif self.labels or self.all or self.expected_count is not None:
             raise ValueError("Only choose carries selected members")
         return self
