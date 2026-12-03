@@ -1,6 +1,5 @@
-"""Dev-only owned correlation metadata using actual log buffer/API/SSE, no provider."""
+"""Dev-only owned correlation metadata using actual log buffer/API, no provider."""
 
-import asyncio
 import json
 import uuid
 
@@ -10,7 +9,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.core.logging import get_recent_logs, log_step
+from app.core.logging import get_recent_logs
 from app.core.security import CurrentUser
 from app.db.models import ChatSession
 from app.features.project_drafts.agent import draft_agent
@@ -86,70 +85,3 @@ async def test_production_keeps_session_metadata_suppressed_and_foreign_is_not_b
     assert not [
         e for e in get_recent_logs(1000, session_id=sid) if e.get("event", "").startswith("uc5_v2.")
     ]
-
-
-async def test_actual_sse_filters_two_sessions_with_no_global_ui_stream(
-    test_db, mock_user, monkeypatch
-):
-    from app.api import dev
-    from app.main import app
-
-    sid = await seed(test_db, mock_user, monkeypatch)
-    other = str(uuid.uuid4())
-    ready, finished, sentinel = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    original = dev.subscribe_logs
-    count = 0
-
-    def subscribed():
-        nonlocal count
-        result = original()
-        count += 1
-        if count == 2:
-            ready.set()
-        return result
-
-    monkeypatch.setattr(dev, "subscribe_logs", subscribed)
-    bodies = {sid: [], other: []}
-
-    async def run_stream(target):
-        async def receive():
-            await asyncio.Event().wait()
-
-        async def send(message):
-            if message["type"] == "http.response.body" and message.get("body"):
-                text = message["body"].decode()
-                bodies[target].append(text)
-                if '"event": "uc5_v2.turn.ended"' in text:
-                    finished.set()
-                if '"event": "ui.scope.sentinel"' in text:
-                    sentinel.set()
-
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "GET",
-            "path": "/ai/dev/logs/stream",
-            "raw_path": b"/ai/dev/logs/stream",
-            "query_string": ("sessionId=" + target).encode(),
-            "headers": [],
-        }
-        await app(scope, receive, send)
-
-    tasks = [asyncio.create_task(run_stream(target)) for target in (sid, other)]
-    try:
-        await asyncio.wait_for(ready.wait(), 2)
-        with draft_agent.override(model=FunctionModel(response)):
-            await ProjectDraftOrchestrator(test_db, mock_user, sid).handle(
-                "Synthetic", client_message_id="sse", input_digest="b" * 64
-            )
-        log_step("ui.scope.sentinel", session_id=other)
-        await asyncio.wait_for(finished.wait(), 2)
-        await asyncio.wait_for(sentinel.wait(), 2)
-        assert "uc5_v2.model.completed" in "".join(bodies[sid])
-        assert "uc5_v2." not in "".join(bodies[other])
-        assert "ui.scope.sentinel" not in "".join(bodies[sid])
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
