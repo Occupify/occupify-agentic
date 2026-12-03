@@ -91,7 +91,8 @@ async def test_multi_fact_turn_and_replay_use_actual_agent_output(test_db, monke
     assert state.slots["exclusions"].value == "không dùng React"
     assert state.slots["title"].provenance == "USER_PROVIDED" and state.revision == 2
     assert first.message_id == second.message_id and len(calls) == 1
-    assert "Chưa xác nhận" in first.reply and "Core" in first.reply
+    assert "✅ **Đã ghi nhận:**" in first.reply and "Salon" in first.reply
+    assert "Bản nháp dự án" not in first.reply
 
 
 async def test_selection_clause_and_audience_tail_commit_one_revision(test_db, monkeypatch):
@@ -453,4 +454,4 @@ async def test_stale_rejected_and_foreign_choices_cannot_authorize(test_db, monk
         )
     state = await service.get_state("manual-chat")
     assert state.slots["goal"].status == "UNSET"
-    assert state.suggestions[-1].status == "REJECTED" and "chưa tạo Project/Job" in rejected.reply
+    assert state.suggestions[-1].status == "REJECTED" and "Bản nháp dự án" not in rejected.reply

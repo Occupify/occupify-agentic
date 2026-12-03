@@ -133,41 +133,78 @@
     const details = document.createElement("details");
     details.className = "state-proof-details";
 
+    const isDraftState = Boolean(state && state.slots && typeof state.slots === "object");
     const stage = state ? state.stage : "DISCOVERY";
-    const seq = state ? state.checkpoint_seq : 1;
-    const memCount = memory ? memory.length : 0;
-
     const summary = document.createElement("summary");
-    summary.textContent = `🔍 Injected State & Memory Proof (Stage: ${stage} #${seq} | ${memCount} Facts)`;
+
+    if (isDraftState) {
+      const entries = Object.entries(state.slots);
+      const setCount = entries.filter(([, s]) => s && s.status === "SET").length;
+      const resolvedCount = entries.filter(([, s]) => s && s.status !== "UNSET").length;
+      const rev = state.revision ?? 0;
+      summary.textContent = `🔍 Project Draft Proof (Stage: ${stage} · rev #${rev} | ${setCount}/${entries.length} Set · ${resolvedCount}/${entries.length} Resolved)`;
+    } else {
+      const seq = state ? (state.checkpoint_seq ?? 1) : 1;
+      const memCount = memory ? memory.length : 0;
+      summary.textContent = `🔍 Injected State & Memory Proof (Stage: ${stage} #${seq} | ${memCount} Facts)`;
+    }
     details.appendChild(summary);
 
     const content = document.createElement("div");
     content.className = "state-proof-content";
 
-    if (state) {
+    if (isDraftState) {
       const stateHeader = document.createElement("div");
       stateHeader.className = "state-proof-section-title";
-      stateHeader.textContent = `Task Checkpoint (#${state.checkpoint_seq} - ${state.stage})`;
+      stateHeader.textContent = `UC5 Project Draft (rev #${state.revision ?? 0} - ${stage})`;
+      content.appendChild(stateHeader);
+
+      const list = document.createElement("div");
+      list.style.display = "flex";
+      list.style.flexDirection = "column";
+      list.style.gap = "0.2rem";
+      Object.entries(state.slots).forEach(([field, slot]) => {
+        if (!slot || (slot.status === "UNSET" && !slot.pending_date)) return;
+        const row = document.createElement("div");
+        const val = slot.status === "SET"
+          ? escapeHtml(String(slot.value))
+          : slot.pending_date
+            ? `pending (${escapeHtml(String(slot.pending_date.day || "date"))})`
+            : escapeHtml(slot.status);
+        const badgeColor = slot.status === "SET" ? "#34d399" : "#fbbf24";
+        row.innerHTML = `• <code>${escapeHtml(field)}</code>: <strong>${val}</strong> (<span style='color:${badgeColor};'>${escapeHtml(slot.status)}</span>)`;
+        list.appendChild(row);
+      });
+      if (!list.childElementCount) {
+        const empty = document.createElement("div");
+        empty.textContent = "Chưa có trường nào được ghi nhận.";
+        list.appendChild(empty);
+      }
+      content.appendChild(list);
+    } else if (state) {
+      const stateHeader = document.createElement("div");
+      stateHeader.className = "state-proof-section-title";
+      stateHeader.textContent = `Task Checkpoint (#${state.checkpoint_seq ?? 1} - ${state.stage})`;
       content.appendChild(stateHeader);
 
       if (state.goal) {
         const goalDiv = document.createElement("div");
-        goalDiv.innerHTML = `<strong>Goal:</strong> ${state.goal}`;
+        goalDiv.innerHTML = `<strong>Goal:</strong> ${escapeHtml(state.goal)}`;
         content.appendChild(goalDiv);
       }
       if (state.completed_steps && state.completed_steps.length > 0) {
         const compDiv = document.createElement("div");
-        compDiv.innerHTML = `<strong>Completed:</strong> ${state.completed_steps.join(", ")}`;
+        compDiv.innerHTML = `<strong>Completed:</strong> ${escapeHtml(state.completed_steps.join(", "))}`;
         content.appendChild(compDiv);
       }
       if (state.pending_steps && state.pending_steps.length > 0) {
         const pendDiv = document.createElement("div");
-        pendDiv.innerHTML = `<strong>Pending:</strong> ${state.pending_steps.join(", ")}`;
+        pendDiv.innerHTML = `<strong>Pending:</strong> ${escapeHtml(state.pending_steps.join(", "))}`;
         content.appendChild(pendDiv);
       }
       if (state.next_action) {
         const nextDiv = document.createElement("div");
-        nextDiv.innerHTML = `<strong>Next Action:</strong> ${state.next_action}`;
+        nextDiv.innerHTML = `<strong>Next Action:</strong> ${escapeHtml(state.next_action)}`;
         content.appendChild(nextDiv);
       }
     }
@@ -212,8 +249,9 @@
     if (!str) return "";
     let escaped = escapeHtml(str);
 
-    // Bold: **text**
+    // Bold: **text**, Italic: *text*
     escaped = escaped.replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
+    escaped = escaped.replace(/\*([^*\n]+?)\*/g, "<em>$1</em>");
 
     // Markdown links: [Title](URL)
     escaped = escaped.replace(/\[(.*?)\]\((.*?)\)/g, function (match, title, url) {
@@ -868,7 +906,7 @@
   const draftActionLabels = {
     confirm_draft: "Xác nhận bản nháp",
     request_creation: "Tiếp tục tạo Project",
-    create_project: "Tạo Project thật",
+    create_project: "Tạo bản nháp lên Core",
   };
   const draftCommandPrefixes = {
     confirm_draft: "XÁC NHẬN BẢN NHÁP ",
@@ -896,7 +934,7 @@
     if (valid.some(a => a.kind === "create_project")) {
       const note = document.createElement("p");
       note.className = "draft-action-note";
-      note.textContent = "Bước này gửi yêu cầu tạo Project thật từ bản nháp đã xác nhận.";
+      note.textContent = "Bước này sẽ xác nhận bản nháp và gửi yêu cầu tạo dự án lên hệ thống Core.";
       group.appendChild(note);
     }
     // The server exposes only the current eligible action. Never derive one from prose or tokens.

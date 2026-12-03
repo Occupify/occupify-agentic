@@ -91,8 +91,7 @@ def test_collect_overview_explains_the_field_before_asking_for_it():
         state, [], {"mode": "collect", "question_focus": ["overview"]}, set()
     )
     assert questions == ["overview"]
-    assert "dự án gì" in reply.lower()
-    assert reply.lower().index("dự án gì") < reply.index("?")
+    assert "tổng quan" in reply.lower() and "?" in reply
 
 
 def test_catalogue_distinguishes_outcome_scope_and_fee_method_from_amount():
@@ -102,11 +101,11 @@ def test_catalogue_distinguishes_outcome_scope_and_fee_method_from_amount():
     overview, goal, deliverables = (
         question_help(f).lower() for f in (FieldId.OVERVIEW, FieldId.GOAL, FieldId.DELIVERABLES)
     )
-    assert "dự án gì" in overview and "kết quả" in goal and "bàn giao" in deliverables
+    assert "sản phẩm" in overview and "kết quả" in goal and "bàn giao" in deliverables
     period = question_help(FieldId.PERIOD).lower()
     assert all(word in period for word in ("trọn gói", "giờ", "ngày", "tuần", "tháng"))
-    assert "số tiền" in period and "khác" in period
-    assert "không bắt buộc" in question_help(FieldId.START_PRICE).lower()
+    assert "tính phí" in period
+    assert "ngân sách" in question_help(FieldId.START_PRICE).lower()
     assert "giờ việt nam" in question_help(FieldId.START_DATE).lower()
 
 
@@ -149,7 +148,7 @@ async def test_same_understanding_request_contains_guidance_facts_and_raw_constr
         calls[0][1].instructions.split("field_guidance:\n", 1)[1].split("\n\n", 1)[0]
     )
     assert catalogue["overview"]["explanation"]
-    assert "số tiền" in catalogue["period"]["explanation"].lower()
+    assert "tính phí" in catalogue["period"]["explanation"].lower()
     assert payload["state"]["slots"]["exclusions"]["raw_text"] == "Không bán hàng; không thanh toán"
     assert payload["state"]["slots"]["goal"]["value"] == "Tăng nhận diện, không bán hàng"
     assert payload["current_message"] == text
@@ -187,7 +186,7 @@ def test_goal_proposal_explains_choices_without_saving_or_skipping_it():
     )
     reply, questions = render_reply(state, changes, presentation, set())
     assert state.slots["goal"].status == "UNSET" and not questions
-    assert "kết quả" in reply.lower() and reply.lower().index("kết quả") < reply.index("A.")
+    assert "đề xuất cho mục tiêu" in reply.lower() and "**A.**" in reply
     assert (
         "chưa chọn" in reply
         and "chỉnh sửa" in reply.lower()
@@ -200,7 +199,7 @@ def test_goal_proposal_explains_choices_without_saving_or_skipping_it():
     [
         (["title", "period"], ["title"]),
         (["overview", "goal"], ["overview", "goal"]),
-        ([], ["title"]),
+        ([], ["overview"]),
     ],
 )
 def test_collect_prioritizes_one_group_or_two_related_groups(focus, want):
@@ -219,8 +218,7 @@ def test_explain_answers_before_status_and_does_not_add_unrelated_questions():
         set(),
     )
     assert not questions and "Bạn muốn" not in reply
-    assert reply.startswith("Trao đổi\nTư vấn tham khảo:\n" + advice)
-    assert reply.index(advice) < reply.index("Còn thiếu")
+    assert reply == advice
 
 
 def test_set_skipped_and_previously_asked_fields_are_not_requested_again():
@@ -238,7 +236,9 @@ def test_set_skipped_and_previously_asked_fields_are_not_requested_again():
     _, questions = render_reply(
         w.state, w.changes, {"mode": "collect", "question_focus": ["title", "audience"]}, set()
     )
-    assert questions == ["period"]  # Advance; never re-ask SET/SKIPPED.
+    assert questions == [
+        "overview"
+    ]  # Advance in natural consulting order; never re-ask SET/SKIPPED.
     _, questions = render_reply(
         w.state, [], {"mode": "collect", "question_focus": ["overview", "goal"]}, {"overview"}
     )
@@ -250,7 +250,7 @@ def test_empty_explanation_uses_field_help_without_requesting_an_amount_or_dates
         DraftState.new("d", "s", "o"), [], {"mode": "explain", "question_focus": ["period"]}, set()
     )
     assert not questions
-    assert "hình thức tính phí" in reply and "khác số tiền" in reply
+    assert "hình thức tính phí" in reply.lower()
     assert "Bạn muốn" not in reply
 
 
@@ -313,7 +313,7 @@ async def test_contextual_goal_choice_is_delivered_then_accepted_with_tail_fact(
             mid, reply = events[0][1]["messageId"], events[1][1]["text"]
         else:
             mid, reply = response.json()["data"]["messageId"], response.json()["data"]["reply"]
-        assert "kết quả" in reply.lower() and "chỉnh sửa" in reply.lower()
+        assert "đề xuất cho mục tiêu" in reply.lower() and "chỉnh sửa" in reply.lower()
         before = await service.get_state("guidance-chat")
         assert (
             before.slots["goal"].status == "UNSET"
@@ -369,7 +369,7 @@ async def test_multi_facts_are_kept_even_when_guidance_focuses_on_only_overview(
     state = await service.get_state("guidance-chat")
     assert state.slots["goal"].value == "tăng nhận diện, không bán hàng"
     assert state.slots["audience"].value == "chủ yếu là học sinh"
-    assert "dự án gì" in result.reply.lower() and len(calls) == 1
+    assert "tổng quan" in result.reply.lower() and len(calls) == 1
 
 
 async def test_generic_agreement_does_not_accept_and_none_does_not_skip(

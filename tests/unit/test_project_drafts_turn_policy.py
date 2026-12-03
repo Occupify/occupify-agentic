@@ -43,11 +43,11 @@ async def latest(db, sid, user):
     return next(r for r in rows if r.outcome_metadata.get("run_id"))
 
 
-async def test_required_then_optional_walk_all_seven_no_auto_view_or_domain_skip(
+async def test_required_then_optional_walk_all_seven_then_auto_preview(
     test_db, mock_user, monkeypatch
 ):
     sid, first = await collected(test_db, mock_user, monkeypatch)
-    assert INVITATION not in first.reply
+    assert "Bản nháp dự án" not in first.reply
     seen = []
     result = first
     for n in range(7):
@@ -55,15 +55,17 @@ async def test_required_then_optional_walk_all_seven_no_auto_view_or_domain_skip
         walk = receipt.outcome_metadata["optional_walk"]
         seen.append(walk["question"])
         assert walk["question"] == ORDER[n]
-        assert "không bắt buộc" in (first.reply if n == 0 else result.reply).lower()
-        with models({}):
-            result = await turn(test_db, mock_user, sid, "Tiếp tục phần tiếp theo nhé", f"next-{n}")
-    assert seen == ORDER and INVITATION in result.reply
+        assert "tùy chọn" in (first.reply if n == 0 else result.reply).lower()
+        with models({"facts": [{"field_id": ORDER[n], "status": "SKIPPED"}]}):
+            result = await turn(test_db, mock_user, sid, f"Bỏ qua {ORDER[n]}", f"skip-{n}")
+    assert seen == ORDER
+    assert result.state["stage"] == "READY_FOR_REVIEW"
+    assert result.state["active_preview"] is not None
     assert (
-        result.state["active_preview"] is None
-        and result.state["revision"] == first.state["revision"]
+        "Bản nháp dự án" in result.reply
+        and "Bạn có muốn tạo bản nháp dự án này lên hệ thống (Core) không?" in result.reply
     )
-    assert all(result.state["slots"][f]["status"] == "UNSET" for f in ORDER)
+    assert all(result.state["slots"][f]["status"] == "SKIPPED" for f in ORDER)
 
 
 async def test_price_answer_after_old_view_and_dual_offer_never_carries_legacy_view_flag(
@@ -127,17 +129,14 @@ async def test_explicit_current_view_http_sse_clean_preview_and_mixed_update(
     assert body["startPrice"] == 10000000 and body["period"] == "FIXED"
 
 
-async def test_walk_offer_acceptance_requires_last_delivered_current_binding(
+async def test_explicit_preview_request_works_on_demand_even_before_all_optional_done(
     test_db, mock_user, monkeypatch
 ):
     sid, _ = await collected(test_db, mock_user, monkeypatch)
-    with models({"optional_deferred": True}):
-        offered = await turn(test_db, mock_user, sid, "Để sau các phần bổ sung nhé", "defer")
-    assert INVITATION in offered.reply
-    receipt = await latest(test_db, sid, mock_user)
-    with models({"view_action": "accept_offer", "view_offer_receipt_id": receipt.id}):
-        shown = await turn(test_db, mock_user, sid, "Ừ gửi tôi xem nhé", "accept")
+    with models({"view_action": "request_now"}):
+        shown = await turn(test_db, mock_user, sid, "Cho tôi xem bản nháp luôn nhé", "view-now")
     assert shown.state["active_preview"] is not None
+    assert "Bản nháp dự án" in shown.reply
 
 
 @pytest.mark.parametrize("bad_id", ["foreign-offer", "stale-offer"])
@@ -199,7 +198,7 @@ async def test_no_implicit_period_or_unaccepted_ai_detail_but_broad_user_facts_s
     assert result.state["slots"]["period"]["status"] == "UNSET"
     assert result.state["slots"]["audience"]["status"] == "UNSET"
     assert result.state["slots"]["deliverables"]["value"] == "Landing page quảng bá sản phẩm"
-    assert "Cách tính giá" in result.reply
+    assert "Đề xuất cho Sản phẩm bàn giao" in result.reply
 
 
 async def test_clean_preview_preserves_exact_description_and_hides_internal_sources(
@@ -211,7 +210,7 @@ async def test_clean_preview_preserves_exact_description_and_hides_internal_sour
         await turn(test_db, mock_user, sid)
     with models({"mode": "preview"}, description=description):
         shown = await turn(test_db, mock_user, sid, "Gửi tôi bản tổng hợp", "preview")
-    assert description in shown.reply and "Cách tính giá: Trọn gói" in shown.reply
+    assert description in shown.reply and "Cách tính giá:** Trọn gói" in shown.reply
     assert shown.reply.count("Tên dự án:") == 1
     for internal in [
         "Hash:",
@@ -222,7 +221,7 @@ async def test_clean_preview_preserves_exact_description_and_hides_internal_sour
         "dueDate:",
     ]:
         assert internal not in shown.reply
-    assert "XÁC NHẬN BẢN NHÁP " in shown.reply
+    assert "Tạo bản nháp lên Core" in shown.reply
     row = await test_db.get(ProjectDraftPreview, (shown.state["draft_id"], 1))
     assert json.loads(row.snapshot["content"]["body_json"])["description"] == description
 
@@ -271,7 +270,7 @@ def test_filtered_inference_and_unaccepted_detail_are_ignored_in_trace(monkeypat
     assert events[0][1]["candidates"][0]["outcome"] == "ignored"
 
 
-async def test_partial_answer_then_defer_keeps_price_without_mass_skipping(
+async def test_partial_answer_then_defer_keeps_price_and_continues_asking_remaining(
     test_db, mock_user, monkeypatch
 ):
     sid, _ = await collected(test_db, mock_user, monkeypatch)
@@ -283,10 +282,13 @@ async def test_partial_answer_then_defer_keeps_price_without_mass_skipping(
         )
     assert result.state["slots"]["start_price"]["value"] == "10000000"
     assert all(result.state["slots"][f]["status"] == "UNSET" for f in ORDER[1:])
-    assert INVITATION in result.reply and result.state["active_preview"] is None
+    assert result.state["active_preview"] is None
+    assert (await latest(test_db, sid, mock_user)).outcome_metadata["optional_walk"][
+        "question"
+    ] == "experience_level"
 
 
-async def test_multiple_optional_values_skip_set_and_preserve_pending_date_then_move_on(
+async def test_multiple_optional_values_skip_set_and_preserve_pending_date_until_resolved(
     test_db, mock_user, monkeypatch
 ):
     sid, _ = await collected(test_db, mock_user, monkeypatch)
@@ -304,18 +306,17 @@ async def test_multiple_optional_values_skip_set_and_preserve_pending_date_then_
         )
     assert result.state["slots"]["start_date"]["pending_date"]["day"] == "2027-01-01"
     assert result.state["slots"]["start_date"]["status"] == "UNSET"
+    # Pending start_date stays unresolved and is asked for time/skip before moving on.
     assert (await latest(test_db, sid, mock_user)).outcome_metadata["optional_walk"][
         "question"
-    ] == "end_date"
-    with models({}):
-        await turn(test_db, mock_user, sid, "Ngày kết thúc để sau, tiếp tục nhé", "move")
-    assert (await latest(test_db, sid, mock_user)).outcome_metadata["optional_walk"][
-        "question"
-    ] == "due_date"
+    ] == "start_date"
     with models({"facts": [{"field_id": "start_date", "value": "1/1/2027 10:30"}]}):
         returned = await turn(test_db, mock_user, sid, "Bổ sung bắt đầu1/1/2027 10:30", "return")
     assert returned.state["slots"]["start_date"]["value"] == "2027-01-01T10:30:00"
     assert returned.state["slots"]["start_date"]["pending_date"] is None
+    assert (await latest(test_db, sid, mock_user)).outcome_metadata["optional_walk"][
+        "question"
+    ] == "end_date"
 
 
 async def test_empty_turn_does_not_advance_or_mark_future_fields_asked(
@@ -329,8 +330,8 @@ async def test_empty_turn_does_not_advance_or_mark_future_fields_asked(
     assert (
         walk["retained_question"] == "start_price" and empty.state["slots"] == first.state["slots"]
     )
-    with models({}):
-        await turn(test_db, mock_user, sid, "Tiếp tục nhé", "continue")
+    with models({"facts": [{"field_id": "start_price", "status": "SKIPPED"}]}):
+        await turn(test_db, mock_user, sid, "Bỏ qua giá khởi điểm", "continue")
     assert (await latest(test_db, sid, mock_user)).outcome_metadata["optional_walk"][
         "question"
     ] == "experience_level"
@@ -387,11 +388,11 @@ async def test_pending_question_stays_reserved_across_other_request_and_recovery
     assert (await repo.optional_walk_context(sid))["status"] == "pending"
     with models(facts(), calls=calls):
         recovered = await turn(test_db, mock_user, sid)
-    assert len(calls) == 1 and "bổ sung giá khởi điểm" in recovered.reply
+    assert len(calls) == 1 and "giá khởi điểm" in recovered.reply.lower()
     context = await repo.optional_walk_context(sid)
     assert context["status"] == "delivered" and context["question"] == "start_price"
-    with models({}):
-        await turn(test_db, mock_user, sid, "Tiếp tục", "after-recovery")
+    with models({"facts": [{"field_id": "start_price", "status": "SKIPPED"}]}):
+        await turn(test_db, mock_user, sid, "Bỏ qua giá khởi điểm", "after-recovery")
     assert (await repo.optional_walk_context(sid))["question"] == "experience_level"
 
 

@@ -17,6 +17,12 @@ from app.skill_schemas.matching import (
     SkillMatchResult,
     SkillVerdict,
 )
+from app.skill_schemas.project_drafts import (
+    DraftTurnInput,
+    DraftTurnUnderstanding,
+    ProjectDescriptionInput,
+    ProjectDescriptionOutput,
+)
 from app.skill_schemas.search import SearchDecision, SearchMoreArgs
 
 __all__ = [
@@ -39,4 +45,8 @@ __all__ = [
     "ResumeAdditionalItem",
     "ResumeAdditionalSection",
     "ResumeData",
+    "DraftTurnInput",
+    "DraftTurnUnderstanding",
+    "ProjectDescriptionInput",
+    "ProjectDescriptionOutput",
 ]

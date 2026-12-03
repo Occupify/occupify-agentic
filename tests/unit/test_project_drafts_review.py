@@ -162,7 +162,7 @@ async def test_full_preview_confirmation_and_exact_decimal_export_have_no_extra_
         assert (
             DESCRIPTION in first.reply
             and "9999999999.99" in first.reply
-            and "Hạn bàn giao: chưa cung cấp" in first.reply
+            and "Hạn bàn giao:** chưa cung cấp" in first.reply
         )
         assert digest(row.snapshot["content"]) == row.content_hash
         assert '"startPrice":9999999999.99' in row.snapshot["content"]["body_json"]
