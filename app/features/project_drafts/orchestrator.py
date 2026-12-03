@@ -43,6 +43,7 @@ from app.features.project_drafts.diagnostics import (
 )
 from app.features.project_drafts.history import prepare_history
 from app.features.project_drafts.routing import DraftConflict, WorkflowKind
+from app.features.project_drafts.schemas import FieldId
 from app.features.project_drafts.service import ProjectDraftService
 from app.features.project_drafts.trace import (
     compact_persisted,
@@ -54,7 +55,7 @@ from app.features.project_drafts.trace import (
     trace_scope,
 )
 from app.features.project_drafts.turn_policy import plan_optional_walk, resolve_view
-from app.features.project_drafts.understanding import Understanding
+from app.features.project_drafts.understanding import ExtractedFact, Understanding
 from app.llm.glm import get_model_settings
 from app.privacy.gate import clean
 
@@ -416,6 +417,7 @@ class ProjectDraftOrchestrator:
         )
         offer_status = await self.repo.optional_offer_status(self.session_id)
         walk_context = await self.repo.optional_walk_context(self.session_id)
+        previously_asked = await self.repo.asked_fields(self.session_id)
         from app.features.project_drafts.review import review_repo
 
         view_offer = await review_repo(self).view_offer_context(before)
@@ -484,6 +486,7 @@ class ProjectDraftOrchestrator:
             "review_offer_status": view_offer_status,
             "current_view_offer": view_offer,
             "optional_walk": walk_context,
+            "last_asked_fields": sorted(previously_asked),
             "core_creation_status": {
                 k: creation_status[k]
                 for k in ("core_status", "core_preview_version", "creation_id")
@@ -539,6 +542,48 @@ class ProjectDraftOrchestrator:
             )
         output, view_decision = resolve_view(output, view_offer)
         trace_event("view.intent_resolved", **view_decision)
+        # Natural-language Core creation consent once preview is ready (Cách A).
+        if not model_error and output.mode == "create_project":
+            if before.stage in {"READY_FOR_REVIEW", "CONFIRMED_DRAFT"} and before.active_preview:
+                from app.features.project_drafts.creation import confirm_and_publish
+
+                return await confirm_and_publish(
+                    self,
+                    before,
+                    message,
+                    client_id,
+                    digest,
+                    attachments,
+                    run_id,
+                    code=before.active_preview.confirmation_code,
+                    natural=True,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                )
+            output = output.model_copy(update={"mode": "collect"})
+        # Never mass-defer all remaining optional fields: treat a plain deferral while
+        # an optional field is being asked as skipping ONLY that specific optional field.
+        if not model_error and not before.missing_required and output.optional_deferred:
+            prev_opt = walk_context.get("question")
+            if (
+                prev_opt
+                and prev_opt in before.slots
+                and before.slots[prev_opt].status == "UNSET"
+                and not any(f.field_id == prev_opt for f in output.facts)
+            ):
+                output = output.model_copy(
+                    update={
+                        "facts": [
+                            *output.facts,
+                            ExtractedFact(
+                                field_id=FieldId(prev_opt), status="SKIPPED", kind="update"
+                            ),
+                        ],
+                        "optional_deferred": False,
+                    }
+                )
+            else:
+                output = output.model_copy(update={"optional_deferred": False})
         receipt_id = str(uuid.uuid4())
         state, changes, presentation = plan_turn(
             before, cleaned, output, receipt_id, display_ok, date_policy=self.date_policy
@@ -632,12 +677,8 @@ class ProjectDraftOrchestrator:
                 "evidence_policy": "llm_intent_not_exact_quote",
                 "source_text_digest": hashlib.sha256(cleaned.encode()).hexdigest(),
                 "cleaned_message": cleaned,
+                "has_issues": any("issue" in c for c in changes),
                 **({"m4_operation": "export", "m4_version": 1} if output.mode == "export" else {}),
-                **(
-                    {"core_creation_operation": "prepare_offer"}
-                    if output.mode == "create_project" and not model_error
-                    else {}
-                ),
             },
         )
         if trace:
@@ -659,12 +700,7 @@ class ProjectDraftOrchestrator:
         if not model_error and receipt.outcome_metadata.get("run_id") == run_id:
             from app.features.project_drafts.review import complete
 
-            if output.mode == "create_project":
-                from app.features.project_drafts.creation import offer
-
-                receipt = await offer(self, receipt, run_id)
-            else:
-                receipt = await complete(self, receipt, output, cleaned, reply, run_id)
+            receipt = await complete(self, receipt, output, cleaned, reply, run_id)
         authoritative = await self.service.get_state(self.session_id)
         if authoritative.revision != receipt.revision_after:
             raise DraftConflict(

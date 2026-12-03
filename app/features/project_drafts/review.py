@@ -19,6 +19,7 @@ from app.features.project_drafts.routing import DraftConflict
 from app.features.project_drafts.schemas import DescriptionCandidate, DraftState, PreviewRef
 from app.features.project_drafts.trace import current_trace, model_hooks, trace_event
 from app.llm.glm import get_model_settings
+from app.skill_schemas.project_drafts import ProjectDescriptionOutput
 
 
 def review_repo(o):
@@ -121,7 +122,9 @@ async def complete(o, receipt, output, message, base_reply, run_id):
             },
         )
     if output.mode == "rewrite":
-        base_reply = "Tiến độ bản nháp\n• Các dữ kiện đã ghi được giữ nguyên; cần duyệt mô tả/Preview mới trước khi xác nhận."
+        base_reply = (
+            "Đang viết lại mô tả dự án theo yêu cầu; các thông tin đã ghi nhận vẫn được giữ nguyên."
+        )
     if output.mode == "reject_preview":
         state = (
             invalidated(source) if source.active_preview or source.active_confirmation else source
@@ -131,7 +134,7 @@ async def complete(o, receipt, output, message, base_reply, run_id):
             source,
             state,
             receipt,
-            "Chưa xác nhận bản nháp. Bạn có thể sửa dữ kiện hoặc yêu cầu viết lại; các snapshots cũ được giữ làm lịch sử.",
+            "Đã dừng tạo bản nháp lên Core. Bạn có thể yêu cầu chỉnh sửa thông tin, viết lại mô tả hoặc xem lại bản nháp bất cứ lúc nào.",
             operation="preview_rejected",
         )
     if output.mode == "export":
@@ -164,51 +167,24 @@ async def complete(o, receipt, output, message, base_reply, run_id):
                 source,
                 source,
                 receipt,
-                base_reply
-                + "\nChưa có bản mô tả tổng hợp vì còn thiếu các nhóm thông tin bắt buộc.",
+                base_reply + "\nChưa thể in bản nháp đầy đủ vì còn thiếu các trường bắt buộc.",
                 operation="review_missing",
             )
         return receipt
-    wants_view = (
-        output.view_requested
-        or output.mode in {"preview", "rewrite"}
-        or (output.mode == "progress" and source.active_preview is not None)
+    walk = receipt.outcome_metadata.get("optional_walk") or {}
+    auto_preview = bool(
+        walk.get("done")
+        and not source.active_preview
+        and not output.proposal
+        and output.mode in {"collect", "select"}
+        and not receipt.outcome_metadata.get("has_issues")
+    )
+    wants_view = bool(
+        output.view_requested or output.mode in {"preview", "rewrite"} or auto_preview
     )
     if creation and output.mode == "progress" and not output.view_requested:
         return receipt  # Progress already contains current facts and actual send status.
     if not wants_view:
-        walk = receipt.outcome_metadata.get("optional_walk")
-        if walk and not walk.get("done"):
-            return receipt
-        if (
-            not source.active_preview
-            and not output.proposal
-            and output.mode != "clarify"
-            and await repo.view_offer_status(source) == "none"
-        ):
-            invitation = "Đã đủ thông tin chính. Bạn có muốn xem bản nháp tổng hợp không?"
-            reply = (
-                base_reply
-                + (
-                    "\n"
-                    if "Bước tiếp theo\n" in base_reply
-                    else "\n\n────────────────────\n\nBước tiếp theo\n"
-                )
-                + invitation
-            )
-            trace_event(
-                "preview.view_offered",
-                status="prepared_not_delivered",
-                input_hash=source.input_hash(),
-            )
-            return await repo.finish(
-                source,
-                source,
-                receipt,
-                reply,
-                operation="view_offered",
-                metadata={"view_offer_version": 1, "view_input_hash": source.input_hash()},
-            )
         return receipt
     if source.ready and source.active_preview and output.mode != "rewrite":
         try:
@@ -231,18 +207,19 @@ async def complete(o, receipt, output, message, base_reply, run_id):
             source.active_preview.confirmation_code,
         )
         if creation and creation["core_status"] != "OFFERED":
-            # Preserve the immutable review-time rendering used by display proof.
-            # Its old no-Core footer is explicitly historical, not current status.
+            from app.features.project_drafts.creation import status_text
+
             text = (
-                "Bản Preview lưu tại thời điểm duyệt, trước yêu cầu tạo thật. "
-                "Dòng ‘chưa tạo’ dưới đây thuộc bản lưu đó; trạng thái gửi hiện tại ở phần Tiến độ phía trên.\n\n"
+                status_text(creation)
+                + "\n\nBản nháp lưu tại thời điểm duyệt (trạng thái gửi sang Core hiện tại xem ở dòng trên).\n\n"
                 + text
             )
+        full_reply = f"{base_reply}\n\n{text}" if base_reply.strip() else text
         return await repo.finish(
             source,
             source,
             receipt,
-            base_reply + "\n\n────────────────────\n\n" + text,
+            full_reply,
             operation="preview_reused",
             metadata={"preview_version": row.version, "preview_hash": row.content_hash},
         )
@@ -304,9 +281,14 @@ async def complete(o, receipt, output, message, base_reply, run_id):
                 usage_limits=UsageLimits(request_limit=2),
                 capabilities=model_hooks(trace, "composition"),
             )
+            desc_text = (
+                result.output.description
+                if isinstance(result.output, ProjectDescriptionOutput)
+                else str(result.output)
+            )
             candidate = DescriptionCandidate(
                 version=version,
-                text=result.output,
+                text=desc_text,
                 input_revision=source.revision,
                 input_hash=source.input_hash(),
                 run_id=run_id,
@@ -344,11 +326,8 @@ async def complete(o, receipt, output, message, base_reply, run_id):
             content_hash=content_hash,
             snapshot={"content": content, "confirmation_code": code},
         )
-        reply = (
-            base_reply
-            + "\n\n────────────────────\n\n"
-            + render_preview(content, version, state.revision, content_hash, code)
-        )
+        preview_text = render_preview(content, version, state.revision, content_hash, code)
+        reply = f"{base_reply}\n\n{preview_text}" if base_reply.strip() else preview_text
         trace_event(
             "description.validated",
             version=candidate.version,

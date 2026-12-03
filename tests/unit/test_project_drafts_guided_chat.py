@@ -214,7 +214,7 @@ async def test_view_ignores_reextraction_and_duplicate_updates_are_noop(
         repeat = await send(test_db, mock_user, "Giữ tên dự án như cũ nhé", "repeat")
     after = await svc.get_state("intent-chat")
     assert after == before and "Chưa ghi nhận Tên dự án" not in preview.reply
-    assert "BuyMyShoePlease" in preview.reply and "Chưa có bản mô tả" in preview.reply
+    assert "BuyMyShoePlease" in preview.reply and "còn thiếu các trường bắt buộc" in preview.reply
     assert "Chưa ghi nhận Tên dự án" not in repeat.reply and len(calls) == 2
 
 
@@ -237,8 +237,8 @@ async def test_rejected_update_preserves_existing_value_and_required_question_pr
         result = await send(test_db, mock_user, "Sửa tên thành tên dài", "bad")
     after = await svc.get_state("intent-chat")
     assert after.slots["title"].value == "Tên cũ"
-    assert "Chưa cập nhật Tên dự án" in result.reply and "vẫn giữ" in result.reply
-    assert "Bạn muốn ngày bắt đầu" not in result.reply and "Bạn muốn cách tính giá" in result.reply
+    assert "Chưa cập nhật **Tên dự án**" in result.reply and "vẫn giữ" in result.reply
+    assert "ngày bắt đầu" not in result.reply.lower() and "tổng quan" in result.reply.lower()
 
 
 @pytest.mark.parametrize(
@@ -595,7 +595,7 @@ async def test_optional_explicit_request_and_business_invalid_values_keep_author
         "INVALID_PRICE",
         "REQUIRED_CANNOT_SKIP",
     }
-    assert "Bạn muốn ngày bắt đầu" in result.reply and "Không bắt buộc" in result.reply
+    assert "ngày bắt đầu" in result.reply.lower() and "tùy chọn" in result.reply.lower()
     assert state.stage == "COLLECTING" and all(s.status == "UNSET" for s in state.slots.values())
 
 

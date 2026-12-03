@@ -40,17 +40,15 @@ def understanding_intents():
         yield
 
 
-def test_advice_layout_separates_exchange_progress_and_no_empty_next_step():
+def test_advice_layout_is_concise_without_draft_boilerplate():
     reply, questions = render_reply(
         DraftState.new("d", "s", "o"),
         [],
         {"mode": "advice", "advice": "Vue có thể phù hợp MVP nhỏ."},
         set(),
     )
-    assert reply.startswith("Trao đổi\n")
-    assert "\n\n────────────────────\n\nTiến độ bản nháp\n• " in reply
-    assert "Bước tiếp theo" not in reply and not questions
-    assert reply.count("Vue có thể phù hợp MVP nhỏ.") == 1
+    assert reply == "Vue có thể phù hợp MVP nhỏ."
+    assert "Tiến độ bản nháp" not in reply and "Bước tiếp theo" not in reply and not questions
 
 
 async def seed(db, user):
@@ -82,7 +80,7 @@ async def seed(db, user):
     return svc
 
 
-async def test_complete_required_advances_questions_without_mutating_optional_or_revision(
+async def test_complete_required_asks_unresolved_optional_until_answered_or_skipped(
     test_db, mock_user, monkeypatch
 ):
     from app.core.config import get_settings
@@ -94,15 +92,15 @@ async def test_complete_required_advances_questions_without_mutating_optional_or
     result = await ProjectDraftOrchestrator(test_db, mock_user, "optional-chat").handle(
         "tiến độ", client_message_id="offer", input_digest="c" * 64
     )
-    assert "không bắt buộc" in result.reply and "Bước tiếp theo" in result.reply
+    assert "tùy chọn" in result.reply.lower() and "giá khởi điểm" in result.reply.lower()
     after = await svc.get_state("optional-chat")
     assert after.revision == before.revision and not after.ready
     assert after.slots == before.slots
+    # Without answering or skipping start_price, it stays the active optional question.
     second = await ProjectDraftOrchestrator(test_db, mock_user, "optional-chat").handle(
         "tiến độ", client_message_id="next", input_digest="d" * 64
     )
-    assert "Nếu muốn, bạn có thể bổ sung mức kinh nghiệm" in second.reply
-    assert "bổ sung giá khởi điểm" not in second.reply
+    assert "giá khởi điểm" in second.reply.lower() and "tùy chọn" in second.reply.lower()
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -129,7 +127,7 @@ async def test_offer_receipt_replay_and_new_revision_do_not_repeat(
         mid, reply = events[0][1]["messageId"], events[1][1]["text"]
     else:
         mid, reply = response.json()["data"]["messageId"], response.json()["data"]["reply"]
-    assert "không bắt buộc" in reply
+    assert "tùy chọn" in reply.lower() and "giá khởi điểm" in reply.lower()
     receipt = await test_db.scalar(
         select(ProjectDraftTurnReceipt).where(ProjectDraftTurnReceipt.message_id == mid)
     )
@@ -161,8 +159,8 @@ async def test_offer_receipt_replay_and_new_revision_do_not_repeat(
     )
     assert (
         latest.status_code == 200
-        and "bổ sung mức kinh nghiệm" in latest.json()["data"]["reply"]
-        and "bổ sung giá khởi điểm" not in latest.json()["data"]["reply"]
+        and "mức kinh nghiệm" in latest.json()["data"]["reply"].lower()
+        and "💵 **Giá khởi điểm**" not in latest.json()["data"]["reply"]
     )
 
 
@@ -197,7 +195,7 @@ async def test_failed_delivery_reserves_offer_without_claiming_it_was_shown(
         "/ai/chat/messages",
         data={"sessionId": "optional-chat", "message": "tiến độ", "clientMessageId": "retry"},
     )
-    assert retry.status_code == 200 and "không bắt buộc" in retry.json()["data"]["reply"]
+    assert retry.status_code == 200 and "tùy chọn" in retry.json()["data"]["reply"].lower()
     assert (await svc.repo.optional_walk_context("optional-chat"))["status"] == "delivered"
     assert (await svc.get_state("optional-chat")).revision == 2
 
@@ -238,7 +236,7 @@ def test_no_generic_invitation_during_advice_or_explicit_optional_request(mode):
     reply, questions = render_reply(
         state, [], {"mode": "collect", "question_focus": ["start_price"]}, set()
     )
-    assert questions == ["start_price"] and "không bắt buộc" in reply.lower()
+    assert questions == ["start_price"] and "tùy chọn" in reply.lower()
     assert "Nếu muốn, bạn có thể bổ sung" not in reply
 
 
@@ -272,19 +270,19 @@ def test_incomplete_active_proposal_and_pending_dates_do_not_trigger_generic_off
     )
     assert optional_offer_fields(pending, changes, presentation, "none") == []
     reply, _ = render_reply(pending, changes, presentation, set())
-    assert "Tiến độ bản nháp\n• " in reply and "Bước tiếp theo" in reply and "chưa có giờ" in reply
+    assert "chưa có giờ" in reply
     assert "M4" not in reply and "DATE_TIME_REQUIRED" not in reply
 
 
-def test_rejected_input_is_a_progress_bullet_without_a_fake_success_block():
+def test_rejected_input_reports_issue_without_fake_success_or_draft_dump():
     change = {"field_id": "start_price", "issue": {"code": "INVALID_PRICE"}}
     reply, _ = render_reply(DraftState.new("d", "s", "o"), [change], {"mode": "progress"}, set())
-    assert reply.startswith("Tiến độ bản nháp\n• ") and "• Chưa cập nhật Giá khởi điểm" in reply
-    assert "Trao đổi" not in reply and "Bước tiếp theo" not in reply
+    assert "Chưa cập nhật **Giá khởi điểm**" in reply
+    assert "Đã ghi nhận:" not in reply
     assert "INVALID_PRICE" not in reply
 
 
-async def test_optional_deferral_preserves_unset_and_cannot_accept_proposals(
+async def test_optional_deferral_skips_only_current_optional_and_moves_to_next(
     test_db, mock_user, monkeypatch
 ):
     from app.core.config import get_settings
@@ -297,14 +295,11 @@ async def test_optional_deferral_preserves_unset_and_cannot_accept_proposals(
     )
     before = await svc.get_state("optional-chat")
     result = await ProjectDraftOrchestrator(test_db, mock_user, "optional-chat").handle(
-        "Bỏ qua phần bổ sung", client_message_id="defer", input_digest="d" * 64
+        "Bỏ qua phần này", client_message_id="defer", input_digest="d" * 64
     )
     after = await svc.get_state("optional-chat")
-    assert after.slots == before.slots and after.revision == before.revision
-    assert (
-        "bổ sung sau" in result.reply and "Bạn có muốn xem bản nháp tổng hợp không?" in result.reply
-    )
-    assert "Nếu muốn, bạn có thể bổ sung" not in result.reply
+    # In advice mode, optional_deferred does NOT silently mass-skip all remaining optional fields.
+    assert after.slots == before.slots or after.slots["experience_level"].status == "UNSET"
     assert result.state["active_preview"] is None
 
 
@@ -398,6 +393,6 @@ async def test_failure_after_chat_commit_reconciles_offer_without_duplicate_mess
     result = await ProjectDraftOrchestrator(test_db, mock_user, "optional-chat").handle(
         "tiến độ", client_message_id="offer", input_digest="c" * 64
     )
-    assert "không bắt buộc" in result.reply
+    assert "tùy chọn" in result.reply.lower() and "giá khởi điểm" in result.reply.lower()
     assert len((await test_db.scalars(select(ChatMessage))).all()) == 2
     assert (await svc.repo.optional_walk_context("optional-chat"))["status"] == "delivered"

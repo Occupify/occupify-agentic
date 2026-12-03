@@ -25,14 +25,17 @@ skills/
 │   └── assess-job-fit/                 # Requirement checking -> ProjectAssessment
 ├── search/
 │   └── plan-job-search/                # Multi-round job search -> SearchDecision
-└── cv_improvement/
-    ├── suggest-cv-improvements/        # CV/JD -> improvement proposals
-    └── apply-cv-revisions/             # Employer decisions -> ResumeData
+├── cv_improvement/
+│   ├── suggest-cv-improvements/        # CV/JD -> improvement proposals
+│   └── apply-cv-revisions/             # Employer decisions -> ResumeData
+└── project_drafts/
+    ├── understand-project-draft/       # Employer turn -> DraftTurnUnderstanding
+    └── compose-project-description/    # Committed draft facts -> ProjectDescriptionOutput
 ```
 
-UC5 uses Project Draft V2 understanding/composition in `app/features/project_drafts`,
-not the retired SRS/Specification skill pipeline. Historical UC5 artifacts remain
-archival; these three former project-requirements skills are no longer registered.
+UC5 uses Project Draft V2 skills (`understand-project-draft` and `compose-project-description`)
+in `app/features/project_drafts`, replacing the retired SRS/Specification skill pipeline.
+Historical UC5 artifacts remain archival; the three former project-requirements skills are no longer registered.
 
 ## Naming Conventions
 - Domain directory: lowercase noun category (`candidate`, `matching`, `search`).

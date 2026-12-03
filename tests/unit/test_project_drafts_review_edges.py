@@ -29,7 +29,7 @@ async def test_collect_complete_facts_asks_optional_without_view_or_composition(
     assert result.state["stage"] == "COLLECTING"
     assert result.state["active_preview"] is None and result.state["description_candidate"] is None
     assert "Bạn có muốn xem bản nháp tổng hợp không?" not in result.reply
-    assert "bổ sung giá khởi điểm" in result.reply
+    assert "giá khởi điểm" in result.reply.lower() and "tùy chọn" in result.reply.lower()
     assert not (await test_db.scalars(select(ProjectDraftPreview))).all()
 
 

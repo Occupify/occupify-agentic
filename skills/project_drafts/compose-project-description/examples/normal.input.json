@@ -1,0 +1,19 @@
+{
+  "persisted_slots": {
+    "title": {"status": "SET", "value": "Web đặt lịch phòng khám nha khoa SmileCare", "raw_text": "Web đặt lịch phòng khám nha khoa SmileCare", "provenance": "USER_PROVIDED"},
+    "period": {"status": "SET", "value": "FIXED", "raw_text": "trả trọn gói", "provenance": "USER_PROVIDED"},
+    "overview": {"status": "SET", "value": "Website đặt lịch khám trực tuyến cho phòng khám nha khoa SmileCare", "raw_text": "Website đặt lịch khám trực tuyến cho phòng khám nha khoa SmileCare", "provenance": "USER_PROVIDED"},
+    "goal": {"status": "SET", "value": "Giúp bệnh nhân đặt lịch hẹn chủ động và giảm tải cho lễ tân", "raw_text": "Giúp bệnh nhân đặt lịch hẹn chủ động và giảm tải cho lễ tân", "provenance": "USER_PROVIDED"},
+    "deliverables": {"status": "SET", "value": "• Trang đặt lịch khám\n• Trang quản lý lịch hẹn cho lễ tân", "raw_text": "Chọn A và B", "provenance": "AI_SUGGESTED"},
+    "audience": {"status": "SET", "value": "Khách hàng đặt lịch khám và nhân viên lễ tân phòng khám", "raw_text": "Khách hàng đặt lịch khám và nhân viên lễ tân phòng khám", "provenance": "USER_PROVIDED"},
+    "exclusions": {"status": "SET", "value": "Không tích hợp thanh toán trực tuyến", "raw_text": "Không tích hợp thanh toán trực tuyến", "provenance": "USER_PROVIDED"}
+  },
+  "omitted_fields": {
+    "start_price": "SKIPPED",
+    "experience_level": "SKIPPED",
+    "start_date": "SKIPPED",
+    "end_date": "SKIPPED",
+    "due_date": "SKIPPED"
+  },
+  "rewrite_request": null
+}
