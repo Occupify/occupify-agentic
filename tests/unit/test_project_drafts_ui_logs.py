@@ -10,7 +10,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.core.logging import get_recent_logs, log_step
+from app.core.logging import get_recent_logs, log_context, log_step
 from app.core.security import CurrentUser
 from app.db.models import ChatSession
 from app.features.project_drafts.agent import draft_agent
@@ -143,7 +143,8 @@ async def test_actual_sse_filters_two_sessions_with_no_global_ui_stream(
             await ProjectDraftOrchestrator(test_db, mock_user, sid).handle(
                 "Synthetic", client_message_id="sse", input_digest="b" * 64
             )
-        log_step("ui.scope.sentinel", session_id=other)
+        with log_context(session_id=other):
+            log_step("ui.scope.sentinel")
         await asyncio.wait_for(finished.wait(), 2)
         await asyncio.wait_for(sentinel.wait(), 2)
         assert "uc5_v2.model.completed" in "".join(bodies[sid])

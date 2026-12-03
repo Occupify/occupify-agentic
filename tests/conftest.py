@@ -31,6 +31,18 @@ def anyio_backend():
 
 
 @pytest.fixture(autouse=True)
+def reset_log_context():
+    """Prevent bind_context() calls in one test from leaking ContextVar state into later tests."""
+    from app.core.logging import _context
+
+    token = _context.set({})
+    try:
+        yield
+    finally:
+        _context.reset(token)
+
+
+@pytest.fixture(autouse=True)
 def default_chat_intent_model():
     """Keep unrelated chat regressions deterministic; routing tests override this model."""
     from pydantic_ai.models.test import TestModel
