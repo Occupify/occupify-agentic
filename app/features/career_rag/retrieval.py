@@ -5,6 +5,7 @@ from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import CareerKnowledgeChunk
+from app.ml import get_embedder
 from app.ml.embedder import Embedder
 from app.ml.fakes import FakeEmbedder
 
@@ -91,7 +92,7 @@ class CareerKnowledgeRetriever:
 
     def _get_embedder(self) -> Embedder | FakeEmbedder:
         if self._embedder is None:
-            self._embedder = Embedder()
+            self._embedder = get_embedder()
         return self._embedder
 
     def _build_filters(

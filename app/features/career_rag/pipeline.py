@@ -16,6 +16,7 @@ from app.features.career_rag.manifest import (
     compute_files_manifest_hash,
 )
 from app.features.career_rag.schemas import CareerKnowledgeRecord
+from app.ml import get_embedder
 from app.ml.embedder import Embedder
 from app.ml.fakes import FakeEmbedder
 
@@ -48,7 +49,7 @@ class IngestionPipeline:
 
     def _get_embedder(self) -> Embedder | FakeEmbedder:
         if self._embedder is None:
-            self._embedder = Embedder()
+            self._embedder = get_embedder()
         return self._embedder
 
     async def get_last_completed_run(
