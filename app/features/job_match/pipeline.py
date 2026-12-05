@@ -351,13 +351,13 @@ async def run_pipeline(
         run_status = RunStatus.PARTIAL
 
     # -------------------------------------------------------------
-    # S5b: Skill matching & S6 Scoring
+    # S5b: Skill matching & S5 batched reranking (run concurrently)
     # -------------------------------------------------------------
     set_stage("s5b_skill_match")
     scored_projects: list[dict[str, Any]] = []
     all_pool_missing_skills: list[str] = []
 
-    sm_sem = asyncio.Semaphore(4)
+    sm_sem = asyncio.Semaphore(max(settings.JOB_MATCH_LLM_CONCURRENCY, 6))
 
     async def _match_single_project(pid_item: str, rows: list[IndexRow]):
         async with sm_sem:
@@ -372,8 +372,30 @@ async def run_pipeline(
             )
             return pid_item, res, sm_w
 
+    async def _rerank_pool() -> dict[str, float | None]:
+        if not (can_rerank and reranker and pool_rows):
+            return {}
+        pairs = [(q0, r.doc_text) for r in pool_rows]
+
+        def _score_all() -> list[float]:
+            if hasattr(reranker, "score_batch"):
+                return reranker.score_batch(pairs)
+            return [reranker.score(q, d) for q, d in pairs]
+
+        try:
+            scores = await asyncio.to_thread(_score_all)
+            return {r.job_id: float(s) for r, s in zip(pool_rows, scores, strict=False)}
+        except Exception:
+            return {}
+
     match_tasks = [_match_single_project(pid, p_rows) for pid, p_rows in project_pool.items()]
-    matched_results_list = await asyncio.gather(*match_tasks) if match_tasks else []
+    if match_tasks:
+        matched_results_list, rerank_scores = await asyncio.gather(
+            asyncio.gather(*match_tasks),
+            _rerank_pool(),
+        )
+    else:
+        matched_results_list, rerank_scores = [], {}
     match_by_project = {pid_item: (res, sm_w) for pid_item, res, sm_w in matched_results_list}
 
     for pid, p_rows in project_pool.items():
@@ -393,13 +415,8 @@ async def run_pipeline(
 
             all_pool_missing_skills.extend(raw_missing)
 
-            # Reranker score
-            r_score: float | None = None
-            if can_rerank and reranker:
-                try:
-                    r_score = reranker.score(q0, r.doc_text)
-                except Exception:
-                    r_score = None
+            # Reranker score (precomputed in batch via asyncio.to_thread)
+            r_score: float | None = rerank_scores.get(r.job_id)
 
             # Experience match (ADR-001 / design §6)
             profile_lvl = getattr(profile, "experience_level", None)

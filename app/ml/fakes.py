@@ -37,3 +37,6 @@ class FakeReranker:
         jaccard = overlap / float(len(q_words | d_words))
         # Map to reasonable [0.2, 0.95] range
         return min(0.95, max(0.2, 0.3 + 0.65 * jaccard))
+
+    def score_batch(self, pairs: list[tuple[str, str]]) -> list[float]:
+        return [self.score(query, doc) for query, doc in pairs]
