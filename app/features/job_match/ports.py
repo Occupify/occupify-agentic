@@ -79,7 +79,7 @@ class PipelineOptions(BaseModel):
     search_agent: bool = True
     prompt_mode: Literal["skill", "plain"] = "skill"
     list_size: int = 50
-    pool_size: int = 40
+    pool_size: int = 25
 
 
 class RunState:

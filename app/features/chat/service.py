@@ -52,6 +52,7 @@ from app.features.chat.intent_router import (
     RecentMessage,
     RoutingResult,
     classify_intent,
+    is_explicit_applicant_ranking_request,
 )
 from app.features.chat.schemas import (
     AttachmentInfo,
@@ -241,6 +242,16 @@ class ChatService:
         if trace:
             trace.emit("input.received", received=message)
             trace.emit("routing.started", source="session_affinity" if existing else "semantic")
+        if is_explicit_applicant_ranking_request(message):
+            decision = IntentDecision(intent=ChatIntent.GENERAL)
+            result = RoutingResult(decision)
+            log_step(
+                "chat.route_selected",
+                session_id=session_id,
+                intent=decision.intent.value,
+                source="uc3_fast_path",
+            )
+            return RoutingResult(decision, result.tokens_in, result.tokens_out)
         if existing:
             decision = IntentDecision(intent=ChatIntent.UC5)
             result = RoutingResult(decision)
@@ -1022,24 +1033,32 @@ class ChatService:
                 if active_session_id:
                     partial_text = "".join(full_output_chunks)
                     if partial_text:
-                        await self.chat_repo.save_turn(
-                            session_id=active_session_id,
-                            user_id=user.user_id,
-                            user_display_text=message,
-                            assistant_display_text=partial_text,
-                            user_model_messages=[],
-                            assistant_model_messages=[],
-                            attachments=persisted_attachments,
-                            client_message_id=client_message_id,
-                            run_id=last_run_id,
-                            tokens_in=tokens_in,
-                            tokens_out=tokens_out,
-                            status="interrupted",
-                            request_identity=cache_metadata(
-                                digest, route.decision.intent, self.settings.GLM_MODEL
-                            ),
-                            asst_message_id=turn_message_id,
-                        )
+                        try:
+                            await self.chat_repo.save_turn(
+                                session_id=active_session_id,
+                                user_id=user.user_id,
+                                user_display_text=message,
+                                assistant_display_text=partial_text,
+                                user_model_messages=[],
+                                assistant_model_messages=[],
+                                attachments=persisted_attachments,
+                                client_message_id=client_message_id,
+                                run_id=last_run_id,
+                                tokens_in=tokens_in,
+                                tokens_out=tokens_out,
+                                status="interrupted",
+                                request_identity=cache_metadata(
+                                    digest, route.decision.intent, self.settings.GLM_MODEL
+                                ),
+                                asst_message_id=turn_message_id,
+                            )
+                        except Exception as save_exc:
+                            log_step(
+                                "chat.interrupted_save_failed",
+                                session_id=active_session_id,
+                                error_type=type(save_exc).__name__,
+                                error_message=str(save_exc),
+                            )
                     if lock_token is not None:
                         await self.chat_repo.clear_busy(
                             active_session_id, user.user_id, token=lock_token
