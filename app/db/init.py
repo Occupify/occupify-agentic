@@ -25,6 +25,11 @@ async def init_db() -> None:
                     "ALTER TABLE IF EXISTS index_meta ADD COLUMN IF NOT EXISTS doc_text_version VARCHAR(20) DEFAULT 'v1' NOT NULL;"
                 )
             )
+            await conn.execute(
+                text(
+                    "ALTER TABLE IF EXISTS cv_improvement_sessions ALTER COLUMN pdf_url TYPE TEXT;"
+                )
+            )
         await conn.run_sync(Base.metadata.create_all)
 
     sessionmaker = get_sessionmaker()
