@@ -416,7 +416,7 @@ class CvImprovementSession(Base):
     proposals: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     user_decisions: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     revised_resume_data: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    pdf_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    pdf_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
