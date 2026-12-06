@@ -21,15 +21,19 @@ from app.documents.cv_parser import parse_cv
 _ocr_model = None
 # PDFium (pypdfium2) is not thread-safe; serialize all C-extension calls across threads.
 _PDFIUM_LOCK = threading.Lock()
+# Serialize docTR lazy model loading and CPU inference to prevent 4x RAM spikes / double-loads.
+_OCR_LOCK = threading.Lock()
 
 
 def get_ocr_model():
-    """Lazy loader for docTR OCR model to avoid slow startup."""
+    """Thread-safe lazy loader for docTR OCR model to avoid slow startup and double-loading."""
     global _ocr_model
     if _ocr_model is None:
-        _ocr_model = ocr_predictor(
-            det_arch="db_resnet50", reco_arch="crnn_vgg16_bn", pretrained=True
-        )
+        with _OCR_LOCK:
+            if _ocr_model is None:
+                _ocr_model = ocr_predictor(
+                    det_arch="db_resnet50", reco_arch="crnn_vgg16_bn", pretrained=True
+                )
     return _ocr_model
 
 
@@ -93,9 +97,11 @@ def extract_cv(
     Returns (cv_dict, all_lines, page_count).
     """
     model = get_ocr_model()
-    doc = DocumentFile.from_pdf(file_input)
+    with _PDFIUM_LOCK:
+        doc = DocumentFile.from_pdf(file_input)
     page_count = len(doc)
-    result = model(doc)
+    with _OCR_LOCK:
+        result = model(doc)
 
     all_lines: list[str] = []
     for page in result.pages:
