@@ -1,5 +1,6 @@
 """Bounded, read-only semantic classification; application code owns dispatch."""
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal, Self
@@ -63,11 +64,15 @@ Do not require specific activation words. Understand the user's purpose.
 
 uc5: The user describes an idea for a project they want built, wants to collect,
 clarify or change its requirements, define its scope/features/budget/timeline,
-or review a Project Draft. A new app for reviewing CVs is still uc5.
+or review a Project Draft. A new app for reviewing CVs is still uc5. Do NOT choose
+uc5 when a recruiter/employer asks to evaluate, screen, or rank applicants,
+candidates, bids, or CVs for an already posted job or project.
 uc2_cv: The user wants to review, compare to a supplied job description, rewrite
 or improve their CV/resume, including descriptions of projects listed in their CV.
-general: Greetings, explanations, coding questions, career/learning advice and
-searching existing jobs/projects (including finding jobs for a CV, handled by UC4).
+general: Greetings, explanations, coding questions, career/learning advice,
+searching existing jobs/projects (including finding jobs for a CV, handled by UC4),
+and evaluating, screening, or ranking applicants/candidates/bids/CVs for posted
+jobs or projects (handled by UC3 via rank_applicants_for_job).
 ambiguous: There isn't enough evidence to choose a purpose, or the request mixes
 different purposes without a clear primary task. Ask ONE short question in the
 user's language to distinguish their goals. Do not assume every mention of a
@@ -92,6 +97,23 @@ intent_agent = Agent(
     output_type=IntentDecision,
     retries=1,
 )
+
+
+_UC3_RANKING_RE = re.compile(
+    r"(?:"
+    r"\brank_applicants_for_job\b"
+    r"|(?:đánh\s+giá|xếp\s+hạng|chấm\s+điểm|sàng\s+lọc|lọc|so\s+sánh)"
+    r"(?:\s+\S+){0,5}\s+(?:ứng\s+viên|hồ\s+sơ\s+ứng\s+tuyển|applicants?|candidates?|bids?)"
+    r"|(?:rank|evaluate|screen|score|shortlist|compare)"
+    r"(?:\s+\S+){0,5}\s+(?:applicants?|candidates?|bids?)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_applicant_ranking_request(message: str) -> bool:
+    """Return True when the user explicitly requests UC3 applicant ranking/evaluation."""
+    return bool(message and _UC3_RANKING_RE.search(message))
 
 
 async def classify_intent(

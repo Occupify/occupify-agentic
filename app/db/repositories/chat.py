@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import desc, func, or_, select, update
+from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ChatReplayConflict
@@ -218,54 +219,64 @@ class ChatRepository:
         asst_message_id: str | None = None,
         request_identity: dict[str, Any] | None = None,
     ) -> tuple[ChatMessage, ChatMessage]:
-        now = datetime.now(UTC)
-        sess = await self.session.get(ChatSession, session_id)
-        next_seq = (sess.message_count if sess else 0) + 1
+        if not self.session.is_active:
+            await self.session.rollback()
 
-        # 1. User message
-        user_msg = ChatMessage(
-            id=str(uuid.uuid4()),
-            session_id=session_id,
-            user_id=user_id,
-            seq=next_seq,
-            role="user",
-            status="complete",
-            display_text=user_display_text,
-            attachments=attachments or [],
-            model_messages=user_model_messages,
-            client_message_id=client_message_id,
-            request_identity=request_identity,
-            run_id=run_id,
-            tokens_in=0,
-            tokens_out=0,
-            created_at=now,
-        )
-        self.session.add(user_msg)
+        async def _persist() -> tuple[ChatMessage, ChatMessage]:
+            now = datetime.now(UTC)
+            sess = await self.session.get(ChatSession, session_id)
+            next_seq = (sess.message_count if sess else 0) + 1
 
-        # 2. Assistant message
-        asst_msg = ChatMessage(
-            id=asst_message_id or str(uuid.uuid4()),
-            session_id=session_id,
-            user_id=user_id,
-            seq=next_seq + 1,
-            role="assistant",
-            status=status,
-            display_text=assistant_display_text,
-            attachments=[],
-            model_messages=assistant_model_messages,
-            run_id=run_id,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            created_at=now,
-        )
-        self.session.add(asst_msg)
+            # 1. User message
+            user_msg = ChatMessage(
+                id=str(uuid.uuid4()),
+                session_id=session_id,
+                user_id=user_id,
+                seq=next_seq,
+                role="user",
+                status="complete",
+                display_text=user_display_text,
+                attachments=attachments or [],
+                model_messages=user_model_messages,
+                client_message_id=client_message_id,
+                request_identity=request_identity,
+                run_id=run_id,
+                tokens_in=0,
+                tokens_out=0,
+                created_at=now,
+            )
+            self.session.add(user_msg)
 
-        if sess:
-            sess.message_count = next_seq + 1
-            sess.updated_at = now
-            sess.busy_since = None
+            # 2. Assistant message
+            asst_msg = ChatMessage(
+                id=asst_message_id or str(uuid.uuid4()),
+                session_id=session_id,
+                user_id=user_id,
+                seq=next_seq + 1,
+                role="assistant",
+                status=status,
+                display_text=assistant_display_text,
+                attachments=[],
+                model_messages=assistant_model_messages,
+                run_id=run_id,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                created_at=now,
+            )
+            self.session.add(asst_msg)
 
-        await self.session.commit()
-        await self.session.refresh(user_msg)
-        await self.session.refresh(asst_msg)
-        return user_msg, asst_msg
+            if sess:
+                sess.message_count = next_seq + 1
+                sess.updated_at = now
+                sess.busy_since = None
+
+            await self.session.commit()
+            await self.session.refresh(user_msg)
+            await self.session.refresh(asst_msg)
+            return user_msg, asst_msg
+
+        try:
+            return await _persist()
+        except PendingRollbackError:
+            await self.session.rollback()
+            return await _persist()
