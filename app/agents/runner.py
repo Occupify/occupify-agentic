@@ -37,7 +37,13 @@ from app.core.errors import (
     ContentFilteredError,
     LlmUnavailableError,
 )
-from app.core.log_sanitize import sanitize_text, sanitize_tool_args, sanitize_tool_output
+from app.core.log_sanitize import (
+    sanitize_payload_preview,
+    sanitize_text,
+    sanitize_tool_args,
+    sanitize_tool_output,
+    should_include_dev_payloads,
+)
 from app.core.logging import _context, bind_context, get_current_context, log_step
 from app.core.pricing import calculate_token_cost
 from app.db.repositories.runs import RunRepository
@@ -514,6 +520,196 @@ async def _finish_run_failed(
         )
 
 
+def _inspect_agent_capabilities(agent: Agent, deps: AgentDeps) -> tuple[list[str], str]:
+    raw_tools = getattr(getattr(agent, "_function_toolset", None), "tools", {}) or {}
+    has_cv = bool(getattr(deps, "turn_documents", None))
+    has_memo = getattr(deps, "job_match_memo", None) is not None
+    available_tools: list[str] = []
+    for name in raw_tools.keys():
+        t_name = str(name)
+        if has_cv and t_name in ("search_filter_projects", "invoke_subagent"):
+            continue
+        if has_memo and t_name in ("match_jobs_for_cv", "rank_applicants_for_job"):
+            continue
+        available_tools.append(t_name)
+
+    output_type = getattr(agent, "output_type", None)
+    if isinstance(output_type, type) and output_type.__name__ != "str":
+        output_schema = output_type.__name__
+    else:
+        output_schema = "text"
+    return available_tools, output_schema
+
+
+def _build_llm_request_meta(
+    agent: Agent,
+    deps: AgentDeps,
+    prompt: str,
+    use_case: str,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Build safe structured metadata for llm.request and reusable context fields for llm.response."""
+    cur_ctx = get_current_context()
+    effective_role = cur_ctx.get("agent_role") or getattr(deps, "agent_role", "primary")
+    skill_name = cur_ctx.get("skill_name")
+    if not skill_name and effective_role == "primary" and use_case == "chat":
+        skill_name = "chat-primary"
+    target_label = cur_ctx.get("target_label")
+    input_summary = cur_ctx.get("input_summary")
+
+    available_tools, output_schema = _inspect_agent_capabilities(agent, deps)
+    req_meta: dict[str, Any] = {
+        "actor": "LLM",
+        "output_schema": output_schema,
+        "prompt_chars": len(prompt),
+    }
+    if skill_name:
+        req_meta["skill_name"] = skill_name
+    if target_label:
+        req_meta["target_label"] = target_label
+    if available_tools:
+        req_meta["available_tools"] = available_tools
+    if input_summary is not None:
+        req_meta["input_summary"] = input_summary
+
+    suppressed = use_case in _SUPPRESSED_TOOL_LOG_USE_CASES
+    if not suppressed and should_include_dev_payloads():
+        req_meta["prompt_preview"] = sanitize_payload_preview(prompt, 1400)
+
+    resp_ctx: dict[str, Any] = {"actor": "LLM"}
+    if skill_name:
+        resp_ctx["skill_name"] = skill_name
+    if target_label:
+        resp_ctx["target_label"] = target_label
+    return req_meta, output_schema, resp_ctx
+
+
+def _summarize_structured_output(output_schema: str, output_obj: Any) -> dict[str, Any]:
+    if output_obj is None:
+        return {}
+    if hasattr(output_obj, "model_dump") and callable(output_obj.model_dump):
+        try:
+            data = output_obj.model_dump(mode="json")
+        except Exception:
+            return {"preview": sanitize_text(str(output_obj), 240)}
+    elif isinstance(output_obj, dict):
+        data = output_obj
+    else:
+        return {"preview": sanitize_text(str(output_obj), 240)}
+
+    if output_schema == "CandidateProfile":
+        raw_skills = data.get("skills") or []
+        skills_sample = [
+            sanitize_text(s.get("name", "") if isinstance(s, dict) else str(s), 40)
+            for s in raw_skills[:8]
+        ]
+        target_roles = [
+            sanitize_text(str(r), 60) for r in (data.get("target_roles") or [])[:5]
+        ]
+        return {
+            "status": data.get("status"),
+            "experience_level": data.get("experience_level"),
+            "skills_n": len(raw_skills),
+            "target_roles": target_roles,
+            "skills_sample": skills_sample,
+        }
+
+    if output_schema == "SkillMatchResult":
+        jv_map = data.get("job_verdicts") or {}
+        exact_n = 0
+        related_n = 0
+        missing_n = 0
+        matched_sample: list[str] = []
+        missing_sample: list[str] = []
+        if isinstance(jv_map, dict):
+            for verdicts in jv_map.values():
+                for v in verdicts or []:
+                    if not isinstance(v, dict):
+                        continue
+                    vt = str(v.get("verdict") or "").lower()
+                    j_skill = sanitize_text(str(v.get("job_skill") or ""), 40)
+                    if vt in ("exact", "equivalent"):
+                        exact_n += 1
+                        if j_skill and len(matched_sample) < 6 and j_skill not in matched_sample:
+                            matched_sample.append(j_skill)
+                    elif vt in ("related", "implied", "inferred"):
+                        related_n += 1
+                        if j_skill and len(matched_sample) < 6 and j_skill not in matched_sample:
+                            matched_sample.append(j_skill)
+                    else:
+                        missing_n += 1
+                        if j_skill and len(missing_sample) < 6 and j_skill not in missing_sample:
+                            missing_sample.append(j_skill)
+        return {
+            "exact_n": exact_n,
+            "related_n": related_n,
+            "missing_n": missing_n,
+            "matched_sample": matched_sample,
+            "missing_sample": missing_sample,
+        }
+
+    if output_schema == "ProjectAssessment":
+        jobs = data.get("jobs") or []
+        if not jobs and isinstance(data.get("job_assessments"), dict):
+            jobs = list(data["job_assessments"].values())
+        met_n = 0
+        missing_n = 0
+        unclear_n = 0
+        first_summary = ""
+        for idx, j in enumerate(jobs):
+            if not isinstance(j, dict):
+                continue
+            if idx == 0 and j.get("summary"):
+                first_summary = sanitize_text(str(j.get("summary")), 180)
+            for req in j.get("requirements") or []:
+                if not isinstance(req, dict):
+                    continue
+                st = str(req.get("status") or "").lower()
+                if st == "met":
+                    met_n += 1
+                elif st == "missing":
+                    missing_n += 1
+                else:
+                    unclear_n += 1
+        out: dict[str, Any] = {"met_n": met_n, "missing_n": missing_n, "unclear_n": unclear_n}
+        if first_summary:
+            out["summary"] = first_summary
+        return out
+
+    preview = sanitize_payload_preview(output_obj, 300)
+    return preview if isinstance(preview, dict) else {"value": preview}
+
+
+def _summarize_llm_response(
+    all_new: list[Any],
+    output_schema: str,
+    output_obj: Any,
+    output_tools: set[str],
+    final_text: str = "",
+) -> tuple[str, dict[str, Any]]:
+    called_tools: list[str] = []
+    preamble_text = ""
+    for msg in all_new or ():
+        for part in getattr(msg, "parts", None) or ():
+            if isinstance(part, ToolCallPart) and not _is_output_tool(part.tool_name, output_tools):
+                called_tools.append(str(part.tool_name))
+            elif isinstance(part, TextPart) and part.content and not preamble_text:
+                preamble_text = str(part.content)
+
+    if called_tools:
+        summary: dict[str, Any] = {"called_tools": called_tools}
+        if preamble_text:
+            summary["preamble"] = sanitize_text(preamble_text, 140)
+        return "call_tool: " + ", ".join(called_tools), summary
+
+    if output_schema != "text":
+        return f"structured_output: {output_schema}", _summarize_structured_output(
+            output_schema, output_obj
+        )
+
+    text_len = len(final_text or preamble_text)
+    return "final_reply", {"reply_chars": text_len}
+
+
 async def run_agent(
     agent: Agent,
     prompt: str,
@@ -540,12 +736,15 @@ async def run_agent(
             redact_errors=redact_errors,
         )
         last_usage = None
+        output_tools = _get_output_tool_names(agent)
+        req_meta, output_schema, resp_ctx = _build_llm_request_meta(agent, deps, prompt, use_case)
         with capture_run_messages() as captured_messages:
             try:
                 ctx.record_step(
                     "llm.request",
                     model=ctx.model_name,
                     message_count=len(ctx.validated_history) + 1,
+                    **req_meta,
                 )
                 res = await agent.run(
                     prompt,
@@ -563,15 +762,28 @@ async def run_agent(
                     _emit_tools_from_messages(
                         ctx,
                         all_new,
-                        _get_output_tool_names(agent),
+                        output_tools,
                         {},
                         set(),
                         set(),
                     )
 
-                usage_result = last_usage
-                u = _extract_usage_fields(usage_result, ctx.model_name)
-                ctx.record_step("llm.response", **u)
+                per_call_usage = (
+                    (_extract_usage_from_messages(all_new) if usage is not None else None)
+                    or last_usage
+                )
+                u = _extract_usage_fields(per_call_usage, ctx.model_name)
+                resp_extra: dict[str, Any] = dict(resp_ctx)
+                if use_case not in _SUPPRESSED_TOOL_LOG_USE_CASES:
+                    final_txt = res.output if isinstance(res.output, str) else ""
+                    decision, output_summary = _summarize_llm_response(
+                        all_new, output_schema, res.output, output_tools, final_text=final_txt
+                    )
+                    resp_extra["decision"] = decision
+                    resp_extra["output_summary"] = output_summary
+                    if should_include_dev_payloads():
+                        resp_extra["output_preview"] = sanitize_payload_preview(res.output, 1200)
+                ctx.record_step("llm.response", **u, **resp_extra)
 
                 user_msgs = all_new[:1] if all_new else []
                 asst_msgs = all_new[1:] if len(all_new) > 1 else []
@@ -587,7 +799,7 @@ async def run_agent(
                     else []
                 )
 
-                duration_ms, u = await _finish_run_success(deps, ctx, usage_result)
+                duration_ms, u = await _finish_run_success(deps, ctx, per_call_usage)
 
                 return AgentRunOutput(
                     output=res.output,
@@ -603,7 +815,11 @@ async def run_agent(
                 )
 
             except Exception as exc:
-                usage_to_log = last_usage or _extract_usage_from_messages(captured_messages)
+                usage_to_log = (
+                    (_extract_usage_from_messages(captured_messages) if usage is not None else None)
+                    or last_usage
+                    or _extract_usage_from_messages(captured_messages)
+                )
                 await _finish_run_failed(
                     deps, ctx, exc, usage=usage_to_log, redact_errors=redact_errors
                 )
@@ -639,12 +855,14 @@ async def stream_agent(
         ctx = await _setup_run(deps, use_case, prompt, history)
         yield AgentStreamMeta(run_id=ctx.run_id, model=ctx.model_name, trace_id=ctx.trace_id)
         last_usage = None
+        req_meta, output_schema, resp_ctx = _build_llm_request_meta(agent, deps, prompt, use_case)
         with capture_run_messages() as captured_messages:
             try:
                 ctx.record_step(
                     "llm.request",
                     model=ctx.model_name,
                     message_count=len(ctx.validated_history) + 1,
+                    **req_meta,
                 )
                 full_output_chunks: list[str] = []
 
@@ -716,7 +934,19 @@ async def stream_agent(
 
                     usage = last_usage
                     u = _extract_usage_fields(usage, ctx.model_name)
-                    ctx.record_step("llm.response", **u)
+                    final_text = "".join(full_output_chunks)
+                    resp_extra: dict[str, Any] = dict(resp_ctx)
+                    if should_log_tools:
+                        decision, output_summary = _summarize_llm_response(
+                            all_new, output_schema, final_text, output_tools, final_text=final_text
+                        )
+                        resp_extra["decision"] = decision
+                        resp_extra["output_summary"] = output_summary
+                        if should_include_dev_payloads():
+                            resp_extra["output_preview"] = sanitize_payload_preview(
+                                final_text, 1200
+                            )
+                    ctx.record_step("llm.response", **u, **resp_extra)
 
                     user_msgs = all_new[:1] if all_new else []
                     asst_msgs = all_new[1:] if len(all_new) > 1 else []

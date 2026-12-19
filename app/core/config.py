@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "production"
     APP_PORT: int = 8186
     LOG_LEVEL: str = "INFO"
+    DEV_LOG_INCLUDE_PAYLOADS: bool = False
 
     # GLM (z.ai)
     ZAI_API_KEY: str = ""

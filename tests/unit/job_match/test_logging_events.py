@@ -344,3 +344,158 @@ async def test_runner_logs_real_tools_skips_final_result_and_suppresses_uc5(
     assert not any(
         r.get("event") in ("agent.tool_call", "agent.tool_result") for r in log_capture.records
     )
+
+
+@pytest.mark.asyncio
+async def test_per_call_token_logging_with_shared_budget_usage(mock_user, log_capture):
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.usage import RequestUsage, RunUsage
+
+    from app.agents.deps import AgentDeps
+    from app.agents.runner import run_agent
+
+    def model_fn(_messages, _info: AgentInfo):
+        return ModelResponse(
+            parts=[TextPart("ok")],
+            usage=RequestUsage(input_tokens=120, output_tokens=30),
+        )
+
+    agent = Agent(FunctionModel(model_fn))
+    deps = AgentDeps(user=mock_user, session_id="shared-usage-sess", agent_role="skill_match")
+    shared_usage = RunUsage()
+
+    await run_agent(agent, "call 1", deps=deps, use_case="job_match", usage=shared_usage)
+    await run_agent(agent, "call 2", deps=deps, use_case="job_match", usage=shared_usage)
+    await run_agent(agent, "call 3", deps=deps, use_case="job_match", usage=shared_usage)
+
+    # Shared RunUsage still accumulates for RunBudget
+    assert shared_usage.input_tokens == 360
+    assert shared_usage.output_tokens == 90
+
+    # Each llm.response and run.end logs ONLY that call's tokens (not cumulative 360/90)
+    resp_events = [r for r in log_capture.records if r.get("event") == "llm.response"]
+    end_events = [r for r in log_capture.records if r.get("event") == "run.end"]
+    assert len(resp_events) == 3
+    assert len(end_events) == 3
+    for ev in resp_events + end_events:
+        assert ev["tokens_in"] == 120
+        assert ev["tokens_out"] == 30
+
+
+@pytest.mark.asyncio
+async def test_pipeline_emits_phase3_decision_io_events_without_pii(mock_user, log_capture, monkeypatch):
+    class FakeReranker:
+        def score_batch(self, pairs):
+            return [0.85 if i == 0 else 0.25 for i in range(len(pairs))]
+
+    monkeypatch.setattr("app.features.job_match.pipeline.get_reranker", lambda: FakeReranker())
+
+    pdf_bytes = Path("evals/uc4/personas/cv-b.pdf").read_bytes()
+    state = RunState(run_id="run-test-phase3")
+
+    await run_pipeline(
+        state=state,
+        pdf_bytes=pdf_bytes,
+        user=mock_user,
+        core_rpc=MockCoreRpc(),
+        options=PipelineOptions(rerank=True),
+    )
+
+    by_event: dict[str, list[dict]] = {}
+    for rec in log_capture.records:
+        ev = rec.get("event")
+        if ev:
+            by_event.setdefault(ev, []).append(rec)
+
+    assert "job_match.cv_gated" in by_event
+    gated = by_event["job_match.cv_gated"][-1]
+    assert gated["actor"] == "PRIVACY_GATE"
+    assert isinstance(gated["removed_pii"], dict)
+    assert gated["cv_chars"] > 0
+
+    assert "job_match.precheck_passed" in by_event
+    precheck = by_event["job_match.precheck_passed"][-1]
+    assert precheck["actor"] == "CODE_GATE"
+    assert isinstance(precheck["matched_sections"], list) and precheck["matched_sections"]
+
+    assert "job_match.rerank_started" in by_event
+    assert "job_match.rerank_completed" in by_event
+    rr_done = by_event["job_match.rerank_completed"][-1]
+    assert rr_done["actor"] == "LOCAL_ML"
+    assert rr_done["pairs_n"] >= 1
+    assert isinstance(rr_done["ms"], int)
+    assert isinstance(rr_done["top_rerank"], list)
+
+    assert "job_match.skill_match_summary" in by_event
+    sm_sum = by_event["job_match.skill_match_summary"][-1]
+    assert sm_sum["actor"] == "LLM"
+    assert sm_sum["projects_n"] >= 1
+    assert isinstance(sm_sum["project_results"], list)
+
+    if "job_match.scored" in by_event:
+        sc = by_event["job_match.scored"][-1]
+        assert sc["actor"] == "CODE_GATE"
+        assert "formula" in sc
+        assert any("formula_detail" in j for j in sc["ranked_jobs"])
+
+    assert "job_match.stage_skipped" in by_event
+    skip = by_event["job_match.stage_skipped"][-1]
+    assert skip["skipped_stage"] == "s7_search_agent"
+    assert skip["why"]
+
+    # Ensure no PII and no prompt_preview in APP_ENV=test
+    for rec in log_capture.records:
+        rec_str = json.dumps(rec, ensure_ascii=False)
+        assert "prompt_preview" not in rec
+        assert "output_preview" not in rec
+        assert "sentinel.candidate@example.com" not in rec_str
+        assert "0912 000 111" not in rec_str
+        assert "Nguyễn Văn Testcase" not in rec_str
+
+
+@pytest.mark.asyncio
+async def test_dev_log_include_payloads_gated_by_local_env(mock_user, log_capture, monkeypatch):
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.agents.deps import AgentDeps
+    from app.agents.runner import run_agent
+    from app.core.config import get_settings
+
+    agent = Agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("Reply ok")])))
+    deps = AgentDeps(user=mock_user, session_id="preview-gate-sess")
+
+    # 1. local + DEV_LOG_INCLUDE_PAYLOADS=True -> prompt_preview & output_preview included & PII masked
+    monkeypatch.setenv("APP_ENV", "local")
+    monkeypatch.setenv("DEV_LOG_INCLUDE_PAYLOADS", "true")
+    get_settings.cache_clear()
+    try:
+        log_capture.records.clear()
+        await run_agent(
+            agent,
+            "Contact me at hidden.user@example.com or 0912345678",
+            deps=deps,
+            use_case="job_match",
+        )
+        req = next(r for r in log_capture.records if r.get("event") == "llm.request")
+        resp = next(r for r in log_capture.records if r.get("event") == "llm.response")
+        assert "prompt_preview" in req
+        assert "hidden.user@example.com" not in req["prompt_preview"]
+        assert "0912345678" not in req["prompt_preview"]
+        assert resp.get("output_preview") == "Reply ok"
+
+        # 2. local + DEV_LOG_INCLUDE_PAYLOADS=False -> omitted
+        monkeypatch.setenv("DEV_LOG_INCLUDE_PAYLOADS", "false")
+        get_settings.cache_clear()
+        log_capture.records.clear()
+        await run_agent(agent, "hello", deps=deps, use_case="job_match")
+        req2 = next(r for r in log_capture.records if r.get("event") == "llm.request")
+        resp2 = next(r for r in log_capture.records if r.get("event") == "llm.response")
+        assert "prompt_preview" not in req2
+        assert "output_preview" not in resp2
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()

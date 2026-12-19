@@ -628,3 +628,43 @@ def test_render_job_match_markdown_does_not_leak_required_skills_when_matched_em
     assert "Java, Spring Boot" not in md
     assert "- **Kỹ năng phù hợp:** Đang cập nhật" in md
     assert "PowerBI" not in md
+
+
+@pytest.mark.asyncio
+async def test_match_jobs_wires_pg_job_index_when_db_present(test_db):
+    from app.features.job_match.index.store import PgJobIndex
+
+    user = CurrentUser(user_id="u-pg-wire", role="ROLE_USER")
+    cv = CvText(
+        text="CV Candidate\n## Experience\nPython Backend Engineer with FastAPI and Docker.\n## Skills\nPython, FastAPI",
+        removed={},
+    )
+    sha = "sha-pg-wire"
+    await cache_cv_text(sha, cv)
+
+    captured_stores: list = []
+
+    async def fake_pipeline(*args, **kwargs):
+        captured_stores.append(kwargs.get("store"))
+        return RunResult(
+            status=RunStatus.SUCCEEDED,
+            outcome=RunOutcome.NO_MATCH,
+            items=[],
+        )
+
+    with (
+        patch("app.features.job_match.chat_tool.models_loaded", return_value=True),
+        patch("app.features.job_match.chat_tool.index_state", return_value="ok"),
+        patch("app.features.job_match.chat_tool.run_pipeline", side_effect=fake_pipeline),
+    ):
+        ctx_with_db = MagicMock()
+        ctx_with_db.deps = AgentDeps(user=user, db=test_db, turn_documents=[sha])
+        await match_jobs_for_cv(ctx_with_db)
+
+        ctx_no_db = MagicMock()
+        ctx_no_db.deps = AgentDeps(user=user, db=None, turn_documents=[sha])
+        await match_jobs_for_cv(ctx_no_db)
+
+    assert len(captured_stores) == 2
+    assert isinstance(captured_stores[0], PgJobIndex)
+    assert captured_stores[1] is None

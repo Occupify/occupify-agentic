@@ -11,6 +11,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
+from app.core.config import get_settings
 from app.privacy.detectors import remove_patterns
 
 _UUID_RE = re.compile(
@@ -323,3 +324,88 @@ def sanitize_tool_output(tool_name: str, content: Any) -> Any:
 
     text = str(raw)
     return {"preview": sanitize_text(text, 280), "chars": len(text)}
+
+
+def should_include_dev_payloads() -> bool:
+    """Return True only in local dev when payload preview logging is explicitly enabled."""
+    s = get_settings()
+    return s.APP_ENV == "local" and bool(s.DEV_LOG_INCLUDE_PAYLOADS)
+
+
+def _strip_employer_and_sanitize(
+    val: Any,
+    *,
+    depth: int = 0,
+    max_str: int = 300,
+    max_list: int = 15,
+) -> Any:
+    if val is None or isinstance(val, (bool, int)):
+        return val
+    if isinstance(val, float):
+        return round(val, 4)
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, str):
+        return sanitize_text(val, max_len=max_str)
+    if isinstance(val, (bytes, bytearray)):
+        return f"[redacted bytes len={len(val)}]"
+    if hasattr(val, "model_dump") and callable(val.model_dump):
+        try:
+            val = val.model_dump(mode="json")
+        except Exception:
+            return sanitize_text(str(val), max_len=max_str)
+    elif hasattr(val, "value") and isinstance(getattr(val, "value"), (str, int, float)):
+        return _strip_employer_and_sanitize(
+            val.value, depth=depth, max_str=max_str, max_list=max_list
+        )
+
+    if depth >= 4:
+        return sanitize_text(str(val), max_len=max_str)
+
+    if isinstance(val, (list, tuple, set)):
+        seq = list(val)
+        return [
+            _strip_employer_and_sanitize(item, depth=depth + 1, max_str=max_str, max_list=max_list)
+            for item in seq[:max_list]
+        ]
+
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(val.items()):
+            if idx >= _MAX_DICT_KEYS:
+                break
+            ks = str(k)
+            if _is_forbidden_key(ks):
+                continue
+            out[ks] = _strip_employer_and_sanitize(
+                v, depth=depth + 1, max_str=max_str, max_list=max_list
+            )
+        return out
+
+    return sanitize_text(str(val), max_len=max_str)
+
+
+def sanitize_payload_preview(val: Any, max_len: int = 1200) -> Any:
+    """Sanitize LLM prompt or output payloads for local-only dev log inspection."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        cleaned, _ = remove_patterns(val)
+        lines = [
+            line
+            for line in cleaned.splitlines()
+            if not line.strip().startswith(("<CV_DATA_", "</CV_DATA_", "<BOUNDARY_", "</BOUNDARY_"))
+        ]
+        result = "\n".join(lines).strip()
+        if max_len > 0 and len(result) > max_len:
+            return result[: max(0, max_len - 1)] + "…"
+        return result
+    if hasattr(val, "model_dump") and callable(val.model_dump):
+        try:
+            dumped = val.model_dump(mode="json")
+        except Exception:
+            return sanitize_text(str(val), max_len=max_len)
+        return _strip_employer_and_sanitize(dumped, depth=0, max_str=300, max_list=15)
+    if isinstance(val, (dict, list, tuple, set)):
+        return _strip_employer_and_sanitize(val, depth=0, max_str=300, max_list=15)
+    return sanitize_text(str(val), max_len=max_len)

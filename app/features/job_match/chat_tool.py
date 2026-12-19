@@ -12,6 +12,7 @@ from app.core.logging import log_step
 from app.db.repositories.chat import ChatRepository
 from app.documents.cv_text import CvText, get_cv_text
 from app.features.job_match.index import index_state, models_loaded
+from app.features.job_match.index.store import PgJobIndex
 from app.features.job_match.pipeline import _is_cv_precheck, run_pipeline
 from app.features.job_match.ports import MatchCriteria, PipelineOptions, RunState
 from app.features.job_match.schemas import (
@@ -384,12 +385,14 @@ async def match_jobs_for_cv(
     )
     state = RunState()
 
+    store = PgJobIndex(ctx.deps.db) if ctx.deps.db is not None else None
     try:
         async with asyncio.timeout(settings.JOB_MATCH_TOOL_TIMEOUT_S):
             run_res = await run_pipeline(
                 state=state,
                 cv_text=cv_obj,
                 user=ctx.deps.user,
+                store=store,
                 criteria=criteria,
                 core_rpc=ctx.deps.rpc or get_core_rpc(),
                 options=PipelineOptions(),

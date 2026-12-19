@@ -250,3 +250,54 @@ test("safeEntry preserves Phase 2 structured fields while recursively stripping 
   assert.equal(entry.ranked_jobs[0].score, 78);
   assert.equal(entry.ranked_jobs[0].secret, undefined);
 });
+
+test("safeEntry preserves Phase 3 decision/IO fields while still blocking prompt and forbidden keys", () => {
+  const h = setup(); h.viewer.setSession("a");
+  h.sources[0].log({
+    ...event("a", 3),
+    event: "llm.request",
+    actor: "LLM",
+    why: "Invoke skill for project",
+    skill_name: "match-skills",
+    target_label: "Hospital Booking",
+    output_schema: "SkillMatchResult",
+    decision: "structured_output: SkillMatchResult",
+    cv_source: "pre_cleaned_attachment",
+    formula: "S = 0.60*r + 0.30*c + 0.10*e",
+    skipped_stage: "s7_search_agent",
+    cv_chars: 1850,
+    pairs_n: 25,
+    attachments_n: 1,
+    has_attachments: true,
+    llm_ok_n: 5,
+    fallback_n: 0,
+    matched_sections: ["experience", "skills"],
+    available_tools: ["match_jobs_for_cv"],
+    removed_pii: { email: 1, phone: 1 },
+    input_summary: { project_title: "Hospital Booking", token: "LEAK_TOK" },
+    output_summary: { exact_n: 3, prompt: "LEAK_PROMPT_INNER" },
+    top_rerank: [{ job_title: "Backend", r: 0.85 }],
+    project_results: [{ project_title: "Hospital Booking", coverage: 0.75 }],
+    assessments: [{ job_title: "Backend", mode: "llm", summary: "Good fit" }],
+    prompt: "SECRET_RAW_PROMPT",
+    prompt_preview: "Safe masked prompt preview",
+    output_preview: { status: "ok", employer: "LEAK_EMP" },
+  });
+  const entry = h.viewer.getEntries()[0];
+  assert.equal(entry.actor, "LLM");
+  assert.equal(entry.why, "Invoke skill for project");
+  assert.equal(entry.skill_name, "match-skills");
+  assert.equal(entry.target_label, "Hospital Booking");
+  assert.equal(entry.decision, "structured_output: SkillMatchResult");
+  assert.equal(entry.cv_chars, 1850);
+  assert.equal(entry.has_attachments, true);
+  assert.deepEqual(entry.matched_sections, ["experience", "skills"]);
+  assert.deepEqual(entry.available_tools, ["match_jobs_for_cv"]);
+  assert.deepEqual(entry.removed_pii, { email: 1, phone: 1 });
+  assert.equal(entry.input_summary.token, undefined);
+  assert.equal(entry.output_summary.prompt, undefined);
+  assert.equal(entry.prompt, undefined);
+  assert.equal(entry.prompt_preview, "Safe masked prompt preview");
+  assert.equal(entry.output_preview.status, "ok");
+  assert.equal(entry.output_preview.employer, undefined);
+});

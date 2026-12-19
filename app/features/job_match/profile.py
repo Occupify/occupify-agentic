@@ -9,7 +9,7 @@ from app.agents import subagent
 from app.agents.budget import RunBudget
 from app.agents.deps import AgentDeps
 from app.agents.runner import run_agent
-from app.core.logging import get_current_context
+from app.core.logging import get_current_context, log_context, log_step
 from app.core.security import CurrentUser
 from app.features.job_match.ports import PipelineOptions
 from app.features.job_match.schemas import JobMatchWarning, RunOutcome
@@ -182,17 +182,22 @@ async def extract_profile(
     profile = None
 
     try:
-        res = await run_agent(
-            agent=agent,
-            prompt=wrapped_prompt,
-            deps=effective_deps,
-            use_case="job_match",
-            usage=budget.usage,
-            usage_limits=limits,
-            agent_role="profile",
-            parent_run_id=parent_run_id,
-            redact_errors=True,
-        )
+        with log_context(
+            skill_name="extract-candidate-profile",
+            target_label="Candidate CV",
+            input_summary={"cv_chars": len(cleaned_cv), "boundary_wrapped": True},
+        ):
+            res = await run_agent(
+                agent=agent,
+                prompt=wrapped_prompt,
+                deps=effective_deps,
+                use_case="job_match",
+                usage=budget.usage,
+                usage_limits=limits,
+                agent_role="profile",
+                parent_run_id=parent_run_id,
+                redact_errors=True,
+            )
         if isinstance(res.output, CandidateProfile):
             profile = res.output
         elif isinstance(res.output, dict):
@@ -204,6 +209,13 @@ async def extract_profile(
             "Profile extraction agent failed (%s: %s); applying rule-based fallback.",
             type(exc).__name__,
             exc,
+        )
+        log_step(
+            "job_match.fallback",
+            actor="CODE_GATE",
+            stage="s2_profile",
+            reason=type(exc).__name__,
+            why="LLM extraction failed → switched to deterministic regex skill extractor",
         )
         profile = _code_fallback_profile(cleaned_cv)
         warnings.append(

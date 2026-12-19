@@ -6,20 +6,20 @@
   "use strict";
   const LIMIT = 1000;
   // Intentionally no message/exception/arguments/prompt/headers/env/user_id/raw output.
-  const STRINGS = ["ts", "event", "level", "session_id", "run_id", "correlation_id", "trace_id", "parent_run_id", "use_case", "agent_role", "stage", "prev_stage", "last_stage", "tool", "status", "reason", "source", "mode", "operation", "error_type", "error_code", "tool_name", "tool_call_id", "trace_event", "trace_status", "capture_status", "model", "lang", "target_agent", "stop_reason", "outcome", "project_id", "routing_key", "role", "target_name", "q0", "lexical", "retrieval_mode", "experience_level"];
-  const NUMBERS = ["tokens_in", "tokens_out", "tokens_reasoning", "tokens_total", "requests", "request_limit", "latency_ms", "ms", "prev_ms", "result_count", "result_bytes", "cost_usd", "cost_vnd", "steps", "prompt_chars", "revision_before", "revision_after", "committed_revision", "change_count", "issue_count", "messages", "status_code", "trace_seq", "ranked_n", "rejected_hallucinations", "skills_n", "roles_n", "projects_n", "classified_n", "filtered_n", "explained_n", "jobs_n", "queries_n", "dense_queries_n", "dense_hits_n", "lex_hits_n", "pool_projects_n", "pool_jobs_n", "evaluated_jobs_n", "fitting_projects_n", "checked_n", "open_n"];
-  const BOOLEANS = ["reranker_available", "ok", "exhausted"];
-  const STRING_ARRAYS = ["targets", "arg_keys", "queries", "skills", "target_roles", "role_titles", "rpc_keywords", "open_projects", "dropped_projects"];
-  const STRUCTURED_KEYS = ["tool_args", "tool_output", "rpc_args", "result_preview", "criteria", "candidates", "ranked_jobs"];
+  const STRINGS = ["ts", "event", "level", "session_id", "run_id", "correlation_id", "trace_id", "parent_run_id", "use_case", "agent_role", "stage", "prev_stage", "last_stage", "tool", "status", "reason", "source", "mode", "operation", "error_type", "error_code", "tool_name", "tool_call_id", "trace_event", "trace_status", "capture_status", "model", "lang", "target_agent", "stop_reason", "outcome", "project_id", "routing_key", "role", "target_name", "q0", "lexical", "retrieval_mode", "experience_level", "actor", "why", "decision", "skill_name", "target_label", "output_schema", "cv_source", "formula", "skipped_stage", "prompt_preview"];
+  const NUMBERS = ["tokens_in", "tokens_out", "tokens_reasoning", "tokens_total", "requests", "request_limit", "latency_ms", "ms", "prev_ms", "result_count", "result_bytes", "cost_usd", "cost_vnd", "steps", "prompt_chars", "revision_before", "revision_after", "committed_revision", "change_count", "issue_count", "messages", "status_code", "trace_seq", "ranked_n", "rejected_hallucinations", "skills_n", "roles_n", "projects_n", "classified_n", "filtered_n", "explained_n", "jobs_n", "queries_n", "dense_queries_n", "dense_hits_n", "lex_hits_n", "pool_projects_n", "pool_jobs_n", "evaluated_jobs_n", "fitting_projects_n", "checked_n", "open_n", "cv_chars", "pairs_n", "attachments_n", "llm_ok_n", "fallback_n"];
+  const BOOLEANS = ["reranker_available", "ok", "exhausted", "has_attachments"];
+  const STRING_ARRAYS = ["targets", "arg_keys", "queries", "skills", "target_roles", "role_titles", "rpc_keywords", "open_projects", "dropped_projects", "matched_sections", "available_tools"];
+  const STRUCTURED_KEYS = ["tool_args", "tool_output", "rpc_args", "result_preview", "criteria", "candidates", "ranked_jobs", "removed_pii", "input_summary", "output_summary", "top_rerank", "project_results", "assessments", "output_preview"];
   const FORBIDDEN_STRUCTURED_KEY = /^(authorization|api_?key|token|secret|password|prompt|message|exception|user_?id|employer|cv_?text|raw_?text|cleaned_?text|jd_?text|fact)$/i;
-  function sanitizeStructured(val, depth = 0) {
+  function sanitizeStructured(val, depth = 0, maxStr = 300) {
     if (val === null || val === undefined) return val;
     if (typeof val === "boolean") return val;
     if (typeof val === "number") return Number.isFinite(val) ? val : undefined;
-    if (typeof val === "string") return val.length > 300 ? val.slice(0, 299) + "…" : val;
+    if (typeof val === "string") return val.length > maxStr ? val.slice(0, maxStr - 1) + "…" : val;
     if (depth >= 4) return "[truncated]";
     if (Array.isArray(val)) {
-      return val.slice(0, 15).map(item => sanitizeStructured(item, depth + 1)).filter(v => v !== undefined);
+      return val.slice(0, 15).map(item => sanitizeStructured(item, depth + 1, maxStr)).filter(v => v !== undefined);
     }
     if (typeof val === "object") {
       const out = {};
@@ -27,7 +27,7 @@
       for (const [k, v] of Object.entries(val)) {
         if (count >= 16) break;
         if (FORBIDDEN_STRUCTURED_KEY.test(k)) continue;
-        const cleaned = sanitizeStructured(v, depth + 1);
+        const cleaned = sanitizeStructured(v, depth + 1, maxStr);
         if (cleaned !== undefined) { out[k] = cleaned; count++; }
       }
       return out;
@@ -45,8 +45,13 @@
       }
     }
     for (const key of STRUCTURED_KEYS) {
-      if (raw[key] !== undefined && raw[key] !== null && typeof raw[key] === "object") {
-        entry[key] = sanitizeStructured(raw[key], 0);
+      const maxStr = key === "output_preview" ? 1500 : 300;
+      if (raw[key] !== undefined && raw[key] !== null) {
+        if (typeof raw[key] === "object") {
+          entry[key] = sanitizeStructured(raw[key], 0, maxStr);
+        } else if (key === "output_preview" && typeof raw[key] === "string") {
+          entry[key] = sanitizeStructured(raw[key], 0, maxStr);
+        }
       }
     }
     return entry;

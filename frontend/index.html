@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>Occupify AI Agent Console</title>
-  <link rel="stylesheet" href="/ui/styles.css?v=20261129ui1">
+  <link rel="stylesheet" href="/ui/styles.css?v=20261219ui3">
 </head>
 <body>
   <!-- Fixed Header -->
@@ -178,7 +178,17 @@
 
       <!-- High-Signal Activity Trace Feed -->
       <div id="trace-view" class="trace-container" role="region" aria-label="Log tiến trình của phiên" tabindex="0">
-        <div id="trace-feed" class="trace-feed">
+        <div id="pipeline-stepper" class="pipeline-stepper" style="display: none;"></div>
+        <div id="trace-toolbar" class="trace-toolbar">
+          <span class="trace-legend">
+            <span class="actor-pill actor-llm">🤖 LLM</span>
+            <span class="actor-pill actor-ml">🧠 Local ML</span>
+            <span class="actor-pill actor-code">⚙️ Code Gate</span>
+            <span class="actor-pill actor-privacy">🛡️ Privacy</span>
+          </span>
+          <button type="button" id="toggle-subruns-btn" class="btn btn-xs btn-outline">Hiện từng LLM call con</button>
+        </div>
+        <div id="trace-feed" class="trace-feed compact-subruns">
           <div class="trace-empty">No activity recorded yet</div>
         </div>
       </div>
@@ -194,7 +204,7 @@
     </aside>
   </div>
 
-  <script src="/ui/session-logs.js?v=20261129ui1"></script>
-  <script src="/ui/app.js?v=20261203ui1"></script>
+  <script src="/ui/session-logs.js?v=20261219ui3"></script>
+  <script src="/ui/app.js?v=20261219ui3"></script>
 </body>
 </html>

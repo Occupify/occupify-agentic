@@ -37,6 +37,8 @@
   const logPanelEl = document.getElementById("log-panel");
   const traceViewEl = document.getElementById("trace-view");
   const traceFeedEl = document.getElementById("trace-feed");
+  const pipelineStepperEl = document.getElementById("pipeline-stepper");
+  const toggleSubrunsBtn = document.getElementById("toggle-subruns-btn");
   const logStatusEl = document.getElementById("log-status");
   const logWatchInput = document.getElementById("log-watch-input");
   const logPauseBtn = document.getElementById("log-pause-btn");
@@ -245,6 +247,127 @@
       .replace(/'/g, "&#039;");
   }
 
+  function appendInlineMarkdown(parent, raw) {
+    if (!raw) return;
+    // Tokenize **bold**, `code`, [label](url), *italic* using pure DOM nodes (no innerHTML / createTextNode).
+    const tokenRe = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|\[[^\]\n]+\]\((?:https?:\/\/|\/)[^)\s]+\)|\*[^*\n]+?\*)/g;
+    let lastIndex = 0;
+    let match;
+    let hasTokens = false;
+    while ((match = tokenRe.exec(raw)) !== null) {
+      hasTokens = true;
+      if (match.index > lastIndex) {
+        const plain = document.createElement("span");
+        plain.textContent = raw.slice(lastIndex, match.index);
+        parent.appendChild(plain);
+      }
+      const tok = match[0];
+      if (tok.startsWith("**") && tok.endsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = tok.slice(2, -2);
+        parent.appendChild(strong);
+      } else if (tok.startsWith("`") && tok.endsWith("`")) {
+        const code = document.createElement("code");
+        code.textContent = tok.slice(1, -1);
+        parent.appendChild(code);
+      } else if (tok.startsWith("[")) {
+        const mLink = tok.match(/^\[([^\]\n]+)\]\(((?:https?:\/\/|\/)[^)\s]+)\)$/);
+        if (mLink) {
+          const title = mLink[1];
+          const url = mLink[2];
+          const isDownload = url.includes("/ai/cv-improvement/download/") || url.endsWith(".pdf") || url.endsWith(".tex");
+          const a = document.createElement("a");
+          a.setAttribute("href", url);
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+          if (isDownload) {
+            a.className = "chat-download-btn";
+            a.setAttribute("download", "");
+            a.textContent = `📥 ${title}`;
+          } else {
+            a.className = "chat-inline-link";
+            a.textContent = title;
+          }
+          parent.appendChild(a);
+        } else {
+          const span = document.createElement("span");
+          span.textContent = tok;
+          parent.appendChild(span);
+        }
+      } else if (tok.startsWith("*") && tok.endsWith("*")) {
+        const em = document.createElement("em");
+        em.textContent = tok.slice(1, -1);
+        parent.appendChild(em);
+      }
+      lastIndex = tokenRe.lastIndex;
+    }
+    if (!hasTokens) {
+      parent.textContent = raw;
+    } else if (lastIndex < raw.length) {
+      const tail = document.createElement("span");
+      tail.textContent = raw.slice(lastIndex);
+      parent.appendChild(tail);
+    }
+  }
+
+  function renderMarkdownInto(container, text) {
+    if (!container) return;
+    container.textContent = "";
+    if (!text) return;
+    const lines = String(text).replace(/\r\n/g, "\n").split("\n");
+    let currentList = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        currentList = null;
+        continue;
+      }
+      const hMatch = trimmed.match(/^(#{2,4})\s+(.*)$/);
+      if (hMatch) {
+        currentList = null;
+        const level = hMatch[1].length;
+        const heading = document.createElement(`h${level}`);
+        heading.className = `md-h${level}`;
+        appendInlineMarkdown(heading, hMatch[2].trim());
+        container.appendChild(heading);
+        continue;
+      }
+      if (trimmed.startsWith("> ")) {
+        currentList = null;
+        const bq = document.createElement("blockquote");
+        bq.className = "md-blockquote";
+        appendInlineMarkdown(bq, trimmed.slice(2));
+        container.appendChild(bq);
+        continue;
+      }
+      if (/^[-*]\s+/.test(trimmed)) {
+        if (!currentList) {
+          currentList = document.createElement("ul");
+          currentList.className = "md-list";
+          container.appendChild(currentList);
+        }
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, trimmed.replace(/^[-*]\s+/, ""));
+        currentList.appendChild(li);
+        continue;
+      }
+      currentList = null;
+      const p = document.createElement("p");
+      p.className = "md-p";
+      appendInlineMarkdown(p, trimmed);
+      container.appendChild(p);
+    }
+  }
+
+  function truncateSessionTitle(raw, maxLen = 42) {
+    const clean = String(raw || "").trim();
+    if (clean.length <= maxLen) return clean;
+    const cut = clean.slice(0, maxLen);
+    const lastSpace = cut.lastIndexOf(" ");
+    const base = lastSpace >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastSpace) : cut;
+    return base.trim() + "…";
+  }
+
   function formatMessageText(str) {
     if (!str) return "";
     let escaped = escapeHtml(str);
@@ -287,7 +410,7 @@
     // Clean comment from displayed text
     if (bodyText) {
       const cleanText = rawText.replace(/<!-- CV_SUGGESTIONS_START[\s\S]*?CV_SUGGESTIONS_END -->/, "").trim();
-      bodyText.innerHTML = formatMessageText(cleanText);
+      renderMarkdownInto(bodyText, cleanText);
     }
 
     const container = document.createElement("div");
@@ -705,7 +828,9 @@
 
       const title = document.createElement("span");
       title.className = "session-title";
-      title.textContent = s.title || "Untitled Chat";
+      const fullTitle = s.title || "Untitled Chat";
+      title.textContent = truncateSessionTitle(fullTitle, 42);
+      title.setAttribute("title", fullTitle);
 
       const meta = document.createElement("span");
       meta.className = "session-meta";
@@ -740,7 +865,7 @@
     sessionNavigation++;
     const navigation = sessionNavigation, owner = getUserId();
     currentSessionId = sessionId;
-    currentChatTitleEl.textContent = title || "Conversation";
+    currentChatTitleEl.textContent = truncateSessionTitle(title || "Conversation", 64);
     resetTokenStats();
     refreshStateAndMemory(sessionId);
 
@@ -868,7 +993,7 @@
     const bodyText = document.createElement("div");
     bodyText.className = "message-body";
     if (role === "assistant") {
-      bodyText.innerHTML = formatMessageText(text);
+      renderMarkdownInto(bodyText, text);
     } else {
       bodyText.textContent = text;
     }
@@ -1046,6 +1171,23 @@
     const cursor = document.createElement("span");
     cursor.className = "typing-cursor";
     asstElements.bodyText.appendChild(cursor);
+    let stageBannerEl = null;
+    function updateStageBanner(stage, done = false) {
+      if (!stageBannerEl) {
+        stageBannerEl = document.createElement("div");
+        stageBannerEl.className = "stream-stage-banner";
+        asstElements.card.insertBefore(stageBannerEl, asstElements.bodyText);
+      }
+      if (done) {
+        stageBannerEl.classList.add("done");
+        stageBannerEl.textContent = "✓ Hoàn tất pipeline";
+      } else {
+        stageBannerEl.classList.remove("done");
+        const label = STAGE_LABELS[stage] || stage;
+        const icon = stage === "s5_rerank" ? "🧠" : (stage === "s2_profile" || stage === "s5b_skill_match" || stage === "s9_assessment" || stage === "s7_search_agent" ? "🤖" : "⚙️");
+        stageBannerEl.textContent = `${icon} Đang xử lý: ${stage} — ${label}…`;
+      }
+    }
 
     // Build FormData
     const formData = new FormData();
@@ -1128,11 +1270,19 @@
               if (meta.sessionId && !currentSessionId && requestOwner === getUserId() && requestNavigation === sessionNavigation) {
                 currentSessionId = meta.sessionId;
                 if (sessionLogs) sessionLogs.setSession(currentSessionId);
-                currentChatTitleEl.textContent = messageText.slice(0, 40);
+                currentChatTitleEl.textContent = truncateSessionTitle(messageText, 42);
                 loadSessions();
               }
               if (meta.attachments && meta.attachments.length > 0) {
                 renderAttachments(userElements.card, meta.attachments);
+              }
+            } catch (_) { }
+          } else if (eventName === "progress" && dataStr) {
+            try {
+              const prog = JSON.parse(dataStr);
+              if (prog.stage) {
+                updateStageBanner(prog.stage, false);
+                chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
               }
             } catch (_) { }
           } else if (eventName === "delta" && dataStr) {
@@ -1140,7 +1290,7 @@
               const delta = JSON.parse(dataStr);
               if (delta.text) {
                 fullReply += delta.text;
-                asstElements.bodyText.textContent = fullReply;
+                renderMarkdownInto(asstElements.bodyText, fullReply);
                 asstElements.bodyText.appendChild(cursor);
                 chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
               }
@@ -1154,6 +1304,7 @@
               lastDoneMemory = doneData.memory || null;
               lastDoneActions = doneData.draftActions || null;
               successfulDone = true;
+              if (stageBannerEl) updateStageBanner("", true);
             } catch (_) { }
           } else if (eventName === "error" && dataStr) {
             streamHadError = true;
@@ -1162,7 +1313,7 @@
               const errMsg = errPayload.message || "Failed to generate reply.";
               showError(errMsg);
               fullReply += `\n[${errMsg}]`;
-              asstElements.bodyText.innerHTML = formatMessageText(fullReply);
+              renderMarkdownInto(asstElements.bodyText, fullReply);
             } catch (_) { }
           }
         }
@@ -1172,7 +1323,7 @@
       if (cursor.parentNode) {
         cursor.parentNode.removeChild(cursor);
       }
-      asstElements.bodyText.innerHTML = formatMessageText(fullReply);
+      renderMarkdownInto(asstElements.bodyText, fullReply);
 
       if (responseModel || finalUsage) {
         const footer = document.createElement("div");
@@ -1262,6 +1413,119 @@
     s10_finalize: "Chốt danh sách",
   };
 
+  const PIPELINE_STEPS = [
+    { key: "s0_extract_text", short: "S0" },
+    { key: "s0a_precheck", short: "S0a" },
+    { key: "s2_profile", short: "S2" },
+    { key: "s3_build_queries", short: "S3" },
+    { key: "s4_retrieval", short: "S4" },
+    { key: "s5_rerank", short: "S5" },
+    { key: "s5b_skill_match", short: "S5b" },
+    { key: "s6_scoring", short: "S6" },
+    { key: "s7_search_agent", short: "S7" },
+    { key: "s8_freshness", short: "S8" },
+    { key: "s9_assessment", short: "S9" },
+    { key: "s10_finalize", short: "S10" },
+  ];
+
+  const ACTOR_META = {
+    LLM: { label: "🤖 LLM", cls: "actor-llm" },
+    LOCAL_ML: { label: "🧠 LOCAL ML", cls: "actor-ml" },
+    CODE_GATE: { label: "⚙️ CODE GATE", cls: "actor-code" },
+    PRIVACY_GATE: { label: "🛡️ PRIVACY", cls: "actor-privacy" },
+  };
+
+  function resolveActor(entry) {
+    if (entry.actor && ACTOR_META[entry.actor]) return entry.actor;
+    const ev = entry.event || "";
+    if (ev === "job_match.cv_gated" || ev.startsWith("pii.")) return "PRIVACY_GATE";
+    if (ev === "job_match.rerank_started" || ev === "job_match.rerank_completed" || entry.stage === "s5_rerank") return "LOCAL_ML";
+    if (ev === "llm.request" || ev === "llm.response" || ev === "job_match.skill_match_summary" || ev === "job_match.assessment_summary") return "LLM";
+    if (ev === "chat.route_selected" || ev === "job_match.precheck_passed" || ev === "job_match.queries_built" || ev === "job_match.retrieved" || ev === "job_match.scored" || ev === "job_match.stage_skipped" || ev === "job_match.freshness_checked" || ev === "job_match.fallback" || ev.startsWith("tool.") || ev.startsWith("agent.tool_")) {
+      return "CODE_GATE";
+    }
+    return null;
+  }
+
+  function isSubrunCard(entry) {
+    if (!entry) return false;
+    const ev = entry.event || "";
+    const role = entry.agent_role || "";
+    return (
+      (ev === "run.start" || ev === "llm.request" || ev === "llm.response" || ev === "run.end") &&
+      (role === "skill_match" || role === "assessment")
+    );
+  }
+
+  function formatKeyCounts(obj) {
+    if (!obj || typeof obj !== "object") return "none";
+    const pairs = Object.entries(obj).filter(([, v]) => typeof v === "number" && v > 0);
+    if (!pairs.length) return "none detected";
+    return pairs.map(([k, v]) => `${k}: ${v}`).join(", ");
+  }
+
+  function updateSubrunsButtonLabel(entries) {
+    if (!toggleSubrunsBtn) return;
+    const subCount = (entries || []).filter(isSubrunCard).length;
+    const compact = traceFeedEl.classList.contains("compact-subruns");
+    if (compact) {
+      toggleSubrunsBtn.textContent = subCount ? `Hiện từng LLM call con (${subCount})` : "Hiện từng LLM call con";
+    } else {
+      toggleSubrunsBtn.textContent = subCount ? `Thu gọn LLM call con (${subCount})` : "Thu gọn LLM call con";
+    }
+  }
+
+  function updatePipelineStepper(entries) {
+    if (!pipelineStepperEl) return;
+    const list = entries || [];
+    const stageEvents = list.filter(e => e.event === "job_match.stage" || e.event === "job_match.stage_skipped" || e.event === "job_match.end");
+    if (!stageEvents.length) {
+      pipelineStepperEl.style.display = "none";
+      pipelineStepperEl.textContent = "";
+      return;
+    }
+    pipelineStepperEl.style.display = "flex";
+    const seen = new Set();
+    const skipped = new Set();
+    let lastStage = null;
+    let finished = false;
+    let s5bDone = 0;
+    for (const e of list) {
+      if (e.event === "job_match.stage" && e.stage) {
+        seen.add(e.stage);
+        lastStage = e.stage;
+      } else if (e.event === "job_match.stage_skipped" && e.skipped_stage) {
+        skipped.add(e.skipped_stage);
+      } else if (e.event === "job_match.end") {
+        finished = true;
+      } else if (e.event === "llm.response" && e.agent_role === "skill_match") {
+        s5bDone++;
+      }
+    }
+    let s5bTotal = 0;
+    const smSummary = list.find(e => e.event === "job_match.skill_match_summary");
+    if (smSummary && typeof smSummary.projects_n === "number") s5bTotal = smSummary.projects_n;
+
+    pipelineStepperEl.textContent = "";
+    const row = document.createElement("div");
+    row.className = "stepper-row";
+    for (const step of PIPELINE_STEPS) {
+      const chip = document.createElement("span");
+      let st = "pending";
+      if (skipped.has(step.key)) st = "skipped";
+      else if (seen.has(step.key)) st = (!finished && step.key === lastStage) ? "active" : "done";
+      chip.className = `stepper-chip ${st}`;
+      let label = step.short;
+      if (step.key === "s5b_skill_match" && s5bDone > 0) {
+        label += s5bTotal ? ` (${s5bDone}/${s5bTotal})` : ` (${s5bDone})`;
+      }
+      chip.textContent = label;
+      chip.setAttribute("title", `${step.key}: ${STAGE_LABELS[step.key] || step.key} [${st}]`);
+      row.appendChild(chip);
+    }
+    pipelineStepperEl.appendChild(row);
+  }
+
   function resetTokenStats(entries) {
     const byRun = new Map();
     for (const entry of entries || (sessionLogs ? sessionLogs.getEntries() : [])) {
@@ -1287,12 +1551,24 @@
   function initLogs() {
     sessionLogs = OccupifySessionLogs.createViewer({
       doc: document, feed: traceFeedEl, status: logStatusEl, scroller: traceViewEl,
-      onEntries(entries) { resetTokenStats(entries); renderRawLogs(entries); },
+      onEntries(entries) {
+        resetTokenStats(entries);
+        renderRawLogs(entries);
+        updatePipelineStepper(entries);
+        updateSubrunsButtonLabel(entries);
+      },
       renderEntry(entry) {
         return isHighSignalTraceEvent(entry) ? createTraceStepElement(entry) : null;
       },
       getHeaders,
     });
+    if (toggleSubrunsBtn) {
+      traceFeedEl.classList.add("compact-subruns");
+      toggleSubrunsBtn.addEventListener("click", function () {
+        traceFeedEl.classList.toggle("compact-subruns");
+        updateSubrunsButtonLabel(sessionLogs ? sessionLogs.getEntries() : []);
+      });
+    }
     sessionLogs.setEnabled(logWatchInput.checked);
     logPauseBtn.disabled = !logWatchInput.checked;
     sessionLogs.setSession(currentSessionId);
@@ -1378,7 +1654,9 @@
       ev.startsWith("role_policy.") ||
       ev.startsWith("tool.") ||
       ev.startsWith("agent.tool_") ||
-      ev === "pii.blocked"
+      ev === "pii.blocked" ||
+      ev === "chat.route_selected" ||
+      ev === "job_match.fallback"
     ) {
       return true;
     }
@@ -1474,6 +1752,11 @@
     let badgeText = "EVENT";
     let titleText = entry.event || "action";
     let subText = "";
+    let formulaLines = [];
+
+    if (isSubrunCard(entry)) {
+      el.classList.add("trace-subrun-item");
+    }
 
     const tsStr = entry.ts || "";
     let timeFormatted = "";
@@ -1524,20 +1807,92 @@
       if (entry.ms !== undefined) parts.push(`${entry.ms}ms`);
       if (role) parts.push(`role: ${role}`);
       subText = parts.join(" · ");
+    } else if (ev === "chat.route_selected") {
+      el.classList.add("trace-route");
+      badgeText = "ROUTE";
+      titleText = `Route selected → ${entry.intent || "general"} (${entry.source || "router"})`;
+      const parts = [];
+      if (typeof entry.attachments_n === "number") parts.push(`attachments: ${entry.attachments_n}`);
+      if (entry.source) parts.push(`source: ${entry.source}`);
+      subText = parts.join(" · ");
     } else if (ev === "llm.request") {
       badgeText = "LLM";
-      titleText = `${rolePrefix}Prompt sent to ${entry.model || "model"}`;
+      const skillTag = entry.skill_name ? `[${entry.skill_name}] ` : "";
+      const targetTag = entry.target_label ? ` · ${entry.target_label}` : "";
+      titleText = `${rolePrefix}${skillTag}Prompt → ${entry.model || "model"}${targetTag}`;
       const parts = [];
-      if (typeof entry.messages === "number") parts.push(`${entry.messages} messages`);
-      if (typeof entry.prompt_chars === "number") parts.push(`${entry.prompt_chars} chars`);
+      if (entry.output_schema) parts.push(`schema: ${entry.output_schema}`);
+      if (Array.isArray(entry.available_tools) && entry.available_tools.length) {
+        parts.push(`tools(${entry.available_tools.length}): ${entry.available_tools.slice(0, 4).join(", ")}${entry.available_tools.length > 4 ? "…" : ""}`);
+      }
+      if (entry.input_summary && typeof entry.input_summary === "object") {
+        parts.push(formatCompactArgs(entry.input_summary, 3));
+      } else if (typeof entry.prompt_chars === "number") {
+        parts.push(`${entry.prompt_chars} chars`);
+      }
+      if (entry.prompt_preview) parts.push("Click để xem prompt & input");
       subText = parts.join(" · ");
     } else if (ev === "llm.response") {
       badgeText = "LLM";
-      titleText = `${rolePrefix}LLM response`;
-      const parts = [`In: ${entry.tokens_in ?? "—"} / Out: ${entry.tokens_out ?? "—"} tokens`];
-      if (entry.ms !== undefined) parts.push(`${entry.ms}ms`);
+      const targetTag = entry.target_label ? ` · ${entry.target_label}` : "";
+      const decTag = entry.decision ? ` → ${entry.decision}` : "";
+      titleText = `${rolePrefix}Response${targetTag}${decTag}`;
+      const parts = [];
+      if (entry.output_summary && typeof entry.output_summary === "object") {
+        const outTxt = formatCompactArgs(entry.output_summary, 4);
+        if (outTxt && outTxt !== "(none)") parts.push(outTxt);
+      }
+      parts.push(`In: ${entry.tokens_in ?? "—"} / Out: ${entry.tokens_out ?? "—"} tokens`);
       if (costPart) parts.push(costPart);
       subText = parts.join(" · ");
+    } else if (ev === "job_match.cv_gated") {
+      el.classList.add("trace-privacy");
+      badgeText = "PRIVACY";
+      titleText = `CV Privacy Gate passed (${entry.cv_chars ?? 0} clean chars)`;
+      subText = `Removed PII: ${formatKeyCounts(entry.removed_pii)} · 0 PII sent to LLM`;
+    } else if (ev === "job_match.precheck_passed") {
+      el.classList.add("trace-stage");
+      badgeText = "CHECK";
+      const secs = Array.isArray(entry.matched_sections) ? entry.matched_sections.join(", ") : "";
+      titleText = "CV Structure Precheck passed";
+      if (secs) subText = `sections: ${secs}`;
+    } else if (ev === "job_match.fallback") {
+      el.classList.add("log-warning");
+      badgeText = "FALLBACK";
+      titleText = `Fallback at ${entry.stage || "stage"} (${entry.reason || "error"})`;
+    } else if (ev === "job_match.rerank_started") {
+      el.classList.add("trace-ml");
+      badgeText = "ML";
+      titleText = `Cross-Encoder Reranker started (${entry.pairs_n ?? 0} pairs)`;
+      if (entry.model) subText = `model: ${entry.model}`;
+    } else if (ev === "job_match.rerank_completed") {
+      el.classList.add("trace-ml");
+      badgeText = "ML";
+      titleText = `Cross-Encoder Reranker completed (${entry.pairs_n ?? 0} pairs · ${entry.ms ?? "—"}ms)`;
+      if (Array.isArray(entry.top_rerank) && entry.top_rerank.length) {
+        subText = entry.top_rerank.slice(0, 4).map(it => `${it.job_title || "?"} (r=${it.r})`).join(" · ");
+      }
+    } else if (ev === "job_match.skill_match_summary") {
+      el.classList.add("trace-summary-card");
+      badgeText = "SUMMARY";
+      titleText = `Skill Matching Summary (${entry.projects_n ?? 0} projects · ${entry.llm_ok_n ?? 0} LLM · ${entry.fallback_n ?? 0} fallback)`;
+      if (Array.isArray(entry.project_results) && entry.project_results.length) {
+        subText = entry.project_results.slice(0, 3).map(p =>
+          `${p.project_title || p.job_title || "?"}: ${Math.round((p.coverage || 0) * 100)}%`
+        ).join(" · ");
+      }
+    } else if (ev === "job_match.assessment_summary") {
+      el.classList.add("trace-summary-card");
+      badgeText = "SUMMARY";
+      titleText = `Fit Assessment Summary (${entry.llm_ok_n ?? 0} LLM · ${entry.fallback_n ?? 0} fallback)`;
+      if (Array.isArray(entry.assessments) && entry.assessments.length) {
+        const first = entry.assessments[0];
+        subText = `${first.job_title || first.project_title || "Job"}: ${first.summary || ""}`;
+      }
+    } else if (ev === "job_match.stage_skipped") {
+      el.classList.add("trace-skipped");
+      badgeText = "SKIP";
+      titleText = `Skipped ${entry.skipped_stage || "stage"}`;
     } else if (ev === "job_match.start") {
       el.classList.add("trace-pipeline");
       badgeText = "PIPELINE";
@@ -1607,11 +1962,17 @@
       el.classList.add("trace-score");
       badgeText = "SCORE";
       titleText = `Scored ${entry.evaluated_jobs_n ?? 0} jobs → ${entry.fitting_projects_n ?? 0} fitting projects`;
+      const parts = [];
+      if (entry.formula) parts.push(entry.formula);
       if (Array.isArray(entry.ranked_jobs) && entry.ranked_jobs.length) {
-        subText = entry.ranked_jobs.slice(0, 3).map((j, idx) =>
+        parts.push(entry.ranked_jobs.slice(0, 3).map((j, idx) =>
           `#${idx + 1} ${j.job_title || "?"} (${formatScorePct(j.score)} ${j.fits ? "✓" : "✗"})`
-        ).join(" · ");
+        ).join(" · "));
+        const fitExamples = entry.ranked_jobs.filter(j => j.fits && j.formula_detail).slice(0, 3);
+        const filteredExamples = entry.ranked_jobs.filter(j => !j.fits && j.formula_detail).slice(0, 2);
+        formulaLines = [...fitExamples, ...filteredExamples].map(j => `${j.job_title || "?"}: ${j.formula_detail}`);
       }
+      subText = parts.join(" · ");
     } else if (ev === "job_match.freshness_checked") {
       el.classList.add("trace-verify");
       badgeText = "VERIFY";
@@ -1811,10 +2172,22 @@
     const top = document.createElement("div");
     top.className = "trace-step-top";
 
+    const topLeft = document.createElement("span");
+    topLeft.className = "trace-step-badges";
+
+    const actorKey = resolveActor(entry);
+    if (actorKey && ACTOR_META[actorKey]) {
+      const actorPill = document.createElement("span");
+      actorPill.className = `actor-pill ${ACTOR_META[actorKey].cls}`;
+      actorPill.textContent = ACTOR_META[actorKey].label;
+      topLeft.appendChild(actorPill);
+    }
+
     const badge = document.createElement("span");
     badge.className = "trace-badge";
     badge.textContent = badgeText;
-    top.appendChild(badge);
+    topLeft.appendChild(badge);
+    top.appendChild(topLeft);
 
     const time = document.createElement("span");
     time.className = "trace-time";
@@ -1828,11 +2201,30 @@
     text.textContent = titleText;
     el.appendChild(text);
 
+    if (entry.why) {
+      const whyEl = document.createElement("div");
+      whyEl.className = "trace-why";
+      whyEl.textContent = `Why: ${entry.why}`;
+      el.appendChild(whyEl);
+    }
+
     if (subText) {
       const sub = document.createElement("div");
       sub.className = "trace-subtext";
       sub.textContent = subText;
       el.appendChild(sub);
+    }
+
+    if (formulaLines.length) {
+      const fList = document.createElement("div");
+      fList.className = "trace-formula-list";
+      for (const fl of formulaLines) {
+        const fItem = document.createElement("div");
+        fItem.className = "trace-formula-item";
+        fItem.textContent = fl;
+        fList.appendChild(fItem);
+      }
+      el.appendChild(fList);
     }
 
     const meta = document.createElement("pre");

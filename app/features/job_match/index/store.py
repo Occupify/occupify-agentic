@@ -141,11 +141,16 @@ class PgJobIndex:
         top: int = 50,
     ) -> tuple[list[list[IndexHit]], list[IndexHit]]:
         """Executes dense vector searches and lexical fulltext search against the index."""
-        try:
-            await self.session.execute(text("SET LOCAL hnsw.ef_search = 200;"))
-            await self.session.execute(text("SET LOCAL hnsw.iterative_scan = 'relaxed_order';"))
-        except Exception:
-            pass
+        is_pg = bool(self.session.bind and "postgresql" in str(self.session.bind.dialect.name))
+        if is_pg:
+            try:
+                async with self.session.begin_nested():
+                    await self.session.execute(text("SET LOCAL hnsw.ef_search = 200;"))
+                    await self.session.execute(
+                        text("SET LOCAL hnsw.iterative_scan = 'relaxed_order';")
+                    )
+            except Exception:
+                pass
 
         base_filters = self._build_filter_clauses(criteria)
 
@@ -207,9 +212,11 @@ class PgJobIndex:
         stmt = select(JobIndexRow).where(JobIndexRow.job_id.in_(job_ids))
         res = await self.session.execute(stmt)
         db_rows = res.scalars().all()
+        by_id = {r.job_id: r for r in db_rows}
+        ordered_rows = [by_id[jid] for jid in job_ids if jid in by_id]
 
         results: list[IndexRow] = []
-        for r in db_rows:
+        for r in ordered_rows:
             results.append(
                 IndexRow(
                     job_id=r.job_id,

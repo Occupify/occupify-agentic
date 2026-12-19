@@ -250,6 +250,10 @@ class ChatService:
                 session_id=session_id,
                 intent=decision.intent.value,
                 source="uc3_fast_path",
+                actor="CODE_GATE",
+                attachments_n=len(attachments),
+                has_attachments=bool(attachments),
+                why="Explicit applicant-ranking request → fast-path to general agent",
             )
             return RoutingResult(decision, result.tokens_in, result.tokens_out)
         if existing:
@@ -355,11 +359,24 @@ class ChatService:
                 else {}
             )
         ):
+            route_extra: dict[str, Any] = {}
+            if not self._draft_trace and decision.intent != ChatIntent.UC5:
+                route_extra = {
+                    "actor": "CODE_GATE",
+                    "attachments_n": len(attachments),
+                    "has_attachments": bool(attachments),
+                    "why": (
+                        "Semantic intent router selected general chat agent"
+                        if decision.intent == ChatIntent.GENERAL
+                        else f"Semantic intent router selected {decision.intent.value}"
+                    ),
+                }
             log_step(
                 "chat.route_selected",
                 session_id=session_id,
                 intent=decision.intent.value,
                 source="session_affinity" if existing else "semantic",
+                **route_extra,
             )
         return RoutingResult(decision, result.tokens_in, result.tokens_out)
 

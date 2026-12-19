@@ -276,3 +276,78 @@ test("Activity Trace and Raw Logs render Phase 2 tool args, RPC previews, querie
   assert.ok(rawText.includes('q0:"Cloud Engineer AWS Docker"'));
   assert.ok(rawText.includes("#1 Cloud/DevOps (78%)"));
 });
+
+test("Phase 3 Activity Trace renders actor pills, why, formula details, stepper, subrun toggle, live progress, and pure-DOM Markdown", async () => {
+  const sseBody =
+    'event: meta\ndata: {"sessionId":"p3"}\n\n' +
+    'event: progress\ndata: {"stage":"s5b_skill_match"}\n\n' +
+    'event: delta\ndata: {"text":"### Kết quả\\n\\n#### 1. Backend Dev (84%)\\n- **Kỹ năng:** Python, FastAPI"}\n\n' +
+    'event: done\ndata: {"model":"glm-4.5-air","usage":{"tokensIn":100,"tokensOut":20}}\n\n';
+  let sent = false;
+  const streamRes = {
+    ok: true,
+    body: {
+      getReader: () => ({
+        read: async () => {
+          if (sent) return { done: true };
+          sent = true;
+          return { done: false, value: new TextEncoder().encode(sseBody) };
+        },
+      }),
+    },
+  };
+  const h = await loadUI([{ id: "p3", title: "Tìm cho mình công việc phù hợp với CV này ngay bây giờ nhé" }], streamRes);
+  const src = h.sources[0];
+  const emit = e => src.listeners.log({ data: JSON.stringify({ session_id: "p3", level: "INFO", ...e }) });
+  emit({ ts: "2026-12-19T11:00:01.000Z", event: "chat.route_selected", actor: "CODE_GATE", intent: "general", source: "semantic", why: "Semantic intent router selected general chat agent" });
+  emit({ ts: "2026-12-19T11:00:02.000Z", event: "job_match.cv_gated", actor: "PRIVACY_GATE", cv_chars: 1800, removed_pii: { email: 1, phone: 1 }, why: "0 raw PII sent" });
+  emit({ ts: "2026-12-19T11:00:03.000Z", event: "job_match.stage", stage: "s5b_skill_match", actor: "LLM", why: "Run parallel skill matching" });
+  emit({ ts: "2026-12-19T11:00:04.000Z", event: "llm.request", agent_role: "skill_match", skill_name: "match-skills", target_label: "Hospital Booking", model: "glm-4.5-air", output_schema: "SkillMatchResult", input_summary: { candidate_skills_n: 8 } });
+  emit({ ts: "2026-12-19T11:00:05.000Z", event: "run.error", agent_role: "skill_match", error_type: "TimeoutError", level: "WARNING" });
+  emit({ ts: "2026-12-19T11:00:06.000Z", event: "job_match.skill_match_summary", actor: "LLM", projects_n: 1, llm_ok_n: 1, fallback_n: 0, project_results: [{ project_title: "Hospital Booking", coverage: 0.75 }] });
+  emit({ ts: "2026-12-19T11:00:07.000Z", event: "job_match.scored", actor: "CODE_GATE", formula: "S = 0.60*r + 0.30*c + 0.10*e (fit >= 45%)", evaluated_jobs_n: 2, fitting_projects_n: 1, ranked_jobs: [{ job_title: "Backend Dev", score: 84, fits: true, formula_detail: "60%×0.850 + 30%×0.750 + 10%×1.00 = 84% (≥45% FIT)" }] });
+  emit({ ts: "2026-12-19T11:00:08.000Z", event: "job_match.stage_skipped", actor: "CODE_GATE", skipped_stage: "s7_search_agent", why: "Enough fitting projects" });
+  emit({ ts: "2026-12-19T11:00:09.000Z", event: "job_match.end", status: "succeeded", outcome: "OK" });
+
+  const feed = h.doc.getElementById("trace-feed");
+  assert.ok(feed.textContent.includes("Route selected → general"));
+  assert.ok(feed.textContent.includes("Why: Semantic intent router selected general chat agent"));
+  assert.ok(feed.textContent.includes("CV Privacy Gate passed (1800 clean chars)"));
+  assert.ok(feed.textContent.includes("Removed PII: email: 1, phone: 1"));
+  assert.ok(feed.textContent.includes("Skill Matching Summary (1 projects · 1 LLM · 0 fallback)"));
+  assert.ok(feed.textContent.includes("60%×0.850 + 30%×0.750 + 10%×1.00 = 84% (≥45% FIT)"));
+  assert.ok(feed.textContent.includes("Skipped s7_search_agent"));
+
+  // Only skill_match llm.request is marked as subrun-item; run.error and summary are NOT hidden
+  const subrunItems = feed.querySelectorAll(".trace-subrun-item");
+  assert.equal(subrunItems.length, 1);
+  assert.ok(subrunItems[0].textContent.includes("Hospital Booking"));
+
+  // Toggle button flips compact-subruns class
+  const toggleBtn = h.doc.getElementById("toggle-subruns-btn");
+  assert.ok(toggleBtn.textContent.includes("Hiện từng LLM call con (1)"));
+  toggleBtn.click();
+  assert.ok(toggleBtn.textContent.includes("Thu gọn LLM call con (1)"));
+  assert.ok(!feed.classList.contains("compact-subruns"));
+
+  // Stepper shows S7 skipped
+  const stepper = h.doc.getElementById("pipeline-stepper");
+  assert.equal(stepper.style.display, "flex");
+  assert.ok(stepper.textContent.includes("S7"));
+  assert.equal(stepper.querySelectorAll(".skipped").length, 1);
+
+  // Sidebar title truncated cleanly at word boundary (not mid-word)
+  const sideTitle = h.doc.getElementById("session-list").children[0].querySelector(".session-title").textContent;
+  assert.ok(sideTitle.endsWith("…"));
+  assert.ok(!sideTitle.includes("ngay b"));
+
+  // Submit chat message and verify progress banner + pure-DOM Markdown
+  await submit(h);
+  const chatMsgs = h.doc.getElementById("chat-messages");
+  assert.ok(chatMsgs.querySelector(".stream-stage-banner"));
+  assert.equal(chatMsgs.querySelectorAll(".md-h3").length, 1);
+  assert.equal(chatMsgs.querySelectorAll(".md-h4").length, 1);
+  assert.equal(chatMsgs.querySelectorAll(".md-list").length, 1);
+  assert.ok(!chatMsgs.textContent.includes("###"));
+  assert.ok(!chatMsgs.textContent.includes("**"));
+});

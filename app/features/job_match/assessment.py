@@ -6,7 +6,8 @@ from typing import Any
 from app.agents import subagent
 from app.agents.deps import AgentDeps, CurrentUser
 from app.agents.runner import run_agent
-from app.core.logging import get_current_context
+from app.core.log_sanitize import sanitize_text
+from app.core.logging import get_current_context, log_context
 from app.features.job_match.validators import (
     _build_rules_fallback,
     clean_output_pii,
@@ -109,18 +110,28 @@ async def assess_single_project(
 
     success = False
     asmt_dict: dict[str, Any] = {}
+    p_title = project_item.get("project_title") or project_item.get("projectTitle") or project_id
 
     for attempt in range(2):
         try:
-            res = await run_agent(
-                agent=agent,
-                prompt=prompt,
-                deps=deps,
-                use_case="job_match",
-                agent_role="assessment",
-                parent_run_id=parent_run_id,
-                redact_errors=True,
-            )
+            with log_context(
+                skill_name="assess-job-fit",
+                target_label=f"{sanitize_text(str(p_title), 60)} (attempt {attempt + 1}/2)",
+                input_summary={
+                    "project_title": sanitize_text(str(p_title), 80),
+                    "jobs": [sanitize_text(str(j.get("title", "")), 60) for j in jobs[:4]],
+                    "attempt": attempt + 1,
+                },
+            ):
+                res = await run_agent(
+                    agent=agent,
+                    prompt=prompt,
+                    deps=deps,
+                    use_case="job_match",
+                    agent_role="assessment",
+                    parent_run_id=parent_run_id,
+                    redact_errors=True,
+                )
             if usage_out is not None:
                 usage_out["tokens_in"] = usage_out.get("tokens_in", 0) + (res.tokens_in or 0)
                 usage_out["tokens_out"] = usage_out.get("tokens_out", 0) + (res.tokens_out or 0)

@@ -1449,3 +1449,233 @@ body {
 .draft-action-note { flex-basis: 100%; margin: 0; font-size: 0.9rem; }
 .draft-action-button:disabled { opacity: 0.55; cursor: default; }
 .draft-action-button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+
+/* ==========================================================================
+   Phase 3: Decision & IO Observability, Stepper, Actor Pills, Markdown UI
+   ========================================================================== */
+.pipeline-stepper {
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 0.4rem 0.5rem;
+  margin-bottom: 0.45rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.stepper-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.stepper-chip {
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  font-weight: 600;
+  padding: 0.1rem 0.35rem;
+  border-radius: 3px;
+  border: 1px solid var(--border-color);
+  color: var(--text-dim);
+  background: var(--bg-secondary);
+}
+
+.stepper-chip.done {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.stepper-chip.active {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(56, 189, 248, 0.16);
+  animation: pulse 1.2s infinite;
+}
+
+.stepper-chip.skipped {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+  text-decoration: line-through;
+}
+
+.trace-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.45rem;
+  padding: 0.3rem 0.4rem;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+}
+
+.trace-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  align-items: center;
+}
+
+.trace-step-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+}
+
+.actor-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.58rem;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  padding: 0.05rem 0.32rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  white-space: nowrap;
+}
+
+.actor-llm {
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(167, 139, 250, 0.5);
+}
+
+.actor-ml {
+  color: #67e8f9;
+  background: rgba(6, 182, 212, 0.15);
+  border-color: rgba(34, 211, 238, 0.5);
+}
+
+.actor-code {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(96, 165, 250, 0.45);
+}
+
+.actor-privacy {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(52, 211, 153, 0.5);
+}
+
+.trace-why {
+  font-size: 0.65rem;
+  color: #cbd5e1;
+  font-style: italic;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.trace-feed.compact-subruns .trace-subrun-item {
+  display: none;
+}
+
+.trace-step.trace-privacy { border-left-color: #10b981; background: rgba(16, 185, 129, 0.06); }
+.trace-step.trace-ml { border-left-color: #22d3ee; background: rgba(6, 182, 212, 0.06); }
+.trace-step.trace-route { border-left-color: #60a5fa; }
+.trace-step.trace-skipped { border-left-color: #f59e0b; background: rgba(245, 158, 11, 0.05); }
+.trace-step.trace-summary-card { border-left-color: #a78bfa; background: rgba(139, 92, 246, 0.07); }
+
+.trace-formula-list {
+  margin-top: 0.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  padding: 0.3rem 0.45rem;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+  border-radius: 4px;
+}
+
+.trace-formula-item {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  color: #fde68a;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.stream-stage-banner {
+  margin-bottom: 0.45rem;
+  padding: 0.32rem 0.6rem;
+  border-radius: 6px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.stream-stage-banner.done {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.message-assistant .message-body {
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.message-assistant .message-body .md-h2 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text-main);
+  margin-top: 0.25rem;
+}
+
+.message-assistant .message-body .md-h3 {
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: #7dd3fc;
+  margin-top: 0.3rem;
+}
+
+.message-assistant .message-body .md-h4 {
+  font-size: 0.91rem;
+  font-weight: 700;
+  color: #f8fafc;
+  margin-top: 0.35rem;
+  padding-bottom: 0.15rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.message-assistant .message-body .md-p {
+  margin: 0;
+  line-height: 1.55;
+}
+
+.message-assistant .message-body .md-list {
+  margin: 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.message-assistant .message-body .md-blockquote {
+  margin: 0.2rem 0;
+  padding: 0.4rem 0.7rem;
+  border-left: 3px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+  border-radius: 0 4px 4px 0;
+  color: #e2e8f0;
+}
+
+.message-assistant .message-body code {
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 3px;
+  padding: 0.05rem 0.28rem;
+  color: #bae6fd;
+}

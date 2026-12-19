@@ -7,7 +7,8 @@ from app.agents import subagent
 from app.agents.budget import RunBudget
 from app.agents.deps import AgentDeps
 from app.agents.runner import run_agent
-from app.core.logging import get_current_context
+from app.core.log_sanitize import sanitize_text
+from app.core.logging import get_current_context, log_context
 from app.core.security import CurrentUser
 from app.features.job_match.normalize import normalize_skill_name
 from app.features.job_match.ports import PipelineOptions
@@ -94,6 +95,8 @@ async def match_skills_for_project(
     options: PipelineOptions | None = None,
     deps: AgentDeps | None = None,
     parent_run_id: str | None = None,
+    project_title: str = "",
+    job_titles: list[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """
     Matches candidate skills against all jobs of a single project in one model call.
@@ -132,19 +135,37 @@ async def match_skills_for_project(
     usage = budget.usage if budget else None
     limits = budget.limits_for("skill_match") if budget else None
 
+    all_job_skills = list(
+        dict.fromkeys(
+            sanitize_text(str(sk), 40)
+            for skills in project_jobs.values()
+            for sk in (skills or [])
+            if sk
+        )
+    )
     warnings: list[str] = []
     try:
-        run_res = await run_agent(
-            agent=agent,
-            prompt=prompt,
-            deps=effective_deps,
-            use_case="job_match",
-            usage=usage,
-            usage_limits=limits,
-            agent_role="skill_match",
-            parent_run_id=parent_run_id,
-            redact_errors=True,
-        )
+        with log_context(
+            skill_name="match-skills",
+            target_label=sanitize_text(project_title or project_id, 70),
+            input_summary={
+                "project_title": sanitize_text(project_title or project_id, 80),
+                "jobs": [sanitize_text(str(t), 60) for t in (job_titles or [])[:4]],
+                "job_skills": all_job_skills[:12],
+                "candidate_skills_n": len(candidate_skills),
+            },
+        ):
+            run_res = await run_agent(
+                agent=agent,
+                prompt=prompt,
+                deps=effective_deps,
+                use_case="job_match",
+                usage=usage,
+                usage_limits=limits,
+                agent_role="skill_match",
+                parent_run_id=parent_run_id,
+                redact_errors=True,
+            )
 
         output = run_res.output
         if isinstance(output, SkillMatchResult):
