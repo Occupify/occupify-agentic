@@ -7,10 +7,15 @@ structured metadata is written to dev log buffers or SSE streams.
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from typing import Any
 
 from app.privacy.detectors import remove_patterns
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 FORBIDDEN_KEYS: frozenset[str] = frozenset(
     {
@@ -48,6 +53,8 @@ def sanitize_text(val: str, max_len: int = 240) -> str:
     """Remove PII patterns and truncate text safely for structured logs."""
     if not isinstance(val, str):
         val = str(val)
+    if _UUID_RE.fullmatch(val.strip()):
+        return val.strip()
     cleaned, _ = remove_patterns(val)
     cleaned = " ".join(cleaned.split())
     if max_len > 0 and len(cleaned) > max_len:
@@ -191,9 +198,11 @@ def summarize_project_or_job_payload(data: Any, max_items: int = 8) -> Any:
         return {"total": len(data), "projects": projects}
 
     if isinstance(data, dict):
-        # Unwrap nested {"data": {"content"/"data": [...]}} if present
+        # Unwrap nested {"data": ...} for paged responses OR single project envelopes
         inner = data
-        if isinstance(data.get("data"), dict) and _is_paged_core_dict(data["data"]):
+        if isinstance(data.get("data"), dict) and (
+            _is_paged_core_dict(data["data"]) or _looks_like_project_dict(data["data"])
+        ):
             inner = data["data"]
 
         total = inner.get("totalElements")

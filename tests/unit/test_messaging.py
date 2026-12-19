@@ -171,6 +171,49 @@ async def test_rpc_preview_strips_employer_and_description_pii(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_rpc_project_get_unwraps_single_project_and_preserves_uuid(monkeypatch):
+    broker = RabbitBroker()
+    exchange = RabbitExchange(RPC_EXCHANGE, auto_delete=True)
+    logged_steps = []
+
+    def mock_log_step(event, **fields):
+        logged_steps.append((event, fields))
+
+    monkeypatch.setattr("app.messaging.rpc.log_step", mock_log_step)
+
+    pid = "a0000000-0000-0000-0000-000000000001"
+
+    @broker.subscriber("core.project.get", exchange=exchange)
+    async def handle_get(msg: dict):
+        return {
+            "statusCode": 200,
+            "message": "OK",
+            "data": {
+                "id": pid,
+                "title": "Redesign Mobile App",
+                "description": "Long private description 0901 234 567",
+                "employer": {"name": "Hidden Employer"},
+                "status": "OPEN",
+                "period": "MONTHLY",
+                "jobs": [{"id": "b0000000-0000-0000-0000-000000000001", "title": "Backend"}],
+            },
+        }
+
+    async with TestRabbitBroker(broker) as br:
+        client = RpcClient(broker=br)
+        await client.call("core.project.get", {"projectId": pid})
+
+    call_f = next(f for e, f in logged_steps if e == "tool.call")
+    res_f = next(f for e, f in logged_steps if e == "tool.result")
+    assert call_f["rpc_args"]["projectId"] == pid
+    assert res_f["result_preview"]["total"] == 1
+    assert res_f["result_preview"]["projects"][0]["id"] == pid
+    assert res_f["result_preview"]["projects"][0]["title"] == "Redesign Mobile App"
+    assert "description" not in str(res_f["result_preview"])
+    assert "Hidden Employer" not in str(res_f["result_preview"])
+
+
+@pytest.mark.asyncio
 async def test_rpc_sends_tool_call_id_header(monkeypatch):
     bind_context(trace_id="trace-hdr-123", run_id="run-hdr-456")
 
