@@ -3,12 +3,14 @@ import logging
 import re
 import time
 import uuid
+from decimal import Decimal
 from typing import Any
 
 import pypdfium2 as pdfium
 
 from app.agents.budget import RunBudget, StopReason
 from app.core.config import get_settings
+from app.core.log_sanitize import sanitize_text
 from app.core.logging import bind_context, log_step
 from app.core.pricing import calculate_token_cost
 from app.core.security import CurrentUser
@@ -225,6 +227,27 @@ async def run_pipeline(
     for pw in p_warns:
         warnings.append({"code": pw.code, "message": pw.message})
 
+    log_step(
+        "job_match.profile_extracted",
+        run_id=run_id,
+        outcome=outcome.value if hasattr(outcome, "value") else str(outcome),
+        experience_level=sanitize_text(str(getattr(profile, "experience_level", "") or ""), 40),
+        target_roles=[
+            sanitize_text(str(r), 60) for r in (getattr(profile, "target_roles", None) or [])[:8]
+        ],
+        role_titles=[
+            sanitize_text(str(r.title), 60)
+            for r in (getattr(profile, "roles", None) or [])[:6]
+            if getattr(r, "title", None)
+        ],
+        skills=[
+            sanitize_text(s if isinstance(s, str) else s.name, 50)
+            for s in (getattr(profile, "skills", None) or [])[:25]
+        ],
+        skills_n=len(getattr(profile, "skills", None) or []),
+        roles_n=len(getattr(profile, "roles", None) or []),
+    )
+
     if outcome == RunOutcome.NOT_A_CV:
         log_step(
             "job_match.end",
@@ -269,6 +292,33 @@ async def run_pipeline(
     # -------------------------------------------------------------
     set_stage("s3_build_queries")
     q0, queries, lexical = build_queries(profile)
+    raw_criteria = (
+        criteria.model_dump(exclude_none=True, mode="json")
+        if hasattr(criteria, "model_dump")
+        else getattr(criteria, "__dict__", {})
+    )
+    criteria_log = {
+        str(k): (
+            v.value
+            if hasattr(v, "value")
+            else float(v)
+            if isinstance(v, Decimal)
+            else sanitize_text(v, 80)
+            if isinstance(v, str)
+            else v
+        )
+        for k, v in raw_criteria.items()
+        if v is not None and not str(k).startswith("_")
+    }
+    log_step(
+        "job_match.queries_built",
+        run_id=run_id,
+        q0=sanitize_text(q0, 300),
+        queries=[sanitize_text(q, 240) for q in (queries or [])[:10]],
+        queries_n=len(queries or []),
+        lexical=sanitize_text(lexical, 300),
+        criteria=criteria_log,
+    )
 
     # -------------------------------------------------------------
     # S4: Retrieval
@@ -292,6 +342,10 @@ async def run_pipeline(
 
     pool_rows: list[IndexRow] = []
     exhausted = False
+    dense_queries_n = 0
+    dense_hits_n = 0
+    lex_hits_n = 0
+    rpc_keywords: list[str] = []
 
     if is_store_usable:
         dense_queries = []
@@ -308,6 +362,9 @@ async def run_pipeline(
             criteria=criteria,
             top=options.list_size,
         )
+        dense_queries_n = len(dense_queries)
+        dense_hits_n = sum(len(x) for x in dense_lists)
+        lex_hits_n = len(lex_hits)
         exhausted = compute_exhausted(dense_lists, lex_hits, list_size=options.list_size)
         fused_hits = rrf_fuse(dense_lists + [lex_hits], k=60)
         top_hits = fused_hits[: options.pool_size]
@@ -325,6 +382,7 @@ async def run_pipeline(
         candidate_skill_names = [
             s if isinstance(s, str) else s.name for s in (profile.skills or [])
         ]
+        rpc_keywords = [sanitize_text(s, 50) for s in candidate_skill_names[:5]]
         projects_map = {}
         for skill in candidate_skill_names[:5]:
             if core_rpc:
@@ -347,6 +405,36 @@ async def run_pipeline(
     project_pool: dict[str, list[IndexRow]] = {}
     for r in pool_rows:
         project_pool.setdefault(r.project_id, []).append(r)
+
+    retrieval_extra: dict[str, Any] = (
+        {
+            "dense_queries_n": dense_queries_n,
+            "dense_hits_n": dense_hits_n,
+            "lex_hits_n": lex_hits_n,
+        }
+        if is_store_usable
+        else {"rpc_keywords": rpc_keywords}
+    )
+    log_step(
+        "job_match.retrieved",
+        run_id=run_id,
+        retrieval_mode="hybrid_index" if is_store_usable else "core_rpc_fallback",
+        pool_projects_n=len(project_pool),
+        pool_jobs_n=len(pool_rows),
+        exhausted=bool(exhausted),
+        candidates=[
+            {
+                "project_id": r.project_id,
+                "project_title": sanitize_text(r.project_title, 90),
+                "job_id": r.job_id,
+                "job_title": sanitize_text(r.job_title, 90),
+                "salary_type": r.salary_type,
+                "skills": [sanitize_text(str(sk), 40) for sk in (r.skills or [])[:6]],
+            }
+            for r in pool_rows[:12]
+        ],
+        **retrieval_extra,
+    )
 
     # -------------------------------------------------------------
     # S5: Reranker setup
@@ -381,6 +469,7 @@ async def run_pipeline(
     set_stage("s5b_skill_match")
     scored_projects: list[dict[str, Any]] = []
     all_pool_missing_skills: list[str] = []
+    all_evaluated_jobs_for_log: list[dict[str, Any]] = []
 
     sm_sem = asyncio.Semaphore(max(settings.JOB_MATCH_LLM_CONCURRENCY, 6))
 
@@ -468,6 +557,23 @@ async def run_pipeline(
                 else:
                     formatted_matched.append({"name": str(m), "inferred": False})
 
+            matched_names = [
+                m["name"] if isinstance(m, dict) else str(m) for m in raw_matched
+            ]
+            all_evaluated_jobs_for_log.append(
+                {
+                    "job_title": sanitize_text(r.job_title, 90),
+                    "project_title": sanitize_text(p_title, 90),
+                    "score": round(float(m_score), 3),
+                    "fits": bool(fits),
+                    "rerank": round(float(r_score), 3) if r_score is not None else None,
+                    "coverage": round(float(coverage), 3),
+                    "exp": round(float(e_score), 3),
+                    "matched_skills": [sanitize_text(s, 40) for s in matched_names[:8]],
+                    "missing_skills": [sanitize_text(str(s), 40) for s in raw_missing[:8]],
+                }
+            )
+
             evaluated_jobs.append(
                 {
                     "job_id": r.job_id,
@@ -482,9 +588,7 @@ async def run_pipeline(
                     "match_score": m_score,
                     "matchScore": m_score,
                     "fits": fits,
-                    "matched_skills": [
-                        m["name"] if isinstance(m, dict) else str(m) for m in raw_matched
-                    ],
+                    "matched_skills": matched_names,
                     "matchedSkills": formatted_matched,
                     "missing_skills": raw_missing,
                     "missingSkills": raw_missing,
@@ -513,6 +617,14 @@ async def run_pipeline(
     # S6: Check for fitting projects
     # -------------------------------------------------------------
     set_stage("s6_scoring")
+    all_evaluated_jobs_for_log.sort(key=lambda item: item["score"], reverse=True)
+    log_step(
+        "job_match.scored",
+        run_id=run_id,
+        evaluated_jobs_n=len(all_evaluated_jobs_for_log),
+        fitting_projects_n=len(scored_projects),
+        ranked_jobs=all_evaluated_jobs_for_log[:12],
+    )
     fitting_projects = scored_projects
     state.fitting_projects_count = len(fitting_projects)
     if not fitting_projects:
@@ -605,6 +717,26 @@ async def run_pipeline(
                 )
         if is_partial:
             run_status = RunStatus.PARTIAL
+
+    open_ids = {
+        v.get("projectId") or v.get("project_id")
+        for v in verified_shortlisted
+    }
+    log_step(
+        "job_match.freshness_checked",
+        run_id=run_id,
+        checked_n=len(shortlisted),
+        open_n=len(verified_shortlisted),
+        open_projects=[
+            sanitize_text(str(p.get("projectTitle") or p.get("project_title", "")), 90)
+            for p in verified_shortlisted[:10]
+        ],
+        dropped_projects=[
+            sanitize_text(str(p.get("projectTitle") or p.get("project_title", "")), 90)
+            for p in shortlisted
+            if (p.get("projectId") or p.get("project_id")) not in open_ids
+        ],
+    )
 
     # Check criteria.hours_per_day warning HOURS_UNKNOWN (AC-11)
     if criteria.hours_per_day is not None:

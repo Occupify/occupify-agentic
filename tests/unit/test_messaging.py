@@ -112,6 +112,62 @@ async def test_rpc_logs_tool_call_and_result_fields(monkeypatch):
     assert result_f["result_count"] == 3
     assert result_f["result_bytes"] > 0
     assert result_f["ms"] >= 0
+    assert call_f["rpc_args"] == {"keyword": "backend", "projectId": "p1"}
+    assert result_f["result_preview"]["total"] == 3
+    assert [p["id"] for p in result_f["result_preview"]["projects"]] == ["p1", "p2", "p3"]
+
+
+@pytest.mark.asyncio
+async def test_rpc_preview_strips_employer_and_description_pii(monkeypatch):
+    broker = RabbitBroker()
+    exchange = RabbitExchange(RPC_EXCHANGE, auto_delete=True)
+    logged_steps = []
+
+    def mock_log_step(event, **fields):
+        logged_steps.append((event, fields))
+
+    monkeypatch.setattr("app.messaging.rpc.log_step", mock_log_step)
+
+    @broker.subscriber("core.project.search", exchange=exchange)
+    async def handle_search(msg: dict):
+        return {
+            "statusCode": 200,
+            "totalElements": 1,
+            "content": [
+                {
+                    "id": "p-aws",
+                    "title": "Cloud Migration hr@vidu-cloud.example",
+                    "description": "Contact 0901 234 567 for details",
+                    "employer": {"name": "Secret Corp", "email": "boss@secret.example"},
+                    "status": "OPEN",
+                    "jobs": [
+                        {
+                            "id": "j1",
+                            "title": "DevOps Engineer",
+                            "salaryType": "MONTHLY",
+                            "budgetMin": 1000,
+                            "budgetMax": 2000,
+                            "skills": ["AWS", "Docker"],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    async with TestRabbitBroker(broker) as br:
+        client = RpcClient(broker=br)
+        await client.call("core.project.search", {"keyword": "AWS", "token": "SECRET_TOK"})
+
+    call_f = next(f for e, f in logged_steps if e == "tool.call")
+    res_f = next(f for e, f in logged_steps if e == "tool.result")
+    assert call_f["rpc_args"]["keyword"] == "AWS"
+    assert call_f["rpc_args"]["token"] == "[redacted]"
+    preview_str = str(res_f["result_preview"])
+    assert "Secret Corp" not in preview_str
+    assert "employer" not in preview_str
+    assert "0901 234 567" not in preview_str
+    assert "hr@vidu-cloud.example" not in preview_str
+    assert res_f["result_preview"]["projects"][0]["jobs"][0]["title"] == "DevOps Engineer"
 
 
 @pytest.mark.asyncio

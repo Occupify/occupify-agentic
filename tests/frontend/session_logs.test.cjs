@@ -191,3 +191,62 @@ test("safeEntry preserves diagnostic fields while stripping sensitive fields", (
   assert.equal(entry.message, undefined);
   assert.equal(entry.arguments, undefined);
 });
+
+test("safeEntry preserves Phase 2 structured fields while recursively stripping forbidden keys", () => {
+  const h = setup(); h.viewer.setSession("a");
+  h.sources[0].log({
+    ...event("a", 2),
+    event: "job_match.queries_built",
+    q0: "Backend Python FastAPI",
+    lexical: "python fastapi docker",
+    retrieval_mode: "hybrid_index",
+    experience_level: "INTERMEDIATE",
+    tool_call_id: "tc-1234",
+    roles_n: 2,
+    queries_n: 3,
+    dense_queries_n: 3,
+    dense_hits_n: 12,
+    lex_hits_n: 5,
+    pool_projects_n: 4,
+    pool_jobs_n: 6,
+    evaluated_jobs_n: 6,
+    fitting_projects_n: 2,
+    checked_n: 2,
+    open_n: 2,
+    exhausted: false,
+    queries: ["q1", "q2"],
+    skills: ["Python", "FastAPI"],
+    target_roles: ["Backend Engineer"],
+    role_titles: ["Senior Dev"],
+    rpc_keywords: ["Python"],
+    open_projects: ["Project Alpha"],
+    dropped_projects: ["Project Beta"],
+    tool_args: { salary_type: "MONTHLY", token: "LEAK", nested: { employer: "LEAK_EMP", ok: true } },
+    tool_output: { outcome: "OK", itemCount: 2, prompt: "LEAK_PROMPT" },
+    rpc_args: { keyword: "AWS", api_key: "LEAK_API" },
+    result_preview: { total: 2, projects: [{ id: "p1", title: "Cloud", employer: "LEAK_EMP", jobs: [{ id: "j1", title: "DevOps" }] }] },
+    criteria: { salary_type: "MONTHLY" },
+    candidates: [{ job_title: "DevOps", project_title: "Cloud", cv_text: "LEAK_CV" }],
+    ranked_jobs: [{ job_title: "DevOps", score: 78, fits: true, secret: "LEAK_SECRET" }],
+  });
+  const entry = h.viewer.getEntries()[0];
+  assert.equal(entry.q0, "Backend Python FastAPI");
+  assert.equal(entry.exhausted, false);
+  assert.equal(entry.queries_n, 3);
+  assert.deepEqual(entry.queries, ["q1", "q2"]);
+  assert.deepEqual(entry.skills, ["Python", "FastAPI"]);
+  assert.deepEqual(entry.open_projects, ["Project Alpha"]);
+  assert.equal(entry.tool_args.salary_type, "MONTHLY");
+  assert.equal(entry.tool_args.nested.ok, true);
+  assert.equal(entry.tool_args.token, undefined);
+  assert.equal(entry.tool_args.nested.employer, undefined);
+  assert.equal(entry.tool_output.outcome, "OK");
+  assert.equal(entry.tool_output.prompt, undefined);
+  assert.equal(entry.rpc_args.keyword, "AWS");
+  assert.equal(entry.rpc_args.api_key, undefined);
+  assert.equal(entry.result_preview.projects[0].title, "Cloud");
+  assert.equal(entry.result_preview.projects[0].employer, undefined);
+  assert.equal(entry.candidates[0].cv_text, undefined);
+  assert.equal(entry.ranked_jobs[0].score, 78);
+  assert.equal(entry.ranked_jobs[0].secret, undefined);
+});

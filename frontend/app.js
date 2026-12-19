@@ -1377,11 +1377,62 @@
       ev.startsWith("job_sync.") ||
       ev.startsWith("role_policy.") ||
       ev.startsWith("tool.") ||
+      ev.startsWith("agent.tool_") ||
       ev === "pii.blocked"
     ) {
       return true;
     }
     return false;
+  }
+
+  function formatCompactArgs(obj, maxPairs = 5) {
+    if (!obj || typeof obj !== "object") return "";
+    const entries = Object.entries(obj).filter(([, v]) => v !== undefined && v !== null && v !== "");
+    if (!entries.length) return "(none)";
+    const parts = entries.slice(0, maxPairs).map(([k, v]) => {
+      if (Array.isArray(v)) return `${k}=[${v.slice(0, 4).join(", ")}${v.length > 4 ? "…" : ""}]`;
+      if (typeof v === "object") return `${k}=${JSON.stringify(v).slice(0, 80)}`;
+      if (typeof v === "string") return `${k}="${v.length > 50 ? v.slice(0, 49) + "…" : v}"`;
+      return `${k}=${v}`;
+    });
+    if (entries.length > maxPairs) parts.push(`+${entries.length - maxPairs} more`);
+    return parts.join(", ");
+  }
+
+  function formatProjectsPreview(preview, maxProjects = 3) {
+    if (!preview || typeof preview !== "object" || !Array.isArray(preview.projects) || !preview.projects.length) {
+      return "";
+    }
+    const items = preview.projects.slice(0, maxProjects).map(p => {
+      const name = p.title || p.id || "project";
+      const jn = Array.isArray(p.jobs) ? p.jobs.length : 0;
+      return jn ? `${name} (${jn} jobs)` : name;
+    });
+    const extra = preview.projects.length > maxProjects ? "…" : "";
+    return items.join(", ") + extra;
+  }
+
+  function formatToolOutputPreview(output) {
+    if (output === null || output === undefined) return "";
+    if (typeof output !== "object") return String(output).slice(0, 140);
+    if (typeof output.preview === "string") {
+      return `preview: ${output.preview.slice(0, 120)}${typeof output.chars === "number" ? ` (${output.chars} chars)` : ""}`;
+    }
+    if (Array.isArray(output.projects) && output.projects.length) {
+      const total = typeof output.total === "number" ? output.total : output.projects.length;
+      return `${total} projects: ${formatProjectsPreview(output)}`;
+    }
+    const parts = [];
+    if (output.outcome) parts.push(`outcome: ${output.outcome}`);
+    if (typeof output.itemCount === "number") parts.push(`${output.itemCount} items`);
+    else if (Array.isArray(output.items)) parts.push(`${output.items.length} items`);
+    if (parts.length) return parts.join(" · ");
+    return formatCompactArgs(output, 4);
+  }
+
+  function formatScorePct(score) {
+    if (typeof score !== "number" || !Number.isFinite(score)) return "?";
+    return score > 0 && score <= 1 ? `${Math.round(score * 100)}%` : `${Math.round(score)}%`;
   }
 
   function summarizeEntryDetail(entry) {
@@ -1390,8 +1441,24 @@
     if (entry.stage) parts.push(entry.stage);
     if (entry.last_stage && !entry.stage) parts.push(`last: ${entry.last_stage}`);
     if (entry.tool || entry.tool_name) parts.push(entry.tool || entry.tool_name);
+    if (entry.rpc_args && typeof entry.rpc_args === "object") {
+      const compact = formatCompactArgs(entry.rpc_args, 2);
+      if (compact && compact !== "(none)") parts.push(compact);
+    } else if (entry.tool_args && typeof entry.tool_args === "object") {
+      const compact = formatCompactArgs(entry.tool_args, 2);
+      if (compact && compact !== "(none)") parts.push(compact);
+    }
+    if (entry.q0) parts.push(`q0:"${entry.q0.slice(0, 48)}"`);
     if (entry.ok === false) parts.push("FAIL");
     if (typeof entry.result_count === "number") parts.push(`count:${entry.result_count}`);
+    if (entry.result_preview) {
+      const pTxt = formatProjectsPreview(entry.result_preview, 2);
+      if (pTxt) parts.push(pTxt);
+    }
+    if (Array.isArray(entry.ranked_jobs) && entry.ranked_jobs.length) {
+      const top = entry.ranked_jobs[0];
+      parts.push(`#1 ${top.job_title || "?"} (${formatScorePct(top.score)})`);
+    }
     if (entry.outcome) parts.push(entry.outcome);
     if (entry.status) parts.push(entry.status);
     if (entry.reason) parts.push(entry.reason);
@@ -1499,11 +1566,87 @@
         parts.push(`error: ${entry.error_code}`);
       }
       subText = parts.join(" · ");
+    } else if (ev === "job_match.profile_extracted") {
+      el.classList.add("trace-profile");
+      badgeText = "PROFILE";
+      titleText = `Profile extracted (${entry.skills_n ?? 0} skills${entry.experience_level ? ` · ${entry.experience_level}` : ""})`;
+      const parts = [];
+      if (Array.isArray(entry.target_roles) && entry.target_roles.length) {
+        parts.push(`roles: [${entry.target_roles.join(", ")}]`);
+      }
+      if (Array.isArray(entry.skills) && entry.skills.length) {
+        parts.push(`skills: ${entry.skills.slice(0, 8).join(", ")}${(entry.skills_n || entry.skills.length) > 8 ? "…" : ""}`);
+      }
+      subText = parts.join(" · ");
+    } else if (ev === "job_match.queries_built") {
+      el.classList.add("trace-query");
+      badgeText = "QUERY";
+      const qCount = entry.queries_n ?? (Array.isArray(entry.queries) ? entry.queries.length : 0);
+      titleText = `Built ${qCount} search queries`;
+      const parts = [`q0: "${entry.q0 || ""}"`];
+      if (entry.criteria && typeof entry.criteria === "object" && Object.keys(entry.criteria).length) {
+        parts.push(`filters: ${JSON.stringify(entry.criteria)}`);
+      }
+      subText = parts.join(" · ");
+    } else if (ev === "job_match.retrieved") {
+      el.classList.add("trace-search");
+      badgeText = "SEARCH";
+      titleText = `Retrieved ${entry.pool_jobs_n ?? 0} jobs / ${entry.pool_projects_n ?? 0} projects (${entry.retrieval_mode || "search"})`;
+      const parts = [];
+      if (Array.isArray(entry.rpc_keywords) && entry.rpc_keywords.length) {
+        parts.push(`keywords: [${entry.rpc_keywords.join(", ")}]`);
+      } else if (typeof entry.dense_hits_n === "number" || typeof entry.lex_hits_n === "number") {
+        parts.push(`dense_hits: ${entry.dense_hits_n ?? 0} · lex_hits: ${entry.lex_hits_n ?? 0}`);
+      }
+      if (Array.isArray(entry.candidates) && entry.candidates.length) {
+        const jobNames = entry.candidates.slice(0, 3).map(c => c.job_title || c.project_title || c.job_id).filter(Boolean);
+        if (jobNames.length) parts.push(`→ ${jobNames.join(", ")}${entry.candidates.length > 3 ? "…" : ""}`);
+      }
+      subText = parts.join(" · ");
+    } else if (ev === "job_match.scored") {
+      el.classList.add("trace-score");
+      badgeText = "SCORE";
+      titleText = `Scored ${entry.evaluated_jobs_n ?? 0} jobs → ${entry.fitting_projects_n ?? 0} fitting projects`;
+      if (Array.isArray(entry.ranked_jobs) && entry.ranked_jobs.length) {
+        subText = entry.ranked_jobs.slice(0, 3).map((j, idx) =>
+          `#${idx + 1} ${j.job_title || "?"} (${formatScorePct(j.score)} ${j.fits ? "✓" : "✗"})`
+        ).join(" · ");
+      }
+    } else if (ev === "job_match.freshness_checked") {
+      el.classList.add("trace-verify");
+      badgeText = "VERIFY";
+      titleText = `Freshness verified: ${entry.open_n ?? 0}/${entry.checked_n ?? 0} open`;
+      const parts = [];
+      if (Array.isArray(entry.open_projects) && entry.open_projects.length) {
+        parts.push(`open: ${entry.open_projects.join(", ")}`);
+      }
+      if (Array.isArray(entry.dropped_projects) && entry.dropped_projects.length) {
+        parts.push(`dropped: ${entry.dropped_projects.join(", ")}`);
+      }
+      subText = parts.join(" · ");
+    } else if (ev === "agent.tool_call") {
+      el.classList.add("trace-tool");
+      badgeText = "TOOL";
+      titleText = `Agent tool call → ${entry.tool_name || "tool"}`;
+      subText = `args: ${formatCompactArgs(entry.tool_args) || "(none)"}`;
+    } else if (ev === "agent.tool_result") {
+      el.classList.add("trace-tool");
+      badgeText = "TOOL";
+      const failed = entry.ok === false;
+      if (failed) el.classList.add("log-error");
+      const statusTxt = `${failed ? "RETRY/FAIL" : "OK"}${entry.ms !== undefined ? ` · ${entry.ms}ms` : ""}`;
+      titleText = `Agent tool result ← ${entry.tool_name || "tool"} (${statusTxt})`;
+      subText = failed ? (entry.reason || "tool error") : formatToolOutputPreview(entry.tool_output);
     } else if (ev === "tool.call") {
       el.classList.add("trace-rpc");
       badgeText = "RPC";
       titleText = `RPC call → ${entry.tool || entry.tool_name || "tool"}`;
-      if (Array.isArray(entry.arg_keys) && entry.arg_keys.length) {
+      const rpcArgsText = entry.rpc_args && typeof entry.rpc_args === "object"
+        ? formatCompactArgs(entry.rpc_args)
+        : "";
+      if (rpcArgsText && rpcArgsText !== "(none)") {
+        subText = rpcArgsText;
+      } else if (Array.isArray(entry.arg_keys) && entry.arg_keys.length) {
         subText = `args: [${entry.arg_keys.join(", ")}]`;
       }
     } else if (ev === "tool.result") {
@@ -1512,12 +1655,13 @@
       const failed = entry.ok === false;
       if (failed) el.classList.add("log-error");
       const statusLabel = failed ? (entry.error_code || "FAILED") : "OK";
-      titleText = `RPC result ← ${entry.tool || entry.tool_name || "tool"} (${statusLabel})`;
+      titleText = `RPC result ← ${entry.tool || entry.tool_name || "tool"} (${statusLabel} · ${entry.ms ?? "—"}ms)`;
       const parts = [
-        `${entry.ms ?? "—"}ms`,
-        `count: ${entry.result_count ?? "—"}`,
+        `${entry.result_count ?? 0} results`,
         `status: ${entry.status_code ?? "—"}`,
       ];
+      const previewTxt = formatProjectsPreview(entry.result_preview, 3);
+      if (previewTxt) parts.push(`→ ${previewTxt}`);
       subText = parts.join(" · ");
     } else if (ev === "pii.blocked") {
       el.classList.add("log-error");

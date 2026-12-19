@@ -6,6 +6,7 @@ from typing import Any
 from faststream.rabbit import RabbitBroker
 
 from app.core.config import get_settings
+from app.core.log_sanitize import sanitize_tool_args, summarize_project_or_job_payload
 from app.core.logging import get_current_context, log_step
 from app.messaging.broker import get_broker
 from app.messaging.topology import RPC_EXCHANGE
@@ -51,6 +52,7 @@ class RpcClient:
             tool_call_id=tool_call_id,
             ids=log_ids,
             arg_keys=list(args.keys()),
+            rpc_args=sanitize_tool_args(args),
         )
 
         try:
@@ -122,6 +124,7 @@ class RpcClient:
                 status_code = 400
 
             if envelope.get("ok", True):
+                data_for_preview = envelope.get("data", decoded)
                 log_step(
                     "tool.result",
                     tool=routing_key,
@@ -131,6 +134,7 @@ class RpcClient:
                     status_code=status_code,
                     result_count=result_count,
                     result_bytes=result_bytes,
+                    result_preview=summarize_project_or_job_payload(data_for_preview),
                 )
             else:
                 err = envelope.get("error", {})

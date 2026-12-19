@@ -16,7 +16,14 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UsageLimitExceeded,
 )
-from pydantic_ai.messages import ModelMessagesTypeAdapter, TextPart, repair_messages
+from pydantic_ai.messages import (
+    ModelMessagesTypeAdapter,
+    RetryPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    repair_messages,
+)
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -30,6 +37,7 @@ from app.core.errors import (
     ContentFilteredError,
     LlmUnavailableError,
 )
+from app.core.log_sanitize import sanitize_text, sanitize_tool_args, sanitize_tool_output
 from app.core.logging import _context, bind_context, get_current_context, log_step
 from app.core.pricing import calculate_token_cost
 from app.db.repositories.runs import RunRepository
@@ -291,6 +299,133 @@ async def _setup_run(
     return ctx
 
 
+_SUPPRESSED_TOOL_LOG_USE_CASES: frozenset[str] = frozenset({"uc5", "uc5_v2"})
+
+
+def _get_output_tool_names(agent: Agent) -> set[str]:
+    names: set[str] = {"final_result"}
+    toolset = getattr(agent, "_output_toolset", None)
+    if toolset is None:
+        schema = getattr(agent, "_output_schema", None)
+        toolset = getattr(schema, "toolset", None) if schema is not None else None
+    if toolset is not None:
+        processors = getattr(toolset, "processors", None)
+        if isinstance(processors, dict):
+            names.update(str(k) for k in processors.keys())
+        tool_defs = getattr(toolset, "_tool_defs", None)
+        if isinstance(tool_defs, (list, tuple)):
+            for td in tool_defs:
+                td_name = getattr(td, "name", None)
+                if td_name:
+                    names.add(str(td_name))
+    return names
+
+
+def _is_output_tool(tool_name: str | None, output_tools: set[str]) -> bool:
+    if not tool_name:
+        return False
+    return (
+        tool_name == "final_result"
+        or tool_name.startswith("final_result")
+        or tool_name in output_tools
+    )
+
+
+def _emit_tool_call_parts(
+    ctx: _RunContext,
+    parts: Any,
+    output_tools: set[str],
+    tool_timers: dict[str, float],
+    logged_call_ids: set[str],
+) -> None:
+    for part in parts or ():
+        if not isinstance(part, ToolCallPart):
+            continue
+        if _is_output_tool(part.tool_name, output_tools):
+            continue
+        call_id = part.tool_call_id or ""
+        dedup_key = call_id or f"{part.tool_name}:{len(logged_call_ids)}"
+        if dedup_key in logged_call_ids:
+            continue
+        logged_call_ids.add(dedup_key)
+        if call_id:
+            tool_timers[call_id] = time.perf_counter()
+        ctx.record_step(
+            "agent.tool_call",
+            tool_name=part.tool_name,
+            tool_call_id=call_id,
+            tool_args=sanitize_tool_args(part.args),
+        )
+
+
+def _emit_tool_return_parts(
+    ctx: _RunContext,
+    parts: Any,
+    output_tools: set[str],
+    tool_timers: dict[str, float],
+    logged_return_ids: set[str],
+) -> None:
+    for part in parts or ():
+        if isinstance(part, ToolReturnPart):
+            if _is_output_tool(part.tool_name, output_tools):
+                continue
+            call_id = part.tool_call_id or ""
+            dedup_key = f"ret:{call_id}" if call_id else f"ret:{part.tool_name}:{len(logged_return_ids)}"
+            if dedup_key in logged_return_ids:
+                continue
+            logged_return_ids.add(dedup_key)
+            started = tool_timers.pop(call_id, None) if call_id else None
+            t_ms = int((time.perf_counter() - started) * 1000) if started is not None else 0
+            ctx.record_step(
+                "agent.tool_result",
+                tool_name=part.tool_name,
+                tool_call_id=call_id,
+                ok=True,
+                ms=t_ms,
+                tool_output=sanitize_tool_output(part.tool_name, part.content),
+            )
+        elif isinstance(part, RetryPromptPart):
+            if _is_output_tool(part.tool_name, output_tools):
+                continue
+            call_id = part.tool_call_id or ""
+            dedup_key = f"retry:{call_id}" if call_id else f"retry:{part.tool_name}:{len(logged_return_ids)}"
+            if dedup_key in logged_return_ids:
+                continue
+            logged_return_ids.add(dedup_key)
+            started = tool_timers.pop(call_id, None) if call_id else None
+            t_ms = int((time.perf_counter() - started) * 1000) if started is not None else 0
+            ctx.record_step(
+                "agent.tool_result",
+                level=logging.WARNING,
+                tool_name=part.tool_name or "unknown",
+                tool_call_id=call_id,
+                ok=False,
+                ms=t_ms,
+                reason=sanitize_text(str(part.content), 200),
+            )
+
+
+def _emit_tools_from_messages(
+    ctx: _RunContext,
+    messages: list[Any],
+    output_tools: set[str],
+    tool_timers: dict[str, float],
+    logged_call_ids: set[str],
+    logged_return_ids: set[str],
+    *,
+    emit_calls: bool = True,
+    emit_returns: bool = True,
+) -> None:
+    for msg in messages or ():
+        parts = getattr(msg, "parts", None)
+        if not parts:
+            continue
+        if emit_calls:
+            _emit_tool_call_parts(ctx, parts, output_tools, tool_timers, logged_call_ids)
+        if emit_returns:
+            _emit_tool_return_parts(ctx, parts, output_tools, tool_timers, logged_return_ids)
+
+
 def _check_context_window(all_messages: list[Any]) -> None:
     for m in all_messages:
         provider_details = getattr(m, "provider_details", None) or {}
@@ -424,6 +559,16 @@ async def run_agent(
                 all_new = res.new_messages()
                 _check_context_window(all_new)
 
+                if use_case not in _SUPPRESSED_TOOL_LOG_USE_CASES:
+                    _emit_tools_from_messages(
+                        ctx,
+                        all_new,
+                        _get_output_tool_names(agent),
+                        {},
+                        set(),
+                        set(),
+                    )
+
                 usage_result = last_usage
                 u = _extract_usage_fields(usage_result, ctx.model_name)
                 ctx.record_step("llm.response", **u)
@@ -511,8 +656,21 @@ async def stream_agent(
                     model_settings=ctx.model_settings,
                 ) as agent_run:
                     streamed_this_turn = False
+                    should_log_tools = use_case not in _SUPPRESSED_TOOL_LOG_USE_CASES
+                    output_tools = _get_output_tool_names(agent) if should_log_tools else set()
+                    tool_timers: dict[str, float] = {}
+                    logged_call_ids: set[str] = set()
+                    logged_return_ids: set[str] = set()
                     async for node in agent_run:
                         if isinstance(node, _agent_graph.ModelRequestNode):
+                            if should_log_tools:
+                                _emit_tool_return_parts(
+                                    ctx,
+                                    getattr(node.request, "parts", None),
+                                    output_tools,
+                                    tool_timers,
+                                    logged_return_ids,
+                                )
                             model = getattr(agent, "model", None)
                             if hasattr(agent_run.ctx.deps, "model"):
                                 model = agent_run.ctx.deps.model
@@ -528,6 +686,14 @@ async def stream_agent(
                             else:
                                 streamed_this_turn = False
                         elif isinstance(node, _agent_graph.CallToolsNode):
+                            if should_log_tools:
+                                _emit_tool_call_parts(
+                                    ctx,
+                                    getattr(node.model_response, "parts", None),
+                                    output_tools,
+                                    tool_timers,
+                                    logged_call_ids,
+                                )
                             if not streamed_this_turn:
                                 for part in node.model_response.parts:
                                     if isinstance(part, TextPart) and part.content:
@@ -537,6 +703,16 @@ async def stream_agent(
                     all_new = agent_run.new_messages()
                     last_usage = agent_run.usage
                     _check_context_window(all_new)
+
+                    if should_log_tools:
+                        _emit_tools_from_messages(
+                            ctx,
+                            all_new,
+                            output_tools,
+                            tool_timers,
+                            logged_call_ids,
+                            logged_return_ids,
+                        )
 
                     usage = last_usage
                     u = _extract_usage_fields(usage, ctx.model_name)

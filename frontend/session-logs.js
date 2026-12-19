@@ -6,16 +6,49 @@
   "use strict";
   const LIMIT = 1000;
   // Intentionally no message/exception/arguments/prompt/headers/env/user_id/raw output.
-  const STRINGS = ["ts", "event", "level", "session_id", "run_id", "correlation_id", "trace_id", "parent_run_id", "use_case", "agent_role", "stage", "prev_stage", "last_stage", "tool", "status", "reason", "source", "mode", "operation", "error_type", "error_code", "tool_name", "trace_event", "trace_status", "capture_status", "model", "lang", "target_agent", "stop_reason", "outcome", "project_id", "routing_key", "role", "target_name"];
-  const NUMBERS = ["tokens_in", "tokens_out", "tokens_reasoning", "tokens_total", "requests", "request_limit", "latency_ms", "ms", "prev_ms", "result_count", "result_bytes", "cost_usd", "cost_vnd", "steps", "prompt_chars", "revision_before", "revision_after", "committed_revision", "change_count", "issue_count", "messages", "status_code", "trace_seq", "ranked_n", "rejected_hallucinations", "skills_n", "projects_n", "classified_n", "filtered_n", "explained_n", "jobs_n"];
+  const STRINGS = ["ts", "event", "level", "session_id", "run_id", "correlation_id", "trace_id", "parent_run_id", "use_case", "agent_role", "stage", "prev_stage", "last_stage", "tool", "status", "reason", "source", "mode", "operation", "error_type", "error_code", "tool_name", "tool_call_id", "trace_event", "trace_status", "capture_status", "model", "lang", "target_agent", "stop_reason", "outcome", "project_id", "routing_key", "role", "target_name", "q0", "lexical", "retrieval_mode", "experience_level"];
+  const NUMBERS = ["tokens_in", "tokens_out", "tokens_reasoning", "tokens_total", "requests", "request_limit", "latency_ms", "ms", "prev_ms", "result_count", "result_bytes", "cost_usd", "cost_vnd", "steps", "prompt_chars", "revision_before", "revision_after", "committed_revision", "change_count", "issue_count", "messages", "status_code", "trace_seq", "ranked_n", "rejected_hallucinations", "skills_n", "roles_n", "projects_n", "classified_n", "filtered_n", "explained_n", "jobs_n", "queries_n", "dense_queries_n", "dense_hits_n", "lex_hits_n", "pool_projects_n", "pool_jobs_n", "evaluated_jobs_n", "fitting_projects_n", "checked_n", "open_n"];
+  const BOOLEANS = ["reranker_available", "ok", "exhausted"];
+  const STRING_ARRAYS = ["targets", "arg_keys", "queries", "skills", "target_roles", "role_titles", "rpc_keywords", "open_projects", "dropped_projects"];
+  const STRUCTURED_KEYS = ["tool_args", "tool_output", "rpc_args", "result_preview", "criteria", "candidates", "ranked_jobs"];
+  const FORBIDDEN_STRUCTURED_KEY = /^(authorization|api_?key|token|secret|password|prompt|message|exception|user_?id|employer|cv_?text|raw_?text|cleaned_?text|jd_?text|fact)$/i;
+  function sanitizeStructured(val, depth = 0) {
+    if (val === null || val === undefined) return val;
+    if (typeof val === "boolean") return val;
+    if (typeof val === "number") return Number.isFinite(val) ? val : undefined;
+    if (typeof val === "string") return val.length > 300 ? val.slice(0, 299) + "…" : val;
+    if (depth >= 4) return "[truncated]";
+    if (Array.isArray(val)) {
+      return val.slice(0, 15).map(item => sanitizeStructured(item, depth + 1)).filter(v => v !== undefined);
+    }
+    if (typeof val === "object") {
+      const out = {};
+      let count = 0;
+      for (const [k, v] of Object.entries(val)) {
+        if (count >= 16) break;
+        if (FORBIDDEN_STRUCTURED_KEY.test(k)) continue;
+        const cleaned = sanitizeStructured(v, depth + 1);
+        if (cleaned !== undefined) { out[k] = cleaned; count++; }
+      }
+      return out;
+    }
+    return undefined;
+  }
   function safeEntry(raw) {
     const entry = {};
     for (const key of STRINGS) if (typeof raw[key] === "string") entry[key] = raw[key];
     for (const key of NUMBERS) if (typeof raw[key] === "number" && Number.isFinite(raw[key])) entry[key] = raw[key];
-    if (typeof raw.reranker_available === "boolean") entry.reranker_available = raw.reranker_available;
-    if (typeof raw.ok === "boolean") entry.ok = raw.ok;
-    if (Array.isArray(raw.targets)) entry.targets = raw.targets.filter(v => typeof v === "string").slice(0, 16);
-    if (Array.isArray(raw.arg_keys)) entry.arg_keys = raw.arg_keys.filter(v => typeof v === "string").slice(0, 16);
+    for (const key of BOOLEANS) if (typeof raw[key] === "boolean") entry[key] = raw[key];
+    for (const key of STRING_ARRAYS) {
+      if (Array.isArray(raw[key])) {
+        entry[key] = raw[key].filter(v => typeof v === "string").slice(0, 25).map(v => (v.length > 300 ? v.slice(0, 299) + "…" : v));
+      }
+    }
+    for (const key of STRUCTURED_KEYS) {
+      if (raw[key] !== undefined && raw[key] !== null && typeof raw[key] === "object") {
+        entry[key] = sanitizeStructured(raw[key], 0);
+      }
+    }
     return entry;
   }
 

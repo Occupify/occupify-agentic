@@ -230,7 +230,7 @@ test("Activity Trace and Raw Logs display stage, RPC tool, and interrupted warni
   assert.ok(traceText.includes("s2_profile"));
   assert.ok(traceText.includes("prev (s0a_precheck): 45ms"));
   assert.ok(traceText.includes("search_projects"));
-  assert.ok(traceText.includes("count: 10"));
+  assert.ok(traceText.includes("10 results"));
   assert.ok(traceText.includes("Run interrupted (5200ms)"));
   assert.ok(traceText.includes("client_disconnected"));
   assert.ok(traceText.includes("last_stage: s2_profile"));
@@ -240,4 +240,39 @@ test("Activity Trace and Raw Logs display stage, RPC tool, and interrupted warni
   assert.ok(rawText.includes("client_disconnected"));
   assert.equal(h.doc.getElementById("stat-tokens-in").textContent, "100");
   assert.equal(h.doc.getElementById("stat-tokens-out").textContent, "20");
+});
+
+test("Activity Trace and Raw Logs render Phase 2 tool args, RPC previews, queries, retrieval, scores, and freshness", async () => {
+  const h = await loadUI([{ id: "a", title: "A" }]);
+  const src = h.sources[0];
+  const emit = e => src.listeners.log({ data: JSON.stringify({ session_id: "a", level: "INFO", ...e }) });
+  emit({ ts: "2026-12-19T10:01:01.000Z", event: "agent.tool_call", tool_name: "match_jobs_for_cv", tool_args: { salary_type: "MONTHLY", lang: "vi" } });
+  emit({ ts: "2026-12-19T10:01:02.000Z", event: "job_match.profile_extracted", skills_n: 9, experience_level: "INTERMEDIATE", target_roles: ["Cloud Engineer"], skills: ["AWS", "Docker", "Kubernetes"] });
+  emit({ ts: "2026-12-19T10:01:03.000Z", event: "job_match.queries_built", queries_n: 3, q0: "Cloud Engineer AWS Docker", criteria: { salary_type: "MONTHLY" } });
+  emit({ ts: "2026-12-19T10:01:04.000Z", event: "tool.call", tool: "core.project.search", rpc_args: { keyword: "AWS" }, arg_keys: ["keyword"] });
+  emit({ ts: "2026-12-19T10:01:05.000Z", event: "tool.result", tool: "core.project.search", ok: true, ms: 85, result_count: 2, status_code: 200, result_preview: { total: 2, projects: [{ id: "p1", title: "Di chuyển hệ thống lên AWS", jobs: [{ id: "j1", title: "DevOps" }, { id: "j2", title: "SRE" }] }] } });
+  emit({ ts: "2026-12-19T10:01:06.000Z", event: "job_match.retrieved", retrieval_mode: "core_rpc_fallback", pool_jobs_n: 2, pool_projects_n: 1, rpc_keywords: ["AWS", "Docker"], candidates: [{ job_title: "Cloud/DevOps" }] });
+  emit({ ts: "2026-12-19T10:01:07.000Z", event: "job_match.scored", evaluated_jobs_n: 3, fitting_projects_n: 2, ranked_jobs: [{ job_title: "Cloud/DevOps", score: 78, fits: true }, { job_title: "Data Engineer", score: 58, fits: true }, { job_title: "Node.js", score: 31, fits: false }] });
+  emit({ ts: "2026-12-19T10:01:08.000Z", event: "job_match.freshness_checked", open_n: 1, checked_n: 2, open_projects: ["Di chuyển hệ thống lên AWS"], dropped_projects: ["Closed Project"] });
+  emit({ ts: "2026-12-19T10:01:09.000Z", event: "agent.tool_result", tool_name: "match_jobs_for_cv", ok: true, ms: 1200, tool_output: { outcome: "OK", itemCount: 1 } });
+
+  const traceText = h.doc.getElementById("trace-feed").textContent;
+  assert.ok(traceText.includes("Agent tool call → match_jobs_for_cv"));
+  assert.ok(traceText.includes('salary_type="MONTHLY"'));
+  assert.ok(traceText.includes("Profile extracted (9 skills · INTERMEDIATE)"));
+  assert.ok(traceText.includes("Built 3 search queries"));
+  assert.ok(traceText.includes('q0: "Cloud Engineer AWS Docker"'));
+  assert.ok(traceText.includes('keyword="AWS"'));
+  assert.ok(traceText.includes("Di chuyển hệ thống lên AWS (2 jobs)"));
+  assert.ok(traceText.includes("keywords: [AWS, Docker]"));
+  assert.ok(traceText.includes("#1 Cloud/DevOps (78% ✓)"));
+  assert.ok(traceText.includes("#3 Node.js (31% ✗)"));
+  assert.ok(traceText.includes("Freshness verified: 1/2 open"));
+  assert.ok(traceText.includes("dropped: Closed Project"));
+  assert.ok(traceText.includes("outcome: OK · 1 items"));
+
+  const rawText = h.doc.getElementById("log-table-body").textContent;
+  assert.ok(rawText.includes('keyword="AWS"'));
+  assert.ok(rawText.includes('q0:"Cloud Engineer AWS Docker"'));
+  assert.ok(rawText.includes("#1 Cloud/DevOps (78%)"));
 });

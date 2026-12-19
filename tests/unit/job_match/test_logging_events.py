@@ -219,3 +219,128 @@ async def test_stream_agent_cancelled_emits_warning_interrupted(mock_user, log_c
         assert rec.get("last_stage") == "s2_profile"
     finally:
         bind_context(session_id=None, stage=None)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_emits_phase2_observability_events(mock_user, log_capture):
+    pdf_bytes = Path("evals/uc4/personas/cv-a.pdf").read_bytes()
+    state = RunState(run_id="run-test-phase2")
+
+    await run_pipeline(
+        state=state,
+        pdf_bytes=pdf_bytes,
+        user=mock_user,
+        core_rpc=MockCoreRpc(),
+        options=PipelineOptions(),
+    )
+
+    by_event: dict[str, list[dict]] = {}
+    for rec in log_capture.records:
+        ev = rec.get("event")
+        if ev:
+            by_event.setdefault(ev, []).append(rec)
+
+    assert "job_match.profile_extracted" in by_event
+    prof = by_event["job_match.profile_extracted"][-1]
+    assert prof["run_id"] == "run-test-phase2"
+    assert isinstance(prof["skills"], list) and prof["skills_n"] >= 2
+
+    assert "job_match.queries_built" in by_event
+    qb = by_event["job_match.queries_built"][-1]
+    assert qb["q0"]
+    assert isinstance(qb["queries"], list)
+    assert "lexical" in qb
+
+    assert "job_match.retrieved" in by_event
+    ret = by_event["job_match.retrieved"][-1]
+    assert ret["retrieval_mode"] == "core_rpc_fallback"
+    assert isinstance(ret["rpc_keywords"], list)
+    assert isinstance(ret["candidates"], list)
+
+    if "job_match.scored" in by_event:
+        sc = by_event["job_match.scored"][-1]
+        assert isinstance(sc["ranked_jobs"], list)
+        assert "evaluated_jobs_n" in sc
+        assert "fitting_projects_n" in sc
+
+    if "job_match.freshness_checked" in by_event:
+        fc = by_event["job_match.freshness_checked"][-1]
+        assert "open_n" in fc and "checked_n" in fc
+        assert isinstance(fc["open_projects"], list)
+
+
+@pytest.mark.asyncio
+async def test_runner_logs_real_tools_skips_final_result_and_suppresses_uc5(
+    mock_user, log_capture
+):
+    from pydantic import BaseModel
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.agents.deps import AgentDeps
+    from app.agents.runner import run_agent, stream_agent
+
+    # 1. stream_agent with a real function tool call + return
+    call_count = 0
+
+    async def tool_model(messages, _info: AgentInfo):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="lookup_jobs",
+                        args={"keyword": "AWS", "token": "SECRET_TOK"},
+                        tool_call_id="tc-1",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("Found AWS jobs.")])
+
+    chat_agent = Agent(FunctionModel(tool_model))
+
+    @chat_agent.tool_plain
+    def lookup_jobs(keyword: str, token: str = "") -> dict:
+        return {"outcome": "OK", "itemCount": 1, "keyword": keyword, "employer": "Hidden Corp"}
+
+    deps = AgentDeps(user=mock_user, session_id="tool-log-sess-1")
+    async for _ in stream_agent(chat_agent, "find aws", deps=deps, use_case="chat"):
+        pass
+
+    tc_events = [r for r in log_capture.records if r.get("event") == "agent.tool_call"]
+    tr_events = [r for r in log_capture.records if r.get("event") == "agent.tool_result"]
+    assert len(tc_events) == 1
+    assert tc_events[0]["tool_name"] == "lookup_jobs"
+    assert tc_events[0]["tool_args"]["keyword"] == "AWS"
+    assert tc_events[0]["tool_args"]["token"] == "[redacted]"
+    assert len(tr_events) == 1
+    assert tr_events[0]["ok"] is True
+    assert tr_events[0]["tool_output"]["outcome"] == "OK"
+    assert "Hidden Corp" not in json.dumps(tr_events[0])
+
+    # 2. run_agent with output_type must NOT log synthetic final_result tool
+    log_capture.records.clear()
+
+    class StructuredOut(BaseModel):
+        answer: str
+
+    def out_model(_messages, info: AgentInfo):
+        out_name = info.output_tools[0].name
+        return ModelResponse(parts=[ToolCallPart(out_name, {"answer": "ok"}, tool_call_id="out-1")])
+
+    struct_agent = Agent(FunctionModel(out_model), output_type=StructuredOut)
+    await run_agent(struct_agent, "hi", deps=deps, use_case="job_match")
+    assert not any(
+        r.get("event") in ("agent.tool_call", "agent.tool_result") for r in log_capture.records
+    )
+
+    # 3. uc5 / uc5_v2 must suppress agent.tool_call / agent.tool_result
+    log_capture.records.clear()
+    call_count = 0
+    async for _ in stream_agent(chat_agent, "draft", deps=deps, use_case="uc5_v2"):
+        pass
+    assert not any(
+        r.get("event") in ("agent.tool_call", "agent.tool_result") for r in log_capture.records
+    )
