@@ -6,6 +6,7 @@ from typing import Any
 from app.agents import subagent
 from app.agents.deps import AgentDeps, CurrentUser
 from app.agents.runner import run_agent
+from app.core.logging import get_current_context
 from app.features.job_match.validators import (
     _build_rules_fallback,
     clean_output_pii,
@@ -97,9 +98,11 @@ async def assess_single_project(
         model_settings={"temperature": 0.0},
     )
 
+    ctx = get_current_context()
+    inherited_session_id = ctx.get("session_id") or "job_match_assessment"
     deps = AgentDeps(
         user=CurrentUser(user_id="system", email="system@example.com", role="USER"),
-        session_id="job_match_assessment",
+        session_id=inherited_session_id,
         agent_role="assessment",
         parent_run_id=parent_run_id,
     )

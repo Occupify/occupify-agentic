@@ -215,7 +215,14 @@ async def _setup_run(
     redact_errors: bool = False,
 ) -> _RunContext:
     settings = get_settings()
-    trace_id = str(uuid.uuid4())
+    prev_ctx = get_current_context()
+    effective_role = agent_role or getattr(deps, "agent_role", "primary")
+    effective_parent_run_id = parent_run_id or getattr(deps, "parent_run_id", None)
+    trace_id = (
+        prev_ctx["trace_id"]
+        if effective_parent_run_id and prev_ctx.get("trace_id")
+        else str(uuid.uuid4())
+    )
     run_id = str(uuid.uuid4())
     model_name = settings.GLM_MODEL
 
@@ -234,9 +241,6 @@ async def _setup_run(
             raise AppError(
                 500, "Failed to load conversation history.", "HISTORY_PARSE_FAILED"
             ) from exc
-
-    effective_role = agent_role or getattr(deps, "agent_role", "primary")
-    effective_parent_run_id = parent_run_id or getattr(deps, "parent_run_id", None)
 
     bind_context(
         trace_id=trace_id,
@@ -485,107 +489,120 @@ async def stream_agent(
     use_case: str,
     history: list[Any] | None = None,
 ) -> AsyncIterator[AgentStreamMeta | AgentStreamDelta | AgentStreamDone]:
-    ctx = await _setup_run(deps, use_case, prompt, history)
-    yield AgentStreamMeta(run_id=ctx.run_id, model=ctx.model_name, trace_id=ctx.trace_id)
-    last_usage = None
-    with capture_run_messages() as captured_messages:
-        try:
-            ctx.record_step(
-                "llm.request",
-                model=ctx.model_name,
-                message_count=len(ctx.validated_history) + 1,
-            )
-            full_output_chunks: list[str] = []
-
-            async with agent.iter(
-                prompt,
-                message_history=ctx.validated_history,
-                deps=deps,
-                usage_limits=ctx.usage_limits,
-                model_settings=ctx.model_settings,
-            ) as agent_run:
-                streamed_this_turn = False
-                async for node in agent_run:
-                    if isinstance(node, _agent_graph.ModelRequestNode):
-                        model = getattr(agent, "model", None)
-                        if hasattr(agent_run.ctx.deps, "model"):
-                            model = agent_run.ctx.deps.model
-                        has_fn = getattr(model, "function", None) is not None
-                        has_stream_fn = getattr(model, "stream_function", None) is not None
-                        can_stream = not (has_fn and not has_stream_fn)
-                        if can_stream:
-                            async with node.stream(agent_run.ctx) as s:
-                                async for chunk in s.stream_text(delta=True, debounce_by=None):
-                                    full_output_chunks.append(chunk)
-                                    yield AgentStreamDelta(content=chunk)
-                            streamed_this_turn = True
-                        else:
-                            streamed_this_turn = False
-                    elif isinstance(node, _agent_graph.CallToolsNode):
-                        if not streamed_this_turn:
-                            for part in node.model_response.parts:
-                                if isinstance(part, TextPart) and part.content:
-                                    full_output_chunks.append(part.content)
-                                    yield AgentStreamDelta(content=part.content)
-
-                all_new = agent_run.new_messages()
-                last_usage = agent_run.usage
-                _check_context_window(all_new)
-
-                usage = last_usage
-                u = _extract_usage_fields(usage, ctx.model_name)
-                ctx.record_step("llm.response", **u)
-
-                user_msgs = all_new[:1] if all_new else []
-                asst_msgs = all_new[1:] if len(all_new) > 1 else []
-
-                user_json = (
-                    ModelMessagesTypeAdapter.dump_python(user_msgs, mode="json")
-                    if user_msgs
-                    else []
-                )
-                asst_json = (
-                    ModelMessagesTypeAdapter.dump_python(asst_msgs, mode="json")
-                    if asst_msgs
-                    else []
-                )
-
-                duration_ms, u = await _finish_run_success(deps, ctx, usage)
-
-                yield AgentStreamDone(
-                    output="".join(full_output_chunks),
-                    user_model_messages=user_json,
-                    assistant_model_messages=asst_json,
-                    tokens_in=u["tokens_in"],
-                    tokens_out=u["tokens_out"],
-                    latency_ms=duration_ms,
-                    run_id=ctx.run_id,
+    saved_context = get_current_context()
+    try:
+        ctx = await _setup_run(deps, use_case, prompt, history)
+        yield AgentStreamMeta(run_id=ctx.run_id, model=ctx.model_name, trace_id=ctx.trace_id)
+        last_usage = None
+        with capture_run_messages() as captured_messages:
+            try:
+                ctx.record_step(
+                    "llm.request",
                     model=ctx.model_name,
-                    cost_usd=u.get("cost_usd", 0.0),
-                    cost_vnd=u.get("cost_vnd", 0.0),
+                    message_count=len(ctx.validated_history) + 1,
                 )
+                full_output_chunks: list[str] = []
 
-        except asyncio.CancelledError:
-            import anyio
+                async with agent.iter(
+                    prompt,
+                    message_history=ctx.validated_history,
+                    deps=deps,
+                    usage_limits=ctx.usage_limits,
+                    model_settings=ctx.model_settings,
+                ) as agent_run:
+                    streamed_this_turn = False
+                    async for node in agent_run:
+                        if isinstance(node, _agent_graph.ModelRequestNode):
+                            model = getattr(agent, "model", None)
+                            if hasattr(agent_run.ctx.deps, "model"):
+                                model = agent_run.ctx.deps.model
+                            has_fn = getattr(model, "function", None) is not None
+                            has_stream_fn = getattr(model, "stream_function", None) is not None
+                            can_stream = not (has_fn and not has_stream_fn)
+                            if can_stream:
+                                async with node.stream(agent_run.ctx) as s:
+                                    async for chunk in s.stream_text(delta=True, debounce_by=None):
+                                        full_output_chunks.append(chunk)
+                                        yield AgentStreamDelta(content=chunk)
+                                streamed_this_turn = True
+                            else:
+                                streamed_this_turn = False
+                        elif isinstance(node, _agent_graph.CallToolsNode):
+                            if not streamed_this_turn:
+                                for part in node.model_response.parts:
+                                    if isinstance(part, TextPart) and part.content:
+                                        full_output_chunks.append(part.content)
+                                        yield AgentStreamDelta(content=part.content)
 
-            duration_ms = int((time.perf_counter() - ctx.start_time) * 1000)
-            usage_to_log = last_usage or _extract_usage_from_messages(captured_messages)
-            u = _extract_usage_fields(usage_to_log, ctx.model_name)
-            ctx.record_step("run.interrupted", ms=duration_ms, **u)
-            if deps.db:
-                with anyio.CancelScope(shield=True):
-                    repo = RunRepository(deps.db)
-                    await repo.finish_failed(
-                        run_id=ctx.run_id,
-                        error_message="Client disconnected (interrupted)",
-                        latency_ms=duration_ms,
-                        steps=ctx.steps_log,
+                    all_new = agent_run.new_messages()
+                    last_usage = agent_run.usage
+                    _check_context_window(all_new)
+
+                    usage = last_usage
+                    u = _extract_usage_fields(usage, ctx.model_name)
+                    ctx.record_step("llm.response", **u)
+
+                    user_msgs = all_new[:1] if all_new else []
+                    asst_msgs = all_new[1:] if len(all_new) > 1 else []
+
+                    user_json = (
+                        ModelMessagesTypeAdapter.dump_python(user_msgs, mode="json")
+                        if user_msgs
+                        else []
                     )
-            raise
+                    asst_json = (
+                        ModelMessagesTypeAdapter.dump_python(asst_msgs, mode="json")
+                        if asst_msgs
+                        else []
+                    )
 
-        except Exception as exc:
-            usage_to_log = last_usage or _extract_usage_from_messages(captured_messages)
-            await _finish_run_failed(deps, ctx, exc, usage=usage_to_log)
-            if isinstance(exc, AppError):
-                raise exc
-            raise _map_llm_exception(exc) from exc
+                    duration_ms, u = await _finish_run_success(deps, ctx, usage)
+
+                    yield AgentStreamDone(
+                        output="".join(full_output_chunks),
+                        user_model_messages=user_json,
+                        assistant_model_messages=asst_json,
+                        tokens_in=u["tokens_in"],
+                        tokens_out=u["tokens_out"],
+                        latency_ms=duration_ms,
+                        run_id=ctx.run_id,
+                        model=ctx.model_name,
+                        cost_usd=u.get("cost_usd", 0.0),
+                        cost_vnd=u.get("cost_vnd", 0.0),
+                    )
+
+            except asyncio.CancelledError:
+                import anyio
+
+                duration_ms = int((time.perf_counter() - ctx.start_time) * 1000)
+                usage_to_log = last_usage or _extract_usage_from_messages(captured_messages)
+                u = _extract_usage_fields(usage_to_log, ctx.model_name)
+                last_stage = get_current_context().get("stage")
+                ctx.record_step(
+                    "run.interrupted",
+                    level=logging.WARNING,
+                    ms=duration_ms,
+                    reason="client_disconnected",
+                    steps=len(ctx.steps_log),
+                    **({"last_stage": last_stage} if last_stage else {}),
+                    **u,
+                )
+                if deps.db:
+                    with anyio.CancelScope(shield=True):
+                        repo = RunRepository(deps.db)
+                        await repo.finish_failed(
+                            run_id=ctx.run_id,
+                            error_message="Client disconnected (interrupted)",
+                            latency_ms=duration_ms,
+                            steps=ctx.steps_log,
+                        )
+                raise
+
+            except Exception as exc:
+                usage_to_log = last_usage or _extract_usage_from_messages(captured_messages)
+                await _finish_run_failed(deps, ctx, exc, usage=usage_to_log)
+                if isinstance(exc, AppError):
+                    raise exc
+                raise _map_llm_exception(exc) from exc
+    finally:
+        _context.set(saved_context)

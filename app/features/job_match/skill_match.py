@@ -7,6 +7,7 @@ from app.agents import subagent
 from app.agents.budget import RunBudget
 from app.agents.deps import AgentDeps
 from app.agents.runner import run_agent
+from app.core.logging import get_current_context
 from app.core.security import CurrentUser
 from app.features.job_match.normalize import normalize_skill_name
 from app.features.job_match.ports import PipelineOptions
@@ -119,9 +120,11 @@ async def match_skills_for_project(
         prompt_mode=prompt_mode,
     )
 
+    ctx = get_current_context()
+    inherited_session_id = ctx.get("session_id") or str(uuid.uuid4())
     effective_deps = deps or AgentDeps(
         user=CurrentUser(user_id="job-match-user", role="ROLE_USER"),
-        session_id=str(uuid.uuid4()),
+        session_id=inherited_session_id,
         agent_role="skill_match",
         parent_run_id=parent_run_id,
     )

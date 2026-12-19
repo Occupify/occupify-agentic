@@ -146,3 +146,76 @@ async def test_run_emits_start_stage_end_with_totals(mock_user, log_capture):
     assert "tokens_in" in end_event
     assert "tokens_out" in end_event
     assert "cost_usd" in end_event
+    assert isinstance(end_event.get("ms"), int)
+
+
+@pytest.mark.asyncio
+async def test_subagents_inherit_parent_session_id_and_stage_timing(mock_user, log_capture):
+    from app.core.logging import get_current_context
+
+    bind_context(session_id="chat-session-parent-1")
+    try:
+        pdf_bytes = Path("evals/uc4/personas/cv-a.pdf").read_bytes()
+        state = RunState(run_id="run-test-logging-5")
+
+        await run_pipeline(
+            state=state,
+            pdf_bytes=pdf_bytes,
+            user=mock_user,
+            core_rpc=MockCoreRpc(),
+            options=PipelineOptions(),
+        )
+
+        llm_events = [
+            r for r in log_capture.records if r.get("event") in ("llm.request", "llm.response")
+        ]
+        assert llm_events
+        for event in llm_events:
+            assert event.get("session_id") == "chat-session-parent-1"
+
+        stage_events = [r for r in log_capture.records if r.get("event") == "job_match.stage"]
+        assert any("prev_stage" in ev and "prev_ms" in ev for ev in stage_events)
+        assert get_current_context().get("stage") is None
+    finally:
+        bind_context(session_id=None)
+
+
+@pytest.mark.asyncio
+async def test_stream_agent_cancelled_emits_warning_interrupted(mock_user, log_capture):
+    import asyncio
+
+    from pydantic_ai import Agent
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from app.agents.deps import AgentDeps
+    from app.agents.runner import stream_agent
+
+    async def slow_model(_messages, _info: AgentInfo):
+        await asyncio.sleep(5)
+        return "done"
+
+    agent = Agent(FunctionModel(slow_model))
+    deps = AgentDeps(user=mock_user, session_id="cancel-session-1")
+
+    bind_context(session_id="cancel-session-1", stage="s2_profile")
+    try:
+        async def consume():
+            async for _ in stream_agent(agent, "hello", deps=deps, use_case="chat"):
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        interrupted = [
+            r for r in log_capture.records if r.get("event") == "run.interrupted"
+        ]
+        assert interrupted
+        rec = interrupted[-1]
+        assert rec.get("level") == "WARNING"
+        assert rec.get("reason") == "client_disconnected"
+        assert rec.get("last_stage") == "s2_profile"
+    finally:
+        bind_context(session_id=None, stage=None)

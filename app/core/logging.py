@@ -12,7 +12,7 @@ from typing import Any
 
 from app.core.config import get_settings
 
-_LOG_BUFFER_MAX = 1000
+_LOG_BUFFER_MAX = 5000
 _log_buffer: deque[dict[str, Any]] = deque(maxlen=_LOG_BUFFER_MAX)
 _subscribers: set["LogSubscriber"] = set()
 _log_lock = threading.Lock()
@@ -119,6 +119,7 @@ class JSONFormatter(logging.Formatter):
             "parent_run_id",
             "tool_invocation_id",
             "agent_role",
+            "stage",
             "use_case",
             "session_id",
             "user_id",

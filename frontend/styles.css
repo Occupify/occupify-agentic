@@ -1223,7 +1223,17 @@ body {
 .trace-step[open] > .trace-summary::before { content: "▾"; }
 .log-metadata { font-size: 0.7rem; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 0.5rem; }
 .log-error { border-left-color: var(--accent-danger); background: rgba(239, 68, 68, 0.08); }
-.log-warning { border-left-color: var(--accent-warn); }
+.log-error .trace-badge { color: #fca5a5; border-color: rgba(239, 68, 68, 0.5); }
+.log-warning { border-left-color: var(--accent-warn); background: rgba(245, 158, 11, 0.08); }
+.log-warning .trace-badge { color: #fde047; border-color: rgba(245, 158, 11, 0.5); }
+.trace-step.trace-pipeline { border-left-color: #38bdf8; }
+.trace-step.trace-pipeline .trace-badge { color: #38bdf8; border-color: rgba(56, 189, 248, 0.45); }
+.trace-step.trace-stage { border-left-color: #a78bfa; }
+.trace-step.trace-stage .trace-badge { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.45); }
+.trace-step.trace-rpc { border-left-color: #34d399; }
+.trace-step.trace-rpc .trace-badge { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.45); }
+.log-detail-cell { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-detail-row td { background-color: var(--bg-primary); padding: 0.4rem 0.6rem; }
 .log-panel :is(button, input, summary):focus-visible, .trace-container:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
 @media (max-width: 1100px) {
   .app-container { flex-wrap: wrap; overflow-y: auto; }

@@ -186,3 +186,58 @@ test("late state/memory snapshot cannot overwrite a newer session's widget",asyn
   assert.notEqual(h.doc.getElementById("state-stage-badge").textContent,"OLD_STAGE");
   assert.equal(h.doc.getElementById("state-memory-items").querySelectorAll(".memory-pill").length,0);
 });
+
+test("Activity Trace and Raw Logs display stage, RPC tool, and interrupted warning details", async () => {
+  const h = await loadUI([{ id: "a", title: "A" }]);
+  const src = h.sources[0];
+  const sendLog = e => src.listeners.log({ data: JSON.stringify(e) });
+  sendLog({
+    ts: "2026-12-19T10:00:01.000Z",
+    level: "INFO",
+    event: "job_match.stage",
+    session_id: "a",
+    run_id: "r1",
+    stage: "s2_profile",
+    prev_stage: "s0a_precheck",
+    prev_ms: 45,
+  });
+  sendLog({
+    ts: "2026-12-19T10:00:02.000Z",
+    level: "INFO",
+    event: "tool.result",
+    session_id: "a",
+    run_id: "r1",
+    tool: "search_projects",
+    ok: true,
+    result_count: 10,
+    ms: 120,
+    status_code: 200,
+  });
+  sendLog({
+    ts: "2026-12-19T10:00:03.000Z",
+    level: "WARNING",
+    event: "run.interrupted",
+    session_id: "a",
+    run_id: "r1",
+    reason: "client_disconnected",
+    last_stage: "s2_profile",
+    steps: 3,
+    ms: 5200,
+    tokens_in: 100,
+    tokens_out: 20,
+  });
+  const traceText = h.doc.getElementById("trace-feed").textContent;
+  assert.ok(traceText.includes("s2_profile"));
+  assert.ok(traceText.includes("prev (s0a_precheck): 45ms"));
+  assert.ok(traceText.includes("search_projects"));
+  assert.ok(traceText.includes("count: 10"));
+  assert.ok(traceText.includes("Run interrupted (5200ms)"));
+  assert.ok(traceText.includes("client_disconnected"));
+  assert.ok(traceText.includes("last_stage: s2_profile"));
+  const rawText = h.doc.getElementById("log-table-body").textContent;
+  assert.ok(rawText.includes("s2_profile"));
+  assert.ok(rawText.includes("search_projects"));
+  assert.ok(rawText.includes("client_disconnected"));
+  assert.equal(h.doc.getElementById("stat-tokens-in").textContent, "100");
+  assert.equal(h.doc.getElementById("stat-tokens-out").textContent, "20");
+});

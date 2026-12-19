@@ -9,6 +9,7 @@ from app.agents import subagent
 from app.agents.budget import RunBudget
 from app.agents.deps import AgentDeps
 from app.agents.runner import run_agent
+from app.core.logging import get_current_context
 from app.core.security import CurrentUser
 from app.features.job_match.ports import PipelineOptions
 from app.features.job_match.schemas import JobMatchWarning, RunOutcome
@@ -168,9 +169,11 @@ async def extract_profile(
     wrapped_prompt, _ = _wrap_in_boundary(cleaned_cv)
     limits = budget.limits_for("profile")
 
+    ctx = get_current_context()
+    inherited_session_id = ctx.get("session_id") or str(uuid.uuid4())
     effective_deps = deps or AgentDeps(
         user=user,
-        session_id=str(uuid.uuid4()),
+        session_id=inherited_session_id,
         agent_role="profile",
         parent_run_id=parent_run_id,
     )

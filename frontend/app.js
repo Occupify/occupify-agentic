@@ -1247,23 +1247,41 @@
   }
 
   // --- Session-scoped process metadata, reusing the existing panel ---
+  const STAGE_LABELS = {
+    s0_extract_text: "Trích văn bản CV",
+    s0a_precheck: "Kiểm tra cấu trúc CV",
+    s2_profile: "LLM trích hồ sơ & kỹ năng",
+    s3_build_queries: "Dựng câu truy vấn",
+    s4_retrieval: "Tìm ứng viên công việc",
+    s5_rerank: "Rerank ngữ nghĩa",
+    s5b_skill_match: "LLM ghép kỹ năng",
+    s6_scoring: "Chấm điểm & lọc ngưỡng",
+    s7_search_agent: "Tìm mở rộng",
+    s8_freshness: "Kiểm tra job còn mở",
+    s9_assessment: "LLM viết nhận xét",
+    s10_finalize: "Chốt danh sách",
+  };
+
   function resetTokenStats(entries) {
     const byRun = new Map();
     for (const entry of entries || (sessionLogs ? sessionLogs.getEntries() : [])) {
       if (entry.session_id !== currentSessionId) continue;
-      if (entry.event !== "run.end") continue;
+      if (entry.event !== "run.end" && entry.event !== "run.interrupted" && entry.event !== "run.error") continue;
       const key = entry.run_id || JSON.stringify(entry);
-      if (!byRun.has(key) || entry.event === "run.end") byRun.set(key, entry);
+      const prev = byRun.get(key);
+      if (!prev || entry.event === "run.end") byRun.set(key, entry);
     }
     const usage = Array.from(byRun.values());
     function sum(field) {
       const values = usage.map(e => e[field]).filter(v => typeof v === "number");
       return values.length ? values.reduce((a, b) => a + b, 0) : "—";
     }
-    statTokensInEl.textContent = sum("tokens_in");
-    statTokensOutEl.textContent = sum("tokens_out");
+    const totalIn = sum("tokens_in");
+    const totalOut = sum("tokens_out");
+    statTokensInEl.textContent = totalIn;
+    statTokensOutEl.textContent = totalOut;
     statTokensReasoningEl.textContent = sum("tokens_reasoning");
-    statTokensTotalEl.textContent = usage.length && usage.every(e => typeof e.tokens_in === "number" && typeof e.tokens_out === "number") ? sum("tokens_in") + sum("tokens_out") : "—";
+    statTokensTotalEl.textContent = typeof totalIn === "number" && typeof totalOut === "number" ? totalIn + totalOut : "—";
   }
 
   function initLogs() {
@@ -1358,11 +1376,28 @@
       ev.startsWith("multi_agent.") ||
       ev.startsWith("job_sync.") ||
       ev.startsWith("role_policy.") ||
-      ev.startsWith("tool.")
+      ev.startsWith("tool.") ||
+      ev === "pii.blocked"
     ) {
       return true;
     }
     return false;
+  }
+
+  function summarizeEntryDetail(entry) {
+    const parts = [];
+    if (entry.agent_role && entry.agent_role !== "primary") parts.push(`[${entry.agent_role}]`);
+    if (entry.stage) parts.push(entry.stage);
+    if (entry.last_stage && !entry.stage) parts.push(`last: ${entry.last_stage}`);
+    if (entry.tool || entry.tool_name) parts.push(entry.tool || entry.tool_name);
+    if (entry.ok === false) parts.push("FAIL");
+    if (typeof entry.result_count === "number") parts.push(`count:${entry.result_count}`);
+    if (entry.outcome) parts.push(entry.outcome);
+    if (entry.status) parts.push(entry.status);
+    if (entry.reason) parts.push(entry.reason);
+    if (entry.error_code) parts.push(entry.error_code);
+    if (entry.source && entry.event && entry.event.startsWith("pii.")) parts.push(entry.source);
+    return parts.join(" · ");
   }
 
   function createTraceStepElement(entry) {
@@ -1381,21 +1416,118 @@
     }
 
     const ev = entry.event || "";
+    const role = entry.agent_role || "";
+    const rolePrefix = role && role !== "primary" ? `[${role}] ` : "";
+    const runShort = entry.run_id ? String(entry.run_id).slice(0, 8) : "";
+    const costPart = typeof entry.cost_usd === "number" && entry.cost_usd > 0 ? `$${entry.cost_usd.toFixed(5)}` : "";
+
     if (ev === "run.start") {
       badgeText = "RUN";
-      titleText = "Turn started";
-      if (entry.model) subText = `Model: ${entry.model}`;
+      titleText = role && role !== "primary" ? `Sub-agent [${role}] started` : "Turn started";
+      const parts = [];
+      if (entry.model) parts.push(`Model: ${entry.model}`);
+      if (typeof entry.prompt_chars === "number") parts.push(`${entry.prompt_chars} chars`);
+      if (runShort) parts.push(`run: ${runShort}`);
+      subText = parts.join(" · ");
     } else if (ev === "run.end") {
       badgeText = "DONE";
-      titleText = `Turn completed${entry.ms ? ` (${entry.ms}ms)` : ""}`;
-      subText = `Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`;
+      titleText = role && role !== "primary"
+        ? `[${role}] completed${entry.ms ? ` (${entry.ms}ms)` : ""}`
+        : `Turn completed${entry.ms ? ` (${entry.ms}ms)` : ""}`;
+      const parts = [`Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`];
+      if (typeof entry.steps === "number") parts.push(`${entry.steps} steps`);
+      if (costPart) parts.push(costPart);
+      subText = parts.join(" · ");
+    } else if (ev === "run.interrupted") {
+      el.classList.add("log-warning");
+      badgeText = "STOP";
+      titleText = `${rolePrefix}Run interrupted (${entry.ms ?? "—"}ms)`;
+      const parts = [];
+      if (entry.reason) parts.push(entry.reason);
+      if (entry.last_stage) parts.push(`last_stage: ${entry.last_stage}`);
+      if (typeof entry.steps === "number") parts.push(`${entry.steps} steps`);
+      parts.push(`Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`);
+      subText = parts.join(" · ");
+    } else if (ev === "run.error") {
+      el.classList.add("log-error");
+      badgeText = "ERROR";
+      titleText = `${rolePrefix}Run error: ${entry.error_type || entry.error_code || "failed"}`;
+      const parts = [];
+      if (entry.status_code !== undefined) parts.push(`status: ${entry.status_code}`);
+      if (entry.ms !== undefined) parts.push(`${entry.ms}ms`);
+      if (role) parts.push(`role: ${role}`);
+      subText = parts.join(" · ");
     } else if (ev === "llm.request") {
       badgeText = "LLM";
-      titleText = `Prompt sent to ${entry.model || "model"}`;
+      titleText = `${rolePrefix}Prompt sent to ${entry.model || "model"}`;
+      const parts = [];
+      if (typeof entry.messages === "number") parts.push(`${entry.messages} messages`);
+      if (typeof entry.prompt_chars === "number") parts.push(`${entry.prompt_chars} chars`);
+      subText = parts.join(" · ");
     } else if (ev === "llm.response") {
       badgeText = "LLM";
-      titleText = "LLM response received";
-      subText = `${entry.tokens_out ?? "—"} tokens${entry.ms ? ` · ${entry.ms}ms` : ""}`;
+      titleText = `${rolePrefix}LLM response`;
+      const parts = [`In: ${entry.tokens_in ?? "—"} / Out: ${entry.tokens_out ?? "—"} tokens`];
+      if (entry.ms !== undefined) parts.push(`${entry.ms}ms`);
+      if (costPart) parts.push(costPart);
+      subText = parts.join(" · ");
+    } else if (ev === "job_match.start") {
+      el.classList.add("trace-pipeline");
+      badgeText = "PIPELINE";
+      titleText = "Job Match pipeline started";
+      if (runShort) subText = `run: ${runShort}`;
+    } else if (ev === "job_match.stage") {
+      el.classList.add("trace-stage");
+      badgeText = "STAGE";
+      const label = STAGE_LABELS[entry.stage] || "";
+      titleText = `${entry.stage || "stage"}${label ? ` — ${label}` : ""}`;
+      if (entry.prev_stage && entry.prev_ms !== undefined) {
+        subText = `prev (${entry.prev_stage}): ${entry.prev_ms}ms`;
+      }
+    } else if (ev === "job_match.end") {
+      el.classList.add("trace-pipeline");
+      badgeText = "PIPELINE";
+      const outcomeLabel = entry.outcome || entry.status || "done";
+      titleText = `Job Match finished (${outcomeLabel}${entry.ms !== undefined ? ` · ${entry.ms}ms` : ""})`;
+      const parts = [];
+      if (entry.status) parts.push(`status: ${entry.status}`);
+      if (typeof entry.ranked_n === "number") parts.push(`ranked: ${entry.ranked_n}`);
+      parts.push(`Tokens: ${entry.tokens_in ?? "—"} in / ${entry.tokens_out ?? "—"} out`);
+      if (costPart) parts.push(costPart);
+      if (entry.error_code) {
+        el.classList.add("log-error");
+        parts.push(`error: ${entry.error_code}`);
+      }
+      subText = parts.join(" · ");
+    } else if (ev === "tool.call") {
+      el.classList.add("trace-rpc");
+      badgeText = "RPC";
+      titleText = `RPC call → ${entry.tool || entry.tool_name || "tool"}`;
+      if (Array.isArray(entry.arg_keys) && entry.arg_keys.length) {
+        subText = `args: [${entry.arg_keys.join(", ")}]`;
+      }
+    } else if (ev === "tool.result") {
+      el.classList.add("trace-rpc");
+      badgeText = "RPC";
+      const failed = entry.ok === false;
+      if (failed) el.classList.add("log-error");
+      const statusLabel = failed ? (entry.error_code || "FAILED") : "OK";
+      titleText = `RPC result ← ${entry.tool || entry.tool_name || "tool"} (${statusLabel})`;
+      const parts = [
+        `${entry.ms ?? "—"}ms`,
+        `count: ${entry.result_count ?? "—"}`,
+        `status: ${entry.status_code ?? "—"}`,
+      ];
+      subText = parts.join(" · ");
+    } else if (ev === "pii.blocked") {
+      el.classList.add("log-error");
+      badgeText = "PII";
+      titleText = `PII blocked (${entry.source || "input"})`;
+      if (entry.reason) subText = entry.reason;
+    } else if (ev === "pii.cleaned") {
+      badgeText = "PII";
+      titleText = `PII cleaned (${entry.source || "input"})`;
+      if (entry.reason) subText = entry.reason;
     } else if (ev.startsWith("state.")) {
       badgeText = "STATE";
       titleText = `State: ${ev.replace("state.", "").replace("_", " ")}`;
@@ -1559,11 +1691,23 @@
       el.appendChild(sub);
     }
 
+    const meta = document.createElement("pre");
+    meta.className = "log-metadata";
+    meta.style.display = "none";
+    meta.textContent = JSON.stringify(entry, null, 2);
+    el.appendChild(meta);
+
+    el.style.cursor = "pointer";
+    el.addEventListener("click", function () {
+      meta.style.display = meta.style.display === "none" ? "block" : "none";
+    });
+
     return el;
   }
 
   function appendLogRowToTable(entry) {
     const tr = document.createElement("tr");
+    tr.style.cursor = "pointer";
 
     // 1. Time (HH:MM:SS)
     const tdTime = document.createElement("td");
@@ -1591,7 +1735,15 @@
     tdEvent.textContent = entry.event || "log";
     tr.appendChild(tdEvent);
 
-    // 4. Tokens (In/Out)
+    // 4. Detail
+    const tdDetail = document.createElement("td");
+    tdDetail.className = "log-detail-cell";
+    const detailText = summarizeEntryDetail(entry);
+    tdDetail.textContent = detailText || "-";
+    if (detailText) tdDetail.setAttribute("title", detailText);
+    tr.appendChild(tdDetail);
+
+    // 5. Tokens (In/Out)
     const tdTokens = document.createElement("td");
     if (typeof entry.tokens_in === "number" || typeof entry.tokens_out === "number") {
       tdTokens.textContent = `${entry.tokens_in ?? "—"}/${entry.tokens_out ?? "—"}`;
@@ -1601,7 +1753,7 @@
     }
     tr.appendChild(tdTokens);
 
-    // 5. Latency ms
+    // 6. Latency ms
     const tdLatency = document.createElement("td");
     if (typeof entry.ms === "number") {
       tdLatency.textContent = `${entry.ms}`;
@@ -1611,8 +1763,23 @@
     }
     tr.appendChild(tdLatency);
 
-    logTableBodyEl.appendChild(tr);
+    const detailTr = document.createElement("tr");
+    detailTr.className = "log-detail-row";
+    detailTr.style.display = "none";
+    const detailTd = document.createElement("td");
+    detailTd.setAttribute("colspan", "6");
+    const pre = document.createElement("pre");
+    pre.className = "log-metadata";
+    pre.textContent = JSON.stringify(entry, null, 2);
+    detailTd.appendChild(pre);
+    detailTr.appendChild(detailTd);
 
+    tr.addEventListener("click", function () {
+      detailTr.style.display = detailTr.style.display === "none" ? "" : "none";
+    });
+
+    logTableBodyEl.appendChild(tr);
+    logTableBodyEl.appendChild(detailTr);
   }
 
   // Initialization

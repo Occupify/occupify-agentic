@@ -139,3 +139,55 @@ test("live and reconnect filtering removes positively correlated UC5 entries wit
   assert.deepEqual(h.viewer.getEntries().map(e=>e.run_id).sort(),["keep","other"]);
   assert.ok(h.requests.every(r=>r.url.includes("sessionId=")&&!r.url.includes("uc5-traces")));
 });
+
+test("safeEntry preserves diagnostic fields while stripping sensitive fields", () => {
+  const h = setup(); h.viewer.setSession("a");
+  h.sources[0].log({
+    ...event("a", 1),
+    event: "tool.result",
+    stage: "s4_retrieval",
+    prev_stage: "s3_build_queries",
+    prev_ms: 12,
+    last_stage: "s4_retrieval",
+    tool: "search_projects",
+    ok: false,
+    result_count: 5,
+    result_bytes: 2048,
+    cost_usd: 0.0012,
+    cost_vnd: 30,
+    steps: 4,
+    prompt_chars: 1200,
+    arg_keys: ["query", "limit"],
+    reason: "client_disconnected",
+    source: "cv",
+    status: "FAILED",
+    prompt: "SECRET_PROMPT",
+    exception: "SECRET_TRACEBACK",
+    api_key: "SECRET_KEY",
+    authorization: "Bearer SECRET",
+    message: "SECRET_MESSAGE",
+    arguments: { token: "SECRET" },
+  });
+  const entry = h.viewer.getEntries()[0];
+  assert.equal(entry.stage, "s4_retrieval");
+  assert.equal(entry.prev_stage, "s3_build_queries");
+  assert.equal(entry.prev_ms, 12);
+  assert.equal(entry.last_stage, "s4_retrieval");
+  assert.equal(entry.tool, "search_projects");
+  assert.equal(entry.ok, false);
+  assert.equal(entry.result_count, 5);
+  assert.equal(entry.result_bytes, 2048);
+  assert.equal(entry.cost_usd, 0.0012);
+  assert.equal(entry.steps, 4);
+  assert.equal(entry.prompt_chars, 1200);
+  assert.deepEqual(entry.arg_keys, ["query", "limit"]);
+  assert.equal(entry.reason, "client_disconnected");
+  assert.equal(entry.source, "cv");
+  assert.equal(entry.status, "FAILED");
+  assert.equal(entry.prompt, undefined);
+  assert.equal(entry.exception, undefined);
+  assert.equal(entry.api_key, undefined);
+  assert.equal(entry.authorization, undefined);
+  assert.equal(entry.message, undefined);
+  assert.equal(entry.arguments, undefined);
+});

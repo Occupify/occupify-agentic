@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import time
 import uuid
 from typing import Any
 
@@ -117,10 +118,24 @@ async def run_pipeline(
     warnings: list[dict[str, str]] = []
     run_status = RunStatus.SUCCEEDED
     budget = RunBudget()
+    pipeline_t0 = time.perf_counter()
+    stage_t0: float | None = None
+    current_stage: str | None = None
 
     def set_stage(st: str) -> None:
+        nonlocal stage_t0, current_stage
+        now = time.perf_counter()
+        prev_info: dict[str, Any] = {}
+        if current_stage is not None and stage_t0 is not None:
+            prev_info = {
+                "prev_stage": current_stage,
+                "prev_ms": int((now - stage_t0) * 1000),
+            }
         state.stage = st
-        log_step("job_match.stage", run_id=run_id, stage=st)
+        bind_context(stage=st)
+        log_step("job_match.stage", run_id=run_id, stage=st, **prev_info)
+        current_stage = st
+        stage_t0 = now
         if on_stage:
             on_stage(st)
 
@@ -143,10 +158,12 @@ async def run_pipeline(
                 run_id=run_id,
                 status=RunStatus.SUCCEEDED.value,
                 outcome=RunOutcome.NOT_A_CV.value,
+                ms=int((time.perf_counter() - pipeline_t0) * 1000),
                 tokens_in=0,
                 tokens_out=0,
                 cost_usd=0.0,
             )
+            bind_context(stage=None)
             return RunResult(
                 status=RunStatus.SUCCEEDED,
                 outcome=RunOutcome.NOT_A_CV,
@@ -162,10 +179,12 @@ async def run_pipeline(
                 run_id=run_id,
                 status=RunStatus.FAILED.value,
                 error_code=ErrorCode.PII_REMOVAL_FAILED.value,
+                ms=int((time.perf_counter() - pipeline_t0) * 1000),
                 tokens_in=0,
                 tokens_out=0,
                 cost_usd=0.0,
             )
+            bind_context(stage=None)
             return RunResult(
                 status=RunStatus.FAILED,
                 error_code=ErrorCode.PII_REMOVAL_FAILED,
@@ -180,10 +199,12 @@ async def run_pipeline(
                 run_id=run_id,
                 status=RunStatus.SUCCEEDED.value,
                 outcome=RunOutcome.NOT_A_CV.value,
+                ms=int((time.perf_counter() - pipeline_t0) * 1000),
                 tokens_in=0,
                 tokens_out=0,
                 cost_usd=0.0,
             )
+            bind_context(stage=None)
             return RunResult(
                 status=RunStatus.SUCCEEDED,
                 outcome=RunOutcome.NOT_A_CV,
@@ -210,10 +231,12 @@ async def run_pipeline(
             run_id=run_id,
             status=RunStatus.SUCCEEDED.value,
             outcome=RunOutcome.NOT_A_CV.value,
+            ms=int((time.perf_counter() - pipeline_t0) * 1000),
             tokens_in=budget.usage.total_tokens,
             tokens_out=budget.usage.output_tokens,
             cost_usd=0.0,
         )
+        bind_context(stage=None)
         return RunResult(
             status=RunStatus.SUCCEEDED,
             outcome=RunOutcome.NOT_A_CV,
@@ -227,10 +250,12 @@ async def run_pipeline(
             run_id=run_id,
             status=RunStatus.SUCCEEDED.value,
             outcome=RunOutcome.INSUFFICIENT_PROFILE.value,
+            ms=int((time.perf_counter() - pipeline_t0) * 1000),
             tokens_in=budget.usage.total_tokens,
             tokens_out=budget.usage.output_tokens,
             cost_usd=0.0,
         )
+        bind_context(stage=None)
         return RunResult(
             status=RunStatus.SUCCEEDED,
             outcome=RunOutcome.INSUFFICIENT_PROFILE,
@@ -512,10 +537,12 @@ async def run_pipeline(
             run_id=run_id,
             status=RunStatus.SUCCEEDED.value,
             outcome=RunOutcome.NO_MATCH.value,
+            ms=int((time.perf_counter() - pipeline_t0) * 1000),
             tokens_in=tokens_in,
             tokens_out=tokens_out,
             cost_usd=cost_usd,
         )
+        bind_context(stage=None)
         return RunResult(
             status=RunStatus.SUCCEEDED,
             outcome=RunOutcome.NO_MATCH,
@@ -684,10 +711,14 @@ async def run_pipeline(
         "job_match.end",
         run_id=run_id,
         status=run_status.value,
+        outcome=RunOutcome.OK.value,
+        ranked_n=len(final_items),
+        ms=int((time.perf_counter() - pipeline_t0) * 1000),
         tokens_in=tokens_in,
         tokens_out=tokens_out,
         cost_usd=cost_usd,
     )
+    bind_context(stage=None)
 
     from app.agents.subagent import get_skill_registry
 

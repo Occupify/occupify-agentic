@@ -106,6 +106,7 @@ def clean(
 
     # Filter out 0 counts
     active_counts = {k: v for k, v in total_counts.items() if v > 0}
-    log_step("pii.cleaned", source=source, counts=active_counts)
+    if active_counts or source != "project":
+        log_step("pii.cleaned", source=source, counts=active_counts)
 
     return text.strip(), active_counts
